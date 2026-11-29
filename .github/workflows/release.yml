@@ -1,5 +1,6 @@
 # Publish to PyPI when a vX.Y.Z tag is pushed, using PyPI Trusted
-# Publishing (no API token). The tag must match the package version.
+# Publishing (no API token). The full CI test suite must pass first, and
+# the tag must match the package version.
 name: Release
 
 on:
@@ -10,7 +11,11 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

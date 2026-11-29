@@ -17,6 +17,8 @@
   asks where; `sesscred save` without configured sources asks too.
 - Plug-in interface: `Writer.save_fields()`; `save()` receives the
   form's values and `update()` the block's lookup.
+- Releases run the full test suite first: the PyPI upload happens only
+  when it passes. CI no longer runs on tag pushes.
 
 ## 0.2.0 (not released on PyPI; tag `snapshot-0.2.0.dev0`)
 

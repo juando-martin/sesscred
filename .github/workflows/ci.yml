@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["**"]   # every branch; tags run only the Release workflow
+    branches: ["**"]   # every branch; v* tags run these tests via Release
   pull_request:
+  workflow_call:       # release.yml runs the same tests before building
 
 permissions:
   contents: read
