@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: ["**"]   # every branch; tags run only the Release workflow
   pull_request:
 
 permissions:
