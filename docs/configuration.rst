@@ -127,6 +127,81 @@ Without a lookup, a domain that looks like a host name is searched as
 searched. When several entries match, the first one KeePassXC returns
 is used.
 
+Desktop keyring: ``[source.secretservice]``
+-------------------------------------------
+
+Reads the desktop keyring through the Secret Service D-Bus API:
+gnome-keyring, KeePassXC with *Secret Service Integration* enabled,
+KWallet 6, or whichever service owns ``org.freedesktop.secrets``.
+Needs the ``secretservice`` extra (secretstorage). Add it to
+``sources`` to use it::
+
+   [defaults]
+   sources = ["keepassxc", "secretservice"]
+
+.. sesscred-config:: secretservice
+
+Without a lookup, the conventions of ``search`` are tried in order:
+
+``sesscred``
+   Items sesscred stored (schema ``io.readthedocs.sesscred.Credential``,
+   attributes ``domain`` and ``user``).
+``keyring``
+   python-keyring's items: ``service`` = the domain, login in
+   ``username``. Also what ``secret-tool store service DOMAIN username
+   USER`` creates.
+``network``
+   Network passwords (git's libsecret helper, GNOME): ``server`` = the
+   host, with ``port`` for ``host:port`` and ``protocol = "ssh"`` for
+   ``host[ssh]``. Not used for other domains (``myhost[sudo]``, key
+   paths).
+
+A ``[[credential]]`` block can name the item instead, with
+``secretservice = "SERVICE"`` (python-keyring's service name) or a table
+of attributes that must match exactly, such as ``secretservice = {
+server = "git.example.com" }`` or ``secretservice = { Title = "NAS" }``
+for a KeePassXC entry. The login is read from ``username``, ``user``,
+``UserName`` or ``account``; ``user_attr = "NAME"`` in the table names
+another attribute.
+
+Among several items, sesscred takes one with the requested user (an
+item without a login serves any user when none has it), preferring
+unlocked and recently changed items. A locked collection is unlocked
+with the keyring's own dialog when ``unlock`` is true; if that dialog is
+not answered within ``timeout``, sesscred stops waiting and asks the
+next source, leaving the dialog open.
+
+The keyring has no access control of its own: once it is unlocked, any
+program running as you can read all of it. ``confirm`` only covers what
+programs get *through* sesscred.
+
+More source instances: ``[source.NAME]`` with ``type``
+-------------------------------------------------------
+
+Every installed source type is also a source of the same name with its
+default settings, so ``sources = ["keepassxc"]`` needs no table. To use
+a type twice with different settings (two KeePassXC sockets, say), give
+another table a ``type``::
+
+   [source.work]
+   type = "keepassxc"
+   socket = "/run/user/1000/work/org.keepassxc.KeePassXC.BrowserServer"
+
+   [defaults]
+   sources = ["keepassxc", "work"]
+
+   [[credential]]
+   domain = "*.intranet.example.com"
+   work = "https://intranet.example.com"
+
+The instance takes the settings and lookups of its type, under its own
+name: ``work = ...`` in a block, ``work`` in ``sources``. Its name may
+not be one of the ``[[credential]]`` keys, nor the name of another
+installed type. Each instance keeps its own state (the KeePassXC
+association of ``work`` is in ``$XDG_STATE_HOME/sesscred/source/work/``).
+``sesscred config check`` lists every source with its type and whether
+it can read or write.
+
 Top level
 ---------
 

@@ -316,8 +316,11 @@ class Config:
     blocks: tuple = ()
     #: Requester name to :class:`~sesscred.requester.Definition`.
     requesters: dict = field(default_factory=dict)
-    #: Source name to its checked ``[source.NAME]`` settings.
+    #: Source instance name to its checked ``[source.NAME]`` settings.
     source_tables: dict = field(default_factory=dict)
+    #: Source instance name to its type name, for every ``[source.NAME]``
+    #: table whose type is installed.
+    source_types: dict = field(default_factory=dict)
 
     def resolve(self, domain, user=None):
         """Resolve the policy for a request (DESIGN §10.4).
@@ -360,26 +363,57 @@ class Config:
             lookups=dict(block.lookups) if block else {},
         )
 
+    def source_type(self, name):
+        """Return the type name of the source instance ``name``.
+
+        An instance without a ``[source.NAME]`` table, or whose table
+        has no ``type``, is of the type ``NAME``.
+        """
+        return self.source_types.get(name, name)
+
+    def source_class(self, name):
+        """Return the installed class of the instance ``name``, or None."""
+        from .sources import registry
+
+        reg = registry().get(self.source_type(name))
+        return reg.cls if reg else None
+
+    def source_instances(self):
+        """Return every usable source instance, as (name, type, class).
+
+        The configured ``[source.NAME]`` tables first, in file order,
+        then the installed types without a table (each an instance of
+        its own name), sorted.
+        """
+        from .sources import registry
+
+        out = []
+        for name, type_name in self.source_types.items():
+            reg = registry().get(type_name)
+            if reg is not None and reg.cls is not None:
+                out.append((name, type_name, reg.cls))
+        for name, reg in sorted(registry().items()):
+            if reg.cls is not None and name not in self.source_types:
+                out.append((name, name, reg.cls))
+        return out
+
     def source_settings(self, name, cls=None):
-        """Return the settings to create a source with.
+        """Return the settings to create a source instance with.
 
         Args:
-            name: Source name.
+            name: Source instance name.
             cls: The source class, when it does not come from the
                 registry (``Engine(sources=...)``).
 
         Returns:
             dict: The checked ``[source.NAME]`` table with defaults
-            filled in; the source's defaults if the table is absent;
-            ``{}`` if no such source is installed.
+            filled in (without ``type``); the type's defaults if the
+            table is absent; ``{}`` if the type is not installed.
         """
         if name in self.source_tables:
             return self.source_tables[name]
         if cls is None:
-            from .sources import registry
-
-            reg = registry().get(name)
-            cls = reg.cls if reg else None
+            cls = self.source_class(name)
         if cls is None:
             return {}
         return {k: s.default for k, s in cls.SETTINGS.items()}
@@ -505,7 +539,7 @@ def build(data, path=None):
     Raises:
         sesscred.errors.ConfigError: With every problem found.
     """
-    from .sources import registry
+    from .sources import RESERVED, TYPE_KEY, capabilities, registry
 
     problems = []
     for key in data:
@@ -555,17 +589,19 @@ def build(data, path=None):
 
     sources = registry()
     usable = {n for n, r in sources.items() if r.cls is not None}
+    # Instances whose table was already reported as unusable.
+    broken = set()
 
-    def check_source_name(name, where):
-        if name in usable:
+    def check_type(type_name, where, what="source named"):
+        if type_name in usable:
             return True
-        reg = sources.get(name)
+        reg = sources.get(type_name)
         if reg is not None and reg.error:
-            problems.append(f'{where}: source "{name}": {reg.error}')
+            problems.append(f'{where}: source "{type_name}": {reg.error}')
         else:
             problems.append(
-                f'{where}: no source named "{name}" is installed'
-                + suggestion(name, usable)
+                f'{where}: no {what} "{type_name}" is installed'
+                + suggestion(type_name, usable)
             )
         return False
 
@@ -575,10 +611,57 @@ def build(data, path=None):
         tables = {}
     for name, table in tables.items():
         where = f"[source.{name}]"
-        if check_source_name(name, where):
-            cfg.source_tables[name] = check_table(
-                table, sources[name].cls.SETTINGS, where, problems
+        if not isinstance(table, dict):
+            problems.append(f"{where}: must be a table")
+            broken.add(name)
+            continue
+        type_name = table.get(TYPE_KEY, name)
+        try:
+            _name(name)
+            if name in RESERVED:
+                raise ValueError(f'"{name}" is a reserved name')
+            type_name = _name(type_name)
+        except ValueError as e:
+            problems.append(f"{where}: {e}")
+            broken.add(name)
+            continue
+        if type_name != name and name in sources:
+            problems.append(
+                f'{where}: "{name}" is the name of an installed source '
+                f'type, so it cannot be of type "{type_name}"; give the '
+                "instance another name"
             )
+            broken.add(name)
+            continue
+        what = "source type" if TYPE_KEY in table else "source named"
+        if not check_type(type_name, where, what):
+            broken.add(name)
+            continue
+        cls = sources[type_name].cls
+        body = {k: v for k, v in table.items() if k != TYPE_KEY}
+        cfg.source_tables[name] = check_table(
+            body, {TYPE_KEY: Setting(str, None, ""), **cls.SETTINGS},
+            where, problems,
+        )  # fmt: skip
+        cfg.source_tables[name].pop(TYPE_KEY, None)
+        cfg.source_types[name] = type_name
+    known = usable | set(cfg.source_types)
+
+    def check_source_name(name, where):
+        if name in known:
+            return True
+        if name in broken:
+            return False  # its table was reported
+        if name in sources:
+            return check_type(name, where)
+        problems.append(
+            f'{where}: no source named "{name}" is installed or '
+            "configured" + suggestion(name, known)
+        )
+        return False
+
+    def source_class(name):
+        return sources[cfg.source_types.get(name, name)].cls
 
     blocks = data.get("credential", [])
     if isinstance(blocks, dict):
@@ -620,15 +703,15 @@ def build(data, path=None):
         for key, value in table.items():
             if key in POLICY or key in ("domain", "user"):
                 continue
-            if key in usable:
+            if key in known:
                 try:
-                    lookups[key] = sources[key].cls.check_lookup(value)
+                    lookups[key] = source_class(key).check_lookup(value)
                 except ValueError as e:
                     problems.append(f"{where}.{key}: {e}")
-            elif key in sources:
+            elif key in sources or key in broken:
                 check_source_name(key, where)
             else:
-                choices = set(POLICY) | {"domain", "user"} | usable
+                choices = set(POLICY) | {"domain", "user"} | known
                 problems.append(
                     f'{where}: unknown key "{key}"' + suggestion(key, choices)
                 )
@@ -648,7 +731,12 @@ def build(data, path=None):
                         + suggestion(name, cfg.requesters)
                     )
         for name in settings.get("sources", ()):
-            check_source_name(name, f"{where}.sources")
+            if check_source_name(name, f"{where}.sources") and (
+                "read" not in capabilities(source_class(name))
+            ):
+                problems.append(
+                    f'{where}.sources: the source "{name}" cannot read'
+                )
 
     if problems:
         raise ConfigError(problems, path)
@@ -716,10 +804,36 @@ def explain(cfg, domain, user=None):
     if res.policy.sources:
         lines.append("Source lookups:")
         for name in res.policy.sources:
+            type_name = cfg.source_type(name)
+            kind = "" if type_name == name else f"  (type {type_name})"
             if name in res.lookups:
-                lines.append(f"  {name}: {_show(res.lookups[name])}")
+                lines.append(f"  {name}: {_show(res.lookups[name])}{kind}")
             else:
-                lines.append(f"  {name}: default lookup")
+                lines.append(f"  {name}: default lookup{kind}")
+    return lines
+
+
+def describe_sources(cfg):
+    """Describe the usable source instances, for ``config check``.
+
+    Args:
+        cfg: A :class:`Config`.
+
+    Returns:
+        list: Text lines: each instance with its type (when it differs
+        from the name), what it can do, and remarks about its class.
+    """
+    from .sources import capabilities, notes
+
+    instances = cfg.source_instances()
+    if not instances:
+        return ["Sources: none installed"]
+    lines = ["Sources:"]
+    for name, type_name, cls in instances:
+        kind = "" if type_name == name else f"  (type {type_name})"
+        lines.append(f"  {name}: {', '.join(capabilities(cls))}{kind}")
+        for note in notes(cls):
+            lines.append(f"    note: {note}")
     return lines
 
 

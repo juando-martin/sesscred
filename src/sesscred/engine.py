@@ -17,6 +17,7 @@ the functions of :mod:`sesscred`; this class is internal.
 """
 
 import enum
+import functools
 import logging
 import os
 from dataclasses import dataclass
@@ -28,8 +29,8 @@ from .errors import BackendError, SourceUnavailable
 from .policy import Decision, decide
 from .process import process_chain, requester_chain
 from .requester import Requester, matching
-from .runtime import FileLock, runtime_dir, state_dir
-from .sources import SourceContext, registry
+from .runtime import FileLock, runtime_dir, source_state_dir
+from .sources import SourceContext, capabilities
 from .values import check_domain, check_user, display
 
 log = logging.getLogger("sesscred")
@@ -193,28 +194,34 @@ class Engine:
         return self._requester
 
     def _source(self, name):
-        """Return the source ``name``, creating it on first use.
+        """Return the source instance ``name``, creating it on first use.
 
         Raises:
-            sesscred.errors.SourceUnavailable: It is not installed.
+            sesscred.errors.SourceUnavailable: Its type is not installed.
         """
         if name in self._sources:
             return self._sources[name]
+        type_name = self.config.source_type(name)
         if self._source_classes is not None:
             cls = self._source_classes.get(name)
+            if cls is None:
+                cls = self._source_classes.get(type_name)
         else:
-            reg = registry().get(name)
-            cls = reg.cls if reg else None
+            cls = self.config.source_class(name)
         if cls is None:
             raise SourceUnavailable(f'source "{name}" is not installed')
+        if not cls.type:
+            cls.type = type_name  # an injected class, as register() does
         if not cls.name:
-            cls.name = name  # an injected class, as register() does
+            cls.name = cls.type
         context = SourceContext(
             timeout=self.config.timeout,
-            state_dir=state_dir,
+            state_dir=functools.partial(source_state_dir, name, cls.type),
             runtime_dir=runtime_dir,
+            name=name,
         )
         src = cls(self.config.source_settings(name, cls), context)
+        src.name = name  # also for a plug-in not calling Source.__init__
         self._sources[name] = src
         return src
 
@@ -392,6 +399,8 @@ class Engine:
         for name in policy.sources:
             try:
                 src = self._source(name)
+                if "read" not in capabilities(type(src)):
+                    raise SourceUnavailable("this source cannot read")
                 found = src.find(res.domain, user, res.lookups.get(name))
             except SourceUnavailable as e:
                 log.warning("%s: %s", name, e)

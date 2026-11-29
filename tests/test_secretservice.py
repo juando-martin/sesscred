@@ -1,0 +1,480 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Juan D. Martin
+"""The Secret Service source: unit tests with a fake bus, integration
+tests with a real gnome-keyring on a private session bus."""
+
+import dataclasses
+import os
+import shutil
+import subprocess
+import time
+
+import pytest
+
+from sesscred.cache.memory import MemoryCache
+from sesscred.config import parse
+from sesscred.engine import Engine
+from sesscred.errors import ConfigError, SourceUnavailable
+from sesscred.requester import Requester
+from sesscred.sources import SourceContext, registry
+from sesscred.sources.secretservice import (
+    CONVENTIONS,
+    SCHEMA,
+    Item,
+    SecretServiceSource,
+)
+
+# Fake bus ----------------------------------------------------------------
+
+
+class FakeBus:
+    """Items by path, as (Item, secret); records what it was asked."""
+
+    items = {}
+    #: What unlock() does: "ok", "dismiss" or "timeout".
+    on_unlock = "ok"
+    made = []
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self.searches = []
+        self.unlocks = []
+        self.closed = False
+        FakeBus.made.append(self)
+
+    def search(self, attributes):
+        self.searches.append(dict(attributes))
+        unlocked, locked = [], []
+        for path, (item, _) in sorted(self.items.items()):
+            if all(item.attributes.get(k) == v for k, v in attributes.items()):
+                (locked if item.locked else unlocked).append(path)
+        return unlocked, locked
+
+    def item(self, path):
+        return self.items[path][0]
+
+    def unlock(self, paths):
+        self.unlocks.append(list(paths))
+        if FakeBus.on_unlock == "timeout":
+            raise SourceUnavailable("not answered in time")
+        if FakeBus.on_unlock == "dismiss":
+            return []
+        for path in paths:
+            item, secret = self.items[path]
+            self.items[path] = (
+                dataclasses.replace(item, locked=False),
+                secret,
+            )
+        return list(paths)
+
+    def secret(self, path):
+        item, secret = self.items[path]
+        assert not item.locked, "secret of a locked item"
+        return secret
+
+    def close(self):
+        self.closed = True
+
+
+def add(path, label, secret, modified=0, locked=False, **attributes):
+    path = f"/org/freedesktop/secrets/collection/login/{path}"
+    FakeBus.items[path] = (
+        Item(path, label, attributes, modified, locked),
+        secret,
+    )
+    return path
+
+
+@pytest.fixture(autouse=True)
+def fake_bus(monkeypatch):
+    FakeBus.items = {}
+    FakeBus.on_unlock = "ok"
+    FakeBus.made = []
+    monkeypatch.setattr(SecretServiceSource, "BUS", FakeBus)
+
+
+def source(**settings):
+    base = {"unlock": True, "timeout": None, "search": tuple(CONVENTIONS)}
+    base.update(settings)
+    ctx = SourceContext(timeout=7, state_dir=None, runtime_dir=None)
+    return SecretServiceSource(base, ctx)
+
+
+def find(domain, user=None, lookup=None, **settings):
+    src = source(**settings)
+    try:
+        return src.find(domain, user, lookup)
+    finally:
+        src.close()
+
+
+# Lookups -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("nas", {"service": "nas"}),
+        ({"server": "git.example.com"}, {"server": "git.example.com"}),
+        ({"Title": "NAS", "user_attr": "UserName"},
+         {"Title": "NAS", "user_attr": "UserName"}),
+        ({"xdg:schema": "git"}, {"xdg:schema": "git"}),
+    ],
+)  # fmt: skip
+def test_lookup_is_checked(value, expected):
+    assert SecretServiceSource.check_lookup(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        3,
+        {},
+        {"user_attr": "x"},
+        {"server": 1},
+        {"a": "b", "user_attr": ""},
+    ],
+)
+def test_bad_lookups(value):
+    with pytest.raises(ValueError):
+        SecretServiceSource.check_lookup(value)
+
+
+def test_settings_are_checked():
+    text = "[source.secretservice]\n"
+    cfg = parse(text + 'search = ["network"]\nunlock = false\n')
+    assert cfg.source_settings("secretservice") == {
+        "unlock": False,
+        "timeout": None,
+        "search": ("network",),
+    }
+    with pytest.raises(ConfigError, match='expected one of "sesscred"'):
+        parse(text + 'search = ["kwallet"]\n')
+    with pytest.raises(ConfigError, match="listed twice"):
+        parse(text + 'search = ["keyring", "keyring"]\n')
+
+
+def test_is_registered():
+    reg = registry()["secretservice"]
+    assert reg.cls is SecretServiceSource and reg.error is None
+
+
+# Conventions -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "domain, network",
+    [
+        ("example.com", {"server": "example.com"}),
+        (
+            "nas.example.com:8443",
+            {"server": "nas.example.com", "port": "8443"},
+        ),
+        ("myhost[ssh]", {"server": "myhost", "protocol": "ssh"}),
+        ("myhost[sudo]", None),
+        ("/home/alice/.ssh/id_ed25519[ssh]", None),
+        ("https://example.com/x", None),
+    ],
+)
+def test_default_queries(domain, network):
+    src = source()
+    queries = {q.name: q.attributes for q in src._queries(domain, None)}
+    assert queries["sesscred"] == {"xdg:schema": SCHEMA, "domain": domain}
+    assert queries["keyring"] == {"service": domain}
+    assert queries.get("network") == network
+
+
+def test_search_setting_orders_and_limits_conventions():
+    find("example.com", search=("network", "keyring"))
+    (bus,) = FakeBus.made
+    assert bus.searches == [
+        {"server": "example.com"},
+        {"service": "example.com"},
+    ]
+    assert bus.closed
+
+
+def test_no_applicable_convention_does_not_connect():
+    assert find("myhost[sudo]", search=("network",)) is None
+    assert FakeBus.made == []
+
+
+# Finding -----------------------------------------------------------------
+
+
+def test_python_keyring_item():
+    path = add(1, "Password for alice on nas", "kr-pw",
+               service="nas.example.com", username="alice")  # fmt: skip
+    found = find("nas.example.com")
+    assert (found.user, found.password, found.entry, found.ref) == (
+        "alice", "kr-pw", "Password for alice on nas", path,
+    )  # fmt: skip
+    assert "kr-pw" not in repr(found)
+
+
+def test_sesscred_items_come_first():
+    add(1, "keyring", "kr-pw", service="example.com", username="alice")
+    mine = {"xdg:schema": SCHEMA, "domain": "example.com", "user": "alice"}
+    add(2, "sesscred", "ss-pw", **mine)
+    assert find("example.com", "alice").password == "ss-pw"
+
+
+def test_git_item_by_network_convention():
+    add(1, "Git: https://git.example.com/", "git-pw", server="git.example.com",
+        user="bob", protocol="https")  # fmt: skip
+    assert find("git.example.com", "bob").password == "git-pw"
+    assert find("git.example.com", "carol") is None
+    assert find("git.example.com").user == "bob"
+
+
+def test_user_choice():
+    add(1, "old", "a-old", 10, service="d", username="alice")
+    add(2, "new", "a-new", 20, service="d", username="alice")
+    add(3, "bob", "b", 30, service="d", username="bob")
+    add(4, "any", "x", 5, service="d")
+    assert find("d", "alice").password == "a-new"
+    assert find("d", "bob").password == "b"
+    # No item for carol: the item without a login serves her.
+    found = find("d", "carol")
+    assert (found.user, found.password) == ("carol", "x")
+    # No user asked: the most recently modified.
+    assert find("d").password == "b"
+
+
+def test_lookup_with_user_attr():
+    add(1, "NAS", "kp-pw", Title="NAS", UserName="admin")
+    add(2, "Other", "other", Title="Other", UserName="admin")
+    lookup = {"Title": "NAS", "user_attr": "UserName"}
+    found = find("anything", None, lookup)
+    assert (found.user, found.password) == ("admin", "kp-pw")
+    (bus,) = FakeBus.made
+    assert bus.searches == [{"Title": "NAS"}]  # only the lookup
+    assert find("anything", "root", lookup) is None
+    # Without user_attr the usual names are tried (UserName among them).
+    assert find("anything", "admin", {"Title": "NAS"}).password == "kp-pw"
+
+
+def test_label_is_sanitised():
+    add(1, "evil\x1b[31m‮label", "pw", service="d")
+    assert find("d").entry == "evil?[31m?label"
+
+
+# Locked items ------------------------------------------------------------
+
+
+def test_locked_item_is_unlocked_when_needed():
+    path = add(1, "k", "pw", locked=True, service="d", username="alice")
+    assert find("d").password == "pw"
+    assert FakeBus.made[0].unlocks == [[path]]
+
+
+def test_unlocked_match_avoids_the_unlock_dialog():
+    add(1, "open", "open-pw", service="d", username="alice")
+    add(2, "shut", "shut-pw", locked=True, service="d", username="alice")
+    assert find("d", "alice").password == "open-pw"
+    assert FakeBus.made[0].unlocks == []
+
+
+def test_locked_and_unlock_false():
+    add(1, "k", "pw", locked=True, service="d")
+    with pytest.raises(SourceUnavailable, match="locked"):
+        find("d", unlock=False)
+    assert FakeBus.made[0].unlocks == []
+
+
+def test_dismissed_unlock_tries_the_next_convention_then_gives_up():
+    add(1, "k", "pw", locked=True, service="example.com")
+    add(2, "n", "net-pw", server="example.com")
+    FakeBus.on_unlock = "dismiss"
+    assert find("example.com").password == "net-pw"
+    with pytest.raises(SourceUnavailable, match="locked"):
+        find("example.com", search=("keyring",))
+
+
+def test_unlock_timeout_is_unavailability():
+    add(1, "k", "pw", locked=True, service="d")
+    FakeBus.on_unlock = "timeout"
+    with pytest.raises(SourceUnavailable, match="in time"):
+        find("d")
+
+
+def test_timeout_setting_defaults_to_the_prompt_timeout():
+    add(1, "k", "pw", service="d")
+    find("d")
+    find("d", timeout=30)
+    assert [b.timeout for b in FakeBus.made] == [7, 30]
+
+
+# Integration: a real gnome-keyring on a private bus -------------------------
+
+BUS_CONFIG = """\
+<!DOCTYPE busconfig PUBLIC
+ "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:dir={dir}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+
+
+@pytest.fixture
+def private_bus(tmp_path, monkeypatch):
+    """A private session bus with no service activation (so no prompter
+    or other desktop service can start), made the session bus of the
+    test. Refuses to run if it would be the outer bus."""
+    pytest.importorskip("secretstorage")
+    if shutil.which("dbus-daemon") is None:
+        pytest.skip("dbus-daemon is not installed")
+    outer = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    busdir = tmp_path / "bus"
+    busdir.mkdir()
+    conf = tmp_path / "bus.conf"
+    conf.write_text(BUS_CONFIG.format(dir=busdir))
+    bus = subprocess.Popen(
+        ["dbus-daemon", f"--config-file={conf}", "--nofork",
+         "--print-address=1"],
+        stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    try:
+        address = bus.stdout.readline().strip()
+        if not address or address == outer or str(busdir) not in address:
+            pytest.fail("refusing to run without a private session bus")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", address)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+        yield address
+    finally:
+        bus.terminate()
+        bus.wait(10)
+
+
+@pytest.fixture
+def keyring(private_bus):
+    """A gnome-keyring with an unlocked "login" collection on the
+    private bus. Yields the default collection."""
+    import secretstorage
+
+    if shutil.which("gnome-keyring-daemon") is None:
+        pytest.skip("gnome-keyring-daemon is not installed")
+    daemon = subprocess.Popen(
+        ["gnome-keyring-daemon", "--foreground", "--unlock",
+         "--components=secrets"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, text=True,
+    )  # fmt: skip
+    try:
+        daemon.stdin.write("test-password\n")
+        daemon.stdin.close()
+        conn = secretstorage.dbus_init()
+        collection = None
+        for _ in range(100):
+            try:
+                if secretstorage.check_service_availability(conn):
+                    collection = secretstorage.get_default_collection(conn)
+                    break
+            except Exception:
+                pass
+            time.sleep(0.05)
+        if collection is None:
+            pytest.skip("gnome-keyring did not start")
+        yield collection
+        conn.close()
+        assert daemon.poll() is None, "gnome-keyring died"
+    finally:
+        daemon.terminate()
+        daemon.wait(10)
+
+
+@pytest.fixture
+def real_bus(monkeypatch):
+    from sesscred.sources.secretservice import Bus
+
+    monkeypatch.setattr(SecretServiceSource, "BUS", Bus)
+
+
+def engine(text):
+    return Engine(
+        parse(text),
+        cache=MemoryCache(),
+        prompter=None,
+        requester=Requester((), ()),
+    )
+
+
+def test_real_keyring_layouts(keyring, real_bus):
+    keyring.create_item(
+        "Password for 'alice' on 'nas.example.com'",
+        {"service": "nas.example.com", "username": "alice",
+         "application": "Python keyring library"},
+        b"kr-pw",
+    )  # fmt: skip
+    keyring.create_item(
+        "Git: https://git.example.com/",
+        {"xdg:schema": "org.git.Password", "server": "git.example.com",
+         "user": "bob", "protocol": "https"},
+        "gît-pw".encode(),
+    )  # fmt: skip
+    found = find("nas.example.com")
+    assert (found.user, found.password) == ("alice", "kr-pw")
+    assert found.ref.startswith("/org/freedesktop/secrets/collection/")
+    assert find("git.example.com", "bob").password == "gît-pw"
+    assert find("git.example.com", "carol") is None
+    lookup = SecretServiceSource.check_lookup(
+        {"xdg:schema": "org.git.Password"}
+    )
+    assert find("other", None, lookup).user == "bob"
+    # Through the engine, by the instance name.
+    r = engine('[defaults]\nsources = ["secretservice"]\n').get(
+        "nas.example.com"
+    )
+    assert r.ok and r.source == "secretservice"
+    assert r.credential == ("alice", "kr-pw")
+
+
+def test_real_keyring_locked(keyring, real_bus):
+    keyring.create_item("k", {"service": "d"}, b"pw")
+    keyring.lock()
+    with pytest.raises(SourceUnavailable, match="locked"):
+        find("d", unlock=False)
+    # The unlock dialog cannot be shown here (no prompter can start):
+    # gnome-keyring dismisses it, and the source reports the lock.
+    with pytest.raises(SourceUnavailable, match="locked"):
+        find("d")
+
+
+def test_no_service_on_the_bus(private_bus, real_bus):
+    with pytest.raises(SourceUnavailable, match="no Secret Service"):
+        find("d")
+
+
+def test_no_session_bus(real_bus, tmp_path, monkeypatch):
+    pytest.importorskip("secretstorage")
+    # An address where nothing listens.
+    monkeypatch.setenv(
+        "DBUS_SESSION_BUS_ADDRESS", f"unix:path={tmp_path}/none"
+    )
+    with pytest.raises(SourceUnavailable, match="no session bus"):
+        find("d")
+
+
+def test_missing_secretstorage(real_bus, monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_secretstorage(name, *args, **kw):
+        if name == "secretstorage" or name.startswith("secretstorage."):
+            raise ImportError(name)
+        return real_import(name, *args, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", no_secretstorage)
+    with pytest.raises(SourceUnavailable, match=r"sesscred\[secretservice\]"):
+        find("d")

@@ -56,6 +56,7 @@ def _schemas():
     """Return the documented schemas by directive argument."""
     from sesscred import config
     from sesscred.sources.keepassxc import KeePassXCSource
+    from sesscred.sources.secretservice import SecretServiceSource
 
     return {
         "policy": config.POLICY,
@@ -63,6 +64,7 @@ def _schemas():
         "prompt": config.PROMPT,
         "requester": config.REQUESTER,
         "keepassxc": KeePassXCSource.SETTINGS,
+        "secretservice": SecretServiceSource.SETTINGS,
     }
 
 

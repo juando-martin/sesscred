@@ -9,8 +9,11 @@ protocol client (:mod:`sesscred.sources.kpxc`). Requires the
 
 On first use KeePassXC asks the user to approve the connection; the
 association key is kept in ``$XDG_STATE_HOME/sesscred/keepassxc.json``
-(mode 0600), one per database. That file lets any process running as
-the user query KeePassXC, like a browser extension's key would.
+(mode 0600), one per database. Another instance of this type
+(``[source.NAME]`` with ``type = "keepassxc"``) keeps its own file in
+``$XDG_STATE_HOME/sesscred/source/NAME/``. That file lets any process
+running as the user query KeePassXC, like a browser extension's key
+would.
 
 Settings (``[source.keepassxc]``): ``socket``, ``unlock``, ``timeout``.
 Lookup (``keepassxc = ...`` in a ``[[credential]]`` block): ``"URL"``
@@ -25,7 +28,7 @@ from .. import schema as S
 from ..errors import SessionError, SourceUnavailable
 from ..runtime import FileLock, read_private, write_private
 from ..schema import Setting, suggestion
-from . import Found, Source
+from . import Found, Reader
 
 log = logging.getLogger("sesscred")
 
@@ -44,7 +47,7 @@ def _timeout(value):
     return S.integer(5, 3600)(value)
 
 
-class KeePassXCSource(Source):
+class KeePassXCSource(Reader):
     """Credentials from KeePassXC.
 
     One object makes one connection, reused for every URL tried in a
@@ -59,6 +62,7 @@ class KeePassXCSource(Source):
             user's approval, or an unlock.
     """
 
+    type = "keepassxc"
     name = "keepassxc"
     SETTINGS = {
         "socket": Setting(

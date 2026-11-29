@@ -38,12 +38,15 @@ command lines.
 
 ```sh
 pip install "sesscred[keepassxc]"     # or: pipx install "sesscred[keepassxc]"
+pip install "sesscred[secretservice]" # the desktop keyring (gnome-keyring, ...)
 ```
 
 Python 3.11 or later on Linux. Dialogs use `zenity`, `kdialog` or `yad`
 when a display is available, otherwise the terminal. For KeePassXC,
 enable *Browser Integration* in its settings; the first time, KeePassXC
-asks you to approve the connection.
+asks you to approve the connection. The `secretservice` source reads
+the desktop keyring (gnome-keyring, KWallet 6, KeePassXC's Secret
+Service) through D-Bus.
 
 ## Using it
 
@@ -164,7 +167,10 @@ that looks like a host name is searched even without a lookup.
 Other tables: `[prompt]` (`ui = ["zenity", "kdialog", "yad", "tty"]`,
 `timeout = 120`), `[session]` (`name`, for independent caches like
 `-n NAME`), `[source.keepassxc]` (`unlock = true` to show KeePassXC's
-unlock dialog, `socket`, `timeout`), and `wrappers` (extra programs to
+unlock dialog, `socket`, `timeout`), `[source.secretservice]`
+(`unlock`, `timeout`, `search`; lookups `secretservice = "SERVICE"` or
+`{ ATTR = "VALUE" }`), `[source.NAME]` with `type = "..."` for a second
+instance of a source, and `wrappers` (extra programs to
 look through, like `env` and `timeout` already are).
 
 ```sh

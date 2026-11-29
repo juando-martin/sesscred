@@ -38,9 +38,11 @@ Changelog = "https://github.com/juando-martin/sesscred/blob/main/CHANGES.md"
 
 [project.optional-dependencies]
 keepassxc = ["PyNaCl>=1.5"]
+secretservice = ["secretstorage>=3.3"]
 docs = ["sphinx>=8,<10"]
 dev = [
     "PyNaCl>=1.5",
+    "secretstorage>=3.3",
     "pytest>=8",
     "pexpect>=4.8",
     "black>=26,<27",
@@ -53,6 +55,7 @@ sesscred-askpass = "sesscred.askpass:main"
 
 [project.entry-points."sesscred.sources"]
 keepassxc = "sesscred.sources.keepassxc:KeePassXCSource"
+secretservice = "sesscred.sources.secretservice:SecretServiceSource"
 
 [tool.setuptools.dynamic]
 version = {attr = "sesscred.__version__"}

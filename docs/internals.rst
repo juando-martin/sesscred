@@ -51,6 +51,9 @@ Sources and dialogs
 .. automodule:: sesscred.sources.keepassxc
    :members:
 
+.. automodule:: sesscred.sources.secretservice
+   :members:
+
 .. automodule:: sesscred.prompt
    :members:
 

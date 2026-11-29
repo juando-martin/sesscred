@@ -1,0 +1,473 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Juan D. Martin
+"""Secret Service password source, ``secretservice`` (DESIGN §12.8a).
+
+Reads items from the desktop keyring through the freedesktop.org Secret
+Service D-Bus API: gnome-keyring, KeePassXC with *Secret Service
+Integration* enabled, KWallet 6, and other services that own
+``org.freedesktop.secrets`` on the session bus. Requires the
+``secretservice`` extra (secretstorage, which brings jeepney and
+cryptography).
+
+Without a lookup, the conventions named in the ``search`` setting are
+tried in order (:data:`CONVENTIONS`): items sesscred wrote, then
+python-keyring's ``service``/``username`` items, then network passwords
+(``server``/``user``, as written by git's libsecret helper, GNOME and
+others). A ``[[credential]]`` block can name the item instead:
+``secretservice = "SERVICE"`` or ``secretservice = { ATTR = "VALUE" }``.
+
+Settings (``[source.secretservice]``): ``unlock``, ``timeout``,
+``search``.
+
+The Secret Service has no access control of its own: once a collection
+is unlocked, any program running as the user can read all of it over
+D-Bus. sesscred's ``confirm`` protects only what goes through sesscred.
+"""
+
+import logging
+import re
+from dataclasses import dataclass
+from typing import Dict, Optional
+
+from .. import schema as S
+from ..errors import SourceUnavailable
+from ..schema import Setting
+from ..values import display
+from . import Found, Reader
+
+log = logging.getLogger("sesscred")
+
+#: The ``xdg:schema`` of items sesscred writes.
+SCHEMA = "io.readthedocs.sesscred.Credential"
+#: Attributes holding the login, tried in order when a lookup does not
+#: name one.
+USER_ATTRS = ("username", "user", "UserName", "account")
+#: Key of a table lookup naming the login attribute.
+USER_ATTR_KEY = "user_attr"
+
+BUS_NAME = "org.freedesktop.secrets"
+SERVICE_PATH = "/org/freedesktop/secrets"
+SERVICE_IFACE = "org.freedesktop.Secret.Service"
+ITEM_IFACE = "org.freedesktop.Secret.Item"
+PROMPT_IFACE = "org.freedesktop.Secret.Prompt"
+PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
+#: The object path meaning "no prompt needed".
+NO_PROMPT = "/"
+
+#: Host names and ``host:port``, searched as network passwords.
+HOSTPORT = re.compile(r"(?P<host>[A-Za-z0-9.-]+)(?::(?P<port>[0-9]{1,5}))?")
+#: Host names alone (``HOST[ssh]`` domains; not key paths).
+HOST = re.compile(r"[A-Za-z0-9.-]+")
+
+
+@dataclass(frozen=True)
+class Query:
+    """One search: attributes to match and where the login is."""
+
+    #: Convention name, for log messages.
+    name: str
+    #: Attributes the items must have (exact match).
+    attributes: Dict[str, str]
+    #: Attribute holding the login, or None to try :data:`USER_ATTRS`.
+    user_attr: Optional[str]
+
+
+def _sesscred(domain):
+    return Query("sesscred", {"xdg:schema": SCHEMA, "domain": domain}, "user")
+
+
+def _keyring(domain):
+    return Query("keyring", {"service": domain}, "username")
+
+
+def _network(domain):
+    """``host``, ``host:port`` or ``host[ssh]``; None for other domains
+    (``myhost[sudo]`` is not a network login, ``/path[ssh]`` a key)."""
+    attributes = {}
+    if domain.endswith("[ssh]"):
+        host = domain[: -len("[ssh]")]
+        if not HOST.fullmatch(host):
+            return None
+        attributes = {"server": host, "protocol": "ssh"}
+    else:
+        m = HOSTPORT.fullmatch(domain)
+        if m is None:
+            return None
+        attributes = {"server": m["host"]}
+        if m["port"]:
+            attributes["port"] = m["port"]
+    return Query("network", attributes, "user")
+
+
+#: The search conventions by name, in the default order. Each builds
+#: the :class:`Query` for a domain, or returns None when it does not
+#: apply.
+CONVENTIONS = {"sesscred": _sesscred, "keyring": _keyring, "network": _network}
+
+
+def _timeout(value):
+    """Check function for ``timeout``: None or 5..3600 seconds."""
+    if value is None:
+        return None
+    return S.integer(5, 3600)(value)
+
+
+def _search(value):
+    """Check function for ``search``: a list of convention names."""
+    names = S.list_of(S.choice(*CONVENTIONS))(value)
+    if len(set(names)) != len(names):
+        raise ValueError("a convention is listed twice")
+    return names
+
+
+@dataclass(frozen=True)
+class Item:
+    """What sesscred reads of an item before choosing it (no secret)."""
+
+    path: str
+    label: str
+    attributes: Dict[str, str]
+    modified: int = 0
+    locked: bool = False
+
+
+# D-Bus layer -------------------------------------------------------------
+
+
+def run_prompt(conn, path, timeout):
+    """Run a Secret Service prompt and wait for it, at most ``timeout``.
+
+    On timeout sesscred stops waiting but leaves the service's dialog
+    alone: calling the prompt's ``Dismiss`` while gnome-keyring (48) is
+    showing an unlock dialog makes the daemon abort, taking the user's
+    keyring with it. The dialog stays until the user answers it.
+
+    Args:
+        conn: A blocking jeepney connection.
+        path: The prompt's object path.
+        timeout: Seconds to wait for the user.
+
+    Returns:
+        tuple: (dismissed, result), result being the prompt's value
+        (for an unlock, the unlocked object paths).
+
+    Raises:
+        SourceUnavailable: Nobody answered in time.
+    """
+    from jeepney import DBusAddress, MatchRule, MessageType, new_method_call
+    from jeepney.bus_messages import message_bus
+    from jeepney.wrappers import unwrap_msg
+
+    prompt = DBusAddress(path, BUS_NAME, PROMPT_IFACE)
+    rule = MatchRule(
+        type=MessageType.signal,
+        interface=PROMPT_IFACE,
+        member="Completed",
+        path=path,
+    )
+    unwrap_msg(conn.send_and_get_reply(message_bus.AddMatch(rule), timeout=10))
+    try:
+        with conn.filter(rule) as signals:
+            call = new_method_call(prompt, "Prompt", "s", ("",))
+            unwrap_msg(conn.send_and_get_reply(call, timeout=timeout))
+            try:
+                message = conn.recv_until_filtered(signals, timeout=timeout)
+            except TimeoutError:
+                raise SourceUnavailable(
+                    "the keyring's dialog was not answered in time"
+                ) from None
+    finally:
+        try:
+            conn.send(message_bus.RemoveMatch(rule))
+        except Exception:
+            pass
+    dismissed, (_, result) = message.body
+    return bool(dismissed), result
+
+
+class Bus:
+    """The Secret Service on the session bus, for one query.
+
+    Every call made here has a time limit; reading a secret goes
+    through secretstorage (for the encrypted session).
+
+    Args:
+        timeout: Seconds to wait for the service's dialogs.
+
+    Raises:
+        SourceUnavailable: secretstorage is missing, there is no
+            session bus, or no Secret Service on it.
+    """
+
+    #: Seconds to wait for an answer that needs no dialog.
+    CALL_TIMEOUT = 15
+
+    def __init__(self, timeout):
+        try:
+            import secretstorage
+        except ImportError:
+            raise SourceUnavailable(
+                "secretstorage is not installed; install "
+                "sesscred[secretservice]"
+            ) from None
+        self._ss = secretstorage
+        self.timeout = timeout
+        self._session = None
+        try:
+            self.conn = secretstorage.dbus_init()
+        except Exception as e:
+            raise SourceUnavailable(f"no session bus: {e}") from None
+        try:
+            available = secretstorage.check_service_availability(self.conn)
+        except Exception:
+            available = False
+        if not available:
+            self.close()
+            raise SourceUnavailable("no Secret Service on the session bus")
+
+    def _call(
+        self, path, interface, method, signature=None, *args, timeout=None
+    ):
+        from jeepney import DBusAddress, new_method_call
+        from jeepney.wrappers import DBusErrorResponse, unwrap_msg
+
+        address = DBusAddress(path, BUS_NAME, interface)
+        message = new_method_call(address, method, signature, args)
+        try:
+            reply = self.conn.send_and_get_reply(
+                message, timeout=timeout or self.CALL_TIMEOUT
+            )
+            return unwrap_msg(reply)
+        except TimeoutError:
+            raise SourceUnavailable(
+                "the Secret Service does not answer"
+            ) from None
+        except DBusErrorResponse as e:
+            raise SourceUnavailable(
+                f"the Secret Service refused: {e.name}"
+            ) from None
+
+    def search(self, attributes):
+        """Return (unlocked paths, locked paths) of matching items."""
+        unlocked, locked = self._call(
+            SERVICE_PATH, SERVICE_IFACE, "SearchItems", "a{ss}", attributes
+        )
+        return list(unlocked), list(locked)
+
+    def item(self, path):
+        """Return the :class:`Item` at ``path``."""
+        (props,) = self._call(
+            path, PROPERTIES_IFACE, "GetAll", "s", ITEM_IFACE
+        )
+        value = {key: v for key, (_, v) in props.items()}
+        return Item(
+            path=path,
+            label=str(value.get("Label", "")),
+            attributes={
+                str(k): str(v) for k, v in value.get("Attributes", {}).items()
+            },
+            modified=int(value.get("Modified", 0) or 0),
+            locked=bool(value.get("Locked", False)),
+        )
+
+    def unlock(self, paths):
+        """Unlock items, showing the service's dialog if it needs one.
+
+        Returns:
+            list: The paths unlocked (empty if the user dismissed it).
+
+        Raises:
+            SourceUnavailable: The dialog was not answered in time.
+        """
+        unlocked, prompt = self._call(
+            SERVICE_PATH, SERVICE_IFACE, "Unlock", "ao", paths
+        )
+        unlocked = list(unlocked)
+        if prompt != NO_PROMPT:
+            dismissed, result = run_prompt(self.conn, prompt, self.timeout)
+            if not dismissed:
+                unlocked.extend(result)
+        return unlocked
+
+    def secret(self, path):
+        """Return the secret of the (unlocked) item at ``path`` as text."""
+        if self._session is None:
+            from secretstorage.util import open_session
+
+            self._session = open_session(self.conn)
+        item = self._ss.Item(self.conn, path, self._session)
+        return item.get_secret().decode("utf-8", errors="replace")
+
+    def close(self):
+        """Close the connection."""
+        conn = getattr(self, "conn", None)
+        if conn is not None:
+            conn.close()
+            self.conn = None
+
+
+# The source --------------------------------------------------------------
+
+
+class SecretServiceSource(Reader):
+    """Credentials from the Secret Service (the desktop keyring).
+
+    Args:
+        settings: Checked ``[source.secretservice]`` settings.
+        context: A :class:`~sesscred.sources.SourceContext`.
+    """
+
+    type = "secretservice"
+    name = "secretservice"
+    SETTINGS = {
+        "unlock": Setting(
+            S.boolean,
+            True,
+            "Ask the keyring to unlock a locked collection (with its own"
+            " dialog).",
+        ),
+        "timeout": Setting(
+            _timeout,
+            None,
+            "Seconds to wait for the keyring and its dialogs (default: the"
+            " [prompt] timeout).",
+        ),
+        "search": Setting(
+            _search,
+            tuple(CONVENTIONS),
+            "Conventions tried, in order, for a domain without a lookup:"
+            ' "sesscred" (items sesscred wrote), "keyring" (python-keyring\'s'
+            ' service/username), "network" (server/user, for host names).',
+        ),
+    }
+    #: The D-Bus layer; replaced in tests.
+    BUS = Bus
+
+    @classmethod
+    def check_lookup(cls, value):
+        """``"SERVICE"``, or ``{ ATTR = "VALUE", ..., user_attr = "NAME" }``.
+
+        Returns:
+            dict: The attributes to match, and ``user_attr`` if given.
+        """
+        if isinstance(value, str):
+            if not value:
+                raise ValueError("expected a non-empty service name")
+            return {"service": value}
+        if not isinstance(value, dict):
+            raise ValueError(
+                'expected "SERVICE" or a table of attributes, such as'
+                ' { server = "git.example.com" }'
+            )
+        out = {}
+        for key, v in value.items():
+            if not isinstance(v, str):
+                raise ValueError(f"{key}: expected a string")
+            if key == USER_ATTR_KEY and not v:
+                raise ValueError(f"{key}: expected an attribute name")
+            out[key] = v
+        if not any(k != USER_ATTR_KEY for k in out):
+            raise ValueError("needs at least one attribute to match")
+        return out
+
+    def __init__(self, settings, context):
+        super().__init__(settings, context)
+        self.timeout = settings.get("timeout") or context.timeout
+        self._bus = None
+
+    def _connect(self):
+        if self._bus is None:
+            self._bus = self.BUS(self.timeout)
+        return self._bus
+
+    def _queries(self, domain, lookup):
+        if lookup:
+            attributes = {
+                k: v for k, v in lookup.items() if k != USER_ATTR_KEY
+            }
+            return [Query("lookup", attributes, lookup.get(USER_ATTR_KEY))]
+        queries = []
+        for name in self.settings.get("search", tuple(CONVENTIONS)):
+            query = CONVENTIONS[name](domain)
+            if query is not None:
+                queries.append(query)
+        return queries
+
+    @staticmethod
+    def login(item, user_attr):
+        """The login stored in ``item``, or None if it has none."""
+        if user_attr is not None:
+            return item.attributes.get(user_attr) or None
+        for attr in USER_ATTRS:
+            if item.attributes.get(attr):
+                return item.attributes[attr]
+        return None
+
+    @classmethod
+    def select(cls, items, query, user):
+        """Choose the item to return.
+
+        Unlocked and recently modified items first. Without a requested
+        user, the first item; with one, the first item with that login,
+        else the first item with no login (a password-only secret serves
+        any user), else None.
+        """
+        ordered = sorted(items, key=lambda i: (i.locked, -i.modified))
+        if user is None:
+            return ordered[0] if ordered else None
+        for item in ordered:
+            if cls.login(item, query.user_attr) == user:
+                return item
+        for item in ordered:
+            if cls.login(item, query.user_attr) is None:
+                return item
+        return None
+
+    def find(self, domain, user, lookup):
+        """Look the credential up in the Secret Service.
+
+        May show the keyring's unlock dialog (``unlock = true``).
+
+        Raises:
+            SourceUnavailable: No service, secretstorage missing, or the
+                only matching items are locked and stay locked.
+        """
+        queries = self._queries(domain, lookup)
+        if not queries:
+            log.debug("secretservice: no convention applies to this domain")
+            return None
+        bus = self._connect()
+        stayed_locked = False
+        for query in queries:
+            unlocked, locked = bus.search(query.attributes)
+            log.debug(
+                "secretservice: %s: %d unlocked, %d locked item(s)",
+                query.name, len(unlocked), len(locked),
+            )  # fmt: skip
+            item = self.select([bus.item(p) for p in unlocked], query, user)
+            if item is None and locked:
+                if not self.settings.get("unlock", True):
+                    stayed_locked = True
+                    continue
+                opened = bus.unlock(locked)
+                if not opened:
+                    stayed_locked = True
+                    continue
+                item = self.select([bus.item(p) for p in opened], query, user)
+            if item is None:
+                continue
+            login = self.login(item, query.user_attr)
+            return Found(
+                user=user if user is not None else (login or ""),
+                password=bus.secret(item.path),
+                entry=display(item.label, 80) or None,
+                ref=item.path,
+            )
+        if stayed_locked:
+            raise SourceUnavailable("the keyring is locked")
+        return None
+
+    def close(self):
+        if self._bus is not None:
+            self._bus.close()
+            self._bus = None

@@ -35,8 +35,9 @@ boundary**.
 
 - Every process running as the same user is trusted. Such a process can
   read the session cache directly, read KeePassXC's association file
-  and talk to KeePassXC itself, write to the user's terminal, or forge
-  its own command line. sesscred does not try to stop it.
+  and talk to KeePassXC itself, read an unlocked desktop keyring over
+  D-Bus, write to the user's terminal, or forge its own command line.
+  sesscred does not try to stop it.
 - The permission prompt (§7) exists to make the user aware of who is
   asking and to catch mistakes: a script asking for the wrong domain, a
   credential going to an unexpected program, a forgotten automation.
@@ -520,6 +521,11 @@ problem yields no suggestions and no output.
   ends a message whenever a read returns less than 4096 bytes, does
   not check reply nonces, has no timeouts and cannot wait for the
   database-unlocked signal.
+- Extra `secretservice`: `secretstorage ≥ 3.3` (with `jeepney` and
+  `cryptography`), for the Secret Service source (§12.8a). Not
+  python-keyring, which hides attributes, collections and prompts; not
+  libsecret through GObject introspection, which does not install into
+  a virtual environment.
 - Required: `argcomplete ≥ 3.0` (Bash completion, §11.2).
 - Extra `docs`: `sphinx ≥ 8, < 10` (§15.1).
 - Extra `edit` (later): `tomlkit`.
@@ -542,9 +548,10 @@ src/sesscred/
   cache/__init__.py  backend interface, Entry, open_cache()
   cache/keyring.py   kernel keyring backend
   cache/memory.py    in-process backend for tests
-  sources/__init__.py  Source interface, Found, plug-in registry
+  sources/__init__.py  Source, Reader, Writer, Found, plug-in registry
   sources/keepassxc.py  KeePassXC source
   sources/kpxc.py       KeePassXC browser-protocol client
+  sources/secretservice.py  Secret Service (desktop keyring) source
   prompt/__init__.py  Prompter interface, request, selection
   prompt/tty.py      terminal dialog
   prompt/gui.py      zenity, kdialog and yad dialogs
@@ -658,29 +665,53 @@ the command name may contain spaces and parentheses; the terminal is
 ### 12.7 Sources and plug-ins
 
 ```python
-class Source(abc.ABC):
-    name: ClassVar[str]
-    settings: ClassVar[Schema]          # keys of [source.NAME]
-    lookup: ClassVar[Schema | None]     # value of `NAME = ...` in blocks
-
+class Source(abc.ABC):                  # what every source has
+    type: ClassVar[str]                 # registered type name
+    name: str                           # instance name
+    SETTINGS: ClassVar[Schema]          # keys of [source.NAME]
+    @classmethod
+    def check_lookup(cls, value): ...   # value of `NAME = ...` in blocks
     def __init__(self, settings, context): ...
-    def find(self, domain, user, lookup) -> Found | None: ...
     def close(self): ...
+
+class Reader(Source):                   # can look credentials up
+    def find(self, domain, user, lookup) -> Found | None: ...
+
+class Writer(Source):                   # can store them (from 0.3)
+    def save(self, domain, user, password, lookup) -> Saved: ...
+    def update(self, ref, domain, user, password) -> Saved: ...
 
 @dataclass
 class Found:
     user: str
     password: str
     entry: str | None      # label shown in prompts and `list`
+    ref: str | None        # opaque handle of the item, for update()
 ```
 
-- Sources are discovered through the entry-point group
+- A source *type* is a class discovered through the entry-point group
   `sesscred.sources`; KeePassXC is registered there like any plug-in.
+  A type implements `Reader`, `Writer` or both; a class without either
+  is refused. A class written for 0.1 (`Source` with `find`) is
+  accepted as a reader, with a note in `config check`.
+- The configuration uses source *instances*. Every installed type is
+  an instance of the same name; `[source.NAME]` with `type = "T"` adds
+  another instance of type `T` with its own settings. `sources`, the
+  per-block lookups and (from 0.3) `save` name instances. An instance
+  may not take a reserved name or the name of another installed type.
+  Each instance gets its own state directory: the state directory
+  itself for the instance named like its type (as in 0.1), else
+  `state/source/NAME/`.
 - A source is created only when a request needs it. `find()` returns
   `None` for "nothing here" and raises `SourceUnavailable(reason)`
   when it cannot be used now (not running, locked and not unlocked);
   either way the next source is tried.
-- The schemas let `config check` validate plug-in settings too.
+- `Writer` methods are only called after the user said yes in a
+  sesscred dialog of the same query; a writer never overwrites an item
+  it did not create (`Conflict`). Nothing calls them yet.
+- The schemas let `config check` validate plug-in settings too;
+  `config check` also lists each instance with its type and
+  capabilities (`read`, `write`).
 
 ### 12.8 KeePassXC source
 
@@ -736,6 +767,44 @@ Protocol client (`kpxc.py`), following KeePassXC's
   which also gives `None`; error 6 (cancelled or denied) is treated the
   same way should a version send it.
 - Socket timeouts on every read: `timeout`.
+
+### 12.8a Secret Service source
+
+`secretservice` reads items over the session bus from whatever owns
+`org.freedesktop.secrets` (gnome-keyring, KeePassXC's Secret Service,
+KWallet 6).
+
+- Transport: jeepney through secretstorage. Every D-Bus call made by
+  the source has a time limit; secrets are read in secretstorage's
+  encrypted (DH) session.
+- Queries: a lookup is an exact attribute match (`"SERVICE"` is short
+  for `{service = SERVICE}`). Without one, the `search` conventions in
+  order, stopping at the first that yields an item: `sesscred`
+  (`xdg:schema = io.readthedocs.sesscred.Credential`, `domain`,
+  `user`), `keyring` (`service`, `username`) and `network` (`server`,
+  plus `port` or `protocol = ssh`; only for `host`, `host:port` and
+  `host[ssh]`). Queries never include the user, so items without a
+  login are found too.
+- Choice: unlocked items, then most recently modified; with a
+  requested user, the first item whose login (the lookup's
+  `user_attr`, else `username`, `user`, `UserName`, `account`) is that
+  user, else the first item without a login, else none. `Found.ref` is
+  the item's object path.
+- Locked items are considered only when no unlocked item fits: with
+  `unlock = true` the service's `Unlock` prompt runs, waited for up to
+  `timeout`. A dismissed prompt, or `unlock = false`, makes the source
+  unavailable (after trying the remaining conventions). On timeout
+  sesscred stops waiting but does **not** call the prompt's `Dismiss`:
+  gnome-keyring 48 aborts when a pending unlock prompt is dismissed,
+  which would take the user's keyring down. The dialog stays until the
+  user answers.
+- No access control: once a collection is unlocked, every program of
+  the user can read it over D-Bus. sesscred's confirmation covers only
+  what passes through sesscred (§2).
+- Tests: a fake bus for the logic; a real `gnome-keyring-daemon` on a
+  private `dbus-daemon` with no service directories (nothing else can
+  be activated) for the D-Bus layer. The fixture refuses to run on the
+  outer session bus.
 
 ### 12.9 Prompts
 
@@ -901,4 +970,6 @@ Google-style docstrings, viewcode), following the setup of kp-sync's
 - Backend tied to the logind graphical session, for desktops whose
   terminals run outside the login session (§4).
 - `sesscred config add/edit` commands (with `tomlkit`).
-- More sources as plug-ins: Secret Service, `pass`, Bitwarden CLI.
+- Writing to sources (`save`): storing typed or corrected credentials
+  in the Secret Service and KeePassXC after an explicit yes.
+- More sources as plug-ins: `pass`, Bitwarden CLI.

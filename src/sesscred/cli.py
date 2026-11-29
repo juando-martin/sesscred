@@ -482,7 +482,7 @@ def cmd_config(args):
     ``check`` exits 0 when there is no file at the default location
     (defaults apply) and 2 on any problem.
     """
-    from .config import EXAMPLE, config_path, explain, load
+    from .config import EXAMPLE, config_path, describe_sources, explain, load
 
     if args.action == "example":
         sys.stdout.write(EXAMPLE)
@@ -498,8 +498,10 @@ def cmd_config(args):
         if not path.exists() and not explicit:
             print(f"No file at {path}: built-in defaults apply.")
             return EXIT_OK
-        load(path)
+        cfg = load(path)
         print(f"{path}: OK")
+        for line in describe_sources(cfg):
+            print(line)
         return EXIT_OK
     cfg = load(getattr(args, "config", None))
     from .values import check_domain, check_user

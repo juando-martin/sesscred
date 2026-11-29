@@ -108,6 +108,26 @@ def state_dir():
     return private_dir(Path(base) / "sesscred")
 
 
+def source_state_dir(instance, type_name):
+    """Return the private state directory of a source instance.
+
+    The instance named like its type (``[source.keepassxc]``, or no
+    table) uses :func:`state_dir` itself, as in sesscred 0.1; another
+    instance gets ``state_dir()/source/NAME``.
+
+    Args:
+        instance: The instance name.
+        type_name: Its type name.
+
+    Raises:
+        sesscred.errors.SessionError: A directory is not private.
+    """
+    base = state_dir()
+    if instance == type_name:
+        return base
+    return private_dir(private_dir(base / "source") / instance)
+
+
 class LockTimeout(SessionError):
     """Waiting for a lock took too long."""
 

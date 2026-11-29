@@ -60,8 +60,9 @@ Source plug-ins
 ---------------
 
 .. automodule:: sesscred.sources
-   :members: Source, Found, SourceContext, registry, register, unregister,
-      Registered, GROUP, BUILTIN, RESERVED
+   :members: Source, Reader, Writer, Found, Saved, Conflict, SourceContext,
+      capabilities, registry, register, unregister, Registered, GROUP,
+      BUILTIN, RESERVED, TYPE_KEY
 
 ``SourceUnavailable`` is :class:`sesscred.errors.SourceUnavailable`,
 re-exported here.

@@ -12,6 +12,8 @@ Requirements
   available, otherwise the terminal.
 * For KeePassXC: *Settings → Browser Integration* enabled, and the
   ``keepassxc`` extra (PyNaCl).
+* For the desktop keyring (gnome-keyring, KWallet 6, KeePassXC's Secret
+  Service): the ``secretservice`` extra (secretstorage).
 
 Installation
 ------------
@@ -20,6 +22,7 @@ Install sesscred as a command for your user, for example::
 
    pipx install 'sesscred[keepassxc]'
    # or: uv tool install 'sesscred[keepassxc]'
+   # with the desktop keyring too: 'sesscred[keepassxc,secretservice]'
 
 This provides ``sesscred`` and ``sesscred-askpass``.
 
