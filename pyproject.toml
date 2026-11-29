@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sesscred"
+dynamic = ["version"]
+description = "Session-scoped credential store for Linux: credentials on demand for any program"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{name = "Juan D. Martin"}]
+keywords = ["credentials", "password", "askpass", "sudo", "ssh", "keyring",
+            "keepassxc", "session"]
+dependencies = ["linux-keyctl>=1.1", "argcomplete>=3.0"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/juando-martin/sesscred"
+Source = "https://github.com/juando-martin/sesscred"
+Issues = "https://github.com/juando-martin/sesscred/issues"
+Changelog = "https://github.com/juando-martin/sesscred/blob/main/CHANGES.md"
+
+[project.optional-dependencies]
+keepassxc = ["PyNaCl>=1.5"]
+docs = ["sphinx>=8,<10"]
+dev = [
+    "PyNaCl>=1.5",
+    "pytest>=8",
+    "pexpect>=4.8",
+    "black>=26,<27",
+    "pycodestyle>=2.14,<3",
+]
+
+[project.scripts]
+sesscred = "sesscred.cli:main"
+sesscred-askpass = "sesscred.askpass:main"
+
+[project.entry-points."sesscred.sources"]
+keepassxc = "sesscred.sources.keepassxc:KeePassXCSource"
+
+[tool.setuptools.dynamic]
+version = {attr = "sesscred.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["sesscred*"]
+
+[tool.black]
+line-length = 79
+target-version = ["py311"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+filterwarnings = [
+    # Raised inside Sphinx 9's Napoleon, once per docstring; not ours.
+    "ignore:The mapping interface for autodoc options objects is deprecated",
+]

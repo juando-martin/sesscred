@@ -1,0 +1,400 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Juan D. Martin
+"""KeePassXC password source, ``keepassxc`` (DESIGN §12.8).
+
+Talks to a running KeePassXC through its browser-integration socket
+(*Settings → Browser Integration* must be enabled), with sesscred's own
+protocol client (:mod:`sesscred.sources.kpxc`). Requires the
+``keepassxc`` extra (PyNaCl).
+
+On first use KeePassXC asks the user to approve the connection; the
+association key is kept in ``$XDG_STATE_HOME/sesscred/keepassxc.json``
+(mode 0600), one per database. That file lets any process running as
+the user query KeePassXC, like a browser extension's key would.
+
+Settings (``[source.keepassxc]``): ``socket``, ``unlock``, ``timeout``.
+Lookup (``keepassxc = ...`` in a ``[[credential]]`` block): ``"URL"``
+or ``{ url, title, login }``.
+"""
+
+import json
+import logging
+import re
+
+from .. import schema as S
+from ..errors import SessionError, SourceUnavailable
+from ..runtime import FileLock, read_private, write_private
+from ..schema import Setting, suggestion
+from . import Found, Source
+
+log = logging.getLogger("sesscred")
+
+#: Pattern of domains searched without a lookup (host names, optional port).
+HOSTLIKE = re.compile(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?")
+#: Keys of a table lookup.
+LOOKUP_KEYS = ("url", "title", "login")
+#: Association file, in the state directory.
+STATE_FILE = "keepassxc.json"
+
+
+def _timeout(value):
+    """Check function for ``timeout``: None or 5..3600 seconds."""
+    if value is None:
+        return None
+    return S.integer(5, 3600)(value)
+
+
+class KeePassXCSource(Source):
+    """Credentials from KeePassXC.
+
+    One object makes one connection, reused for every URL tried in a
+    query, and associates (or checks the association) once.
+
+    Args:
+        settings: Checked ``[source.keepassxc]`` settings.
+        context: A :class:`~sesscred.sources.SourceContext`.
+
+    Attributes:
+        timeout (int): Seconds to wait for KeePassXC: an answer, the
+            user's approval, or an unlock.
+    """
+
+    name = "keepassxc"
+    SETTINGS = {
+        "socket": Setting(
+            S.nonempty_string,
+            None,
+            "Browser-integration socket path (default: the first one"
+            " owned by you in the usual places).",
+        ),
+        "unlock": Setting(
+            S.boolean, True, "Show KeePassXC's unlock dialog when locked."
+        ),
+        "timeout": Setting(
+            _timeout,
+            None,
+            "Seconds to wait for KeePassXC (default: the dialog timeout).",
+        ),
+    }
+
+    @classmethod
+    def check_lookup(cls, value):
+        """Check ``keepassxc = "URL"`` or ``{ url, title, login }``.
+
+        - ``url`` (required): what KeePassXC searches for. Without a
+          scheme, ``https://`` then ``http://`` are tried.
+        - ``title``: keep only entries with exactly this title.
+        - ``login``: the user name as stored in KeePassXC, when it
+          differs from the one callers ask for.
+
+        Returns:
+            dict: The lookup with only the keys given.
+
+        Raises:
+            ValueError: Wrong type, unknown key, or no ``url``.
+        """
+        if isinstance(value, str):
+            value = {"url": value}
+        if not isinstance(value, dict):
+            raise ValueError(
+                'expected "URL" or { url = "...", title = "...", '
+                'login = "..." }'
+            )
+        out = {}
+        for key, item in value.items():
+            if key not in LOOKUP_KEYS:
+                raise ValueError(
+                    f'unknown key "{key}"' + suggestion(key, LOOKUP_KEYS)
+                )
+            if not isinstance(item, str) or not item:
+                raise ValueError(f"{key}: expected a non-empty string")
+            out[key] = item
+        if "url" not in out:
+            raise ValueError('missing "url": what KeePassXC searches for')
+        return out
+
+    def __init__(self, settings, context):
+        super().__init__(settings, context)
+        self.timeout = settings.get("timeout") or context.timeout
+        self._client = None
+        self._assoc = None
+
+    # Connection and association -------------------------------------------
+
+    def _connect(self):
+        """Return the connected client, connecting on first use.
+
+        Raises:
+            sesscred.errors.SourceUnavailable: PyNaCl missing, no
+                socket, or the connection or key exchange failed.
+        """
+        if self._client is not None:
+            return self._client
+        try:
+            from .kpxc import Client, find_socket
+        except ImportError:
+            raise SourceUnavailable(
+                "PyNaCl is not installed; install sesscred[keepassxc]"
+            ) from None
+        path = self.settings.get("socket") or find_socket()
+        if not path:
+            raise SourceUnavailable(
+                "KeePassXC is not running, or its browser integration is "
+                "off (no socket found)"
+            )
+        try:
+            client = Client(path, self.timeout)
+        except ImportError:
+            raise SourceUnavailable(
+                "PyNaCl is not installed; install sesscred[keepassxc]"
+            ) from None
+        try:
+            client.connect()
+        except OSError as e:
+            client.close()
+            raise SourceUnavailable(
+                f"cannot connect to KeePassXC: {e.strerror or e}"
+            ) from None
+        except Exception as e:
+            client.close()
+            raise SourceUnavailable(
+                f"KeePassXC handshake failed: {e}"
+            ) from None
+        self._client = client
+        return client
+
+    def _database_hash(self, client):
+        """Return the open database's hash, waiting for an unlock when
+        the database is locked and ``unlock`` is set.
+
+        Raises:
+            sesscred.errors.SourceUnavailable: Locked and not unlocked.
+        """
+        from .kpxc import ERR_DATABASE_NOT_OPENED, KpxcError
+
+        unlock = self.settings.get("unlock", True)
+        try:
+            return client.database_hash(trigger_unlock=unlock)
+        except KpxcError as e:
+            if e.code != ERR_DATABASE_NOT_OPENED:
+                raise
+        if not unlock:
+            raise SourceUnavailable("the KeePassXC database is locked")
+        log.debug("keepassxc: waiting for the database to be unlocked")
+        if not client.wait_signal("database-unlocked", self.timeout):
+            raise SourceUnavailable("the KeePassXC database stayed locked")
+        return client.database_hash()
+
+    def _state_path(self):
+        """The association file (creates the state directory)."""
+        return self.context.state_dir() / STATE_FILE
+
+    def _load_state(self):
+        """Read the association file; an empty state if absent or bad.
+
+        Raises:
+            sesscred.errors.SourceUnavailable: The file or the state
+                directory is not private.
+        """
+        try:
+            raw = read_private(self._state_path())
+            data = json.loads(raw) if raw else {}
+        except SessionError as e:
+            raise SourceUnavailable(str(e)) from None
+        except (ValueError, OSError):
+            data = {}
+        if not isinstance(data, dict) or not isinstance(
+            data.get("databases"), dict
+        ):
+            data = {"version": 1, "databases": {}}
+        return data
+
+    def _associate(self, client, db_hash):
+        """Return a working association for the database.
+
+        A known association is tested first. Otherwise, under a lock so
+        that concurrent processes cause one approval dialog, KeePassXC
+        is asked to associate and the result is saved. A locked
+        database never causes re-association.
+
+        Raises:
+            sesscred.errors.SourceUnavailable: The user did not approve.
+        """
+        from .kpxc import ERR_ACTION_CANCELLED_OR_DENIED, KpxcError
+
+        known = self._load_state()["databases"].get(db_hash)
+        if self._valid(known) and client.test_associate(
+            known["id"], known["key"]
+        ):
+            return known
+        lock = FileLock(
+            self.context.runtime_dir() / "keepassxc-associate.lock",
+            self.timeout + 30,
+            "KeePassXC association lock",
+        )
+        with lock:
+            state = self._load_state()
+            known = state["databases"].get(db_hash)
+            if self._valid(known) and client.test_associate(
+                known["id"], known["key"]
+            ):
+                return known  # another process associated meanwhile
+            log.debug("keepassxc: asking KeePassXC to approve sesscred")
+            try:
+                ident, key = client.associate()
+            except KpxcError as e:
+                if e.code == ERR_ACTION_CANCELLED_OR_DENIED:
+                    raise SourceUnavailable(
+                        "connection to KeePassXC was not approved"
+                    ) from None
+                raise
+            state["databases"][db_hash] = {"id": ident, "key": key}
+            write_private(
+                self._state_path(), json.dumps(state, indent=1).encode()
+            )
+            return state["databases"][db_hash]
+
+    @staticmethod
+    def _valid(assoc):
+        """True if ``assoc`` is a well-formed ``{id, key}`` record."""
+        return (
+            isinstance(assoc, dict)
+            and isinstance(assoc.get("id"), str)
+            and isinstance(assoc.get("key"), str)
+        )
+
+    def _ready(self):
+        """Connect and associate once; return ``(client, association)``.
+
+        Raises:
+            sesscred.errors.SourceUnavailable: On any failure.
+        """
+        from .kpxc import KpxcError, ProtocolError
+
+        client = self._connect()
+        if self._assoc is None:
+            try:
+                db_hash = self._database_hash(client)
+                self._assoc = self._associate(client, db_hash)
+            except (KpxcError, ProtocolError, TimeoutError, OSError) as e:
+                raise SourceUnavailable(f"KeePassXC: {e}") from None
+        return client, self._assoc
+
+    # Lookup -----------------------------------------------------------------
+
+    @staticmethod
+    def urls(domain, lookup):
+        """Return the URLs to search, in order.
+
+        Args:
+            domain: The requested domain.
+            lookup: The block's lookup, or None.
+
+        Returns:
+            list: The lookup's ``url`` (with ``https://`` and
+            ``http://`` variants when it has no scheme); without a
+            lookup, the same for a host-like domain; else nothing.
+        """
+        url = (lookup or {}).get("url")
+        if url is None:
+            if not HOSTLIKE.fullmatch(domain):
+                return []
+            url = domain
+        if "://" in url:
+            return [url]
+        return [f"https://{url}", f"http://{url}"]
+
+    @staticmethod
+    def select(entries, lookup, user):
+        """Choose the entry to return among KeePassXC's answers.
+
+        Entries are filtered by ``title`` and by login: the lookup's
+        ``login`` if set, else the requested user. The first entry with
+        that login is chosen; failing one, and unless ``login`` is set,
+        the first entry with an empty login (a password-only secret,
+        which serves any requested user).
+
+        Args:
+            entries: Entry dictionaries from ``get-logins``.
+            lookup: The block's lookup, or None.
+            user: The requested user, or None.
+
+        Returns:
+            dict or None: The chosen entry.
+        """
+        lookup = lookup or {}
+        title = lookup.get("title")
+        mapped = "login" in lookup
+        wanted = lookup.get("login", user)
+        fallback = None
+        for e in entries:
+            if title is not None and e.get("name") != title:
+                continue
+            if not isinstance(e.get("password"), str):
+                continue
+            login = e.get("login") or ""
+            if wanted is None or login == wanted:
+                return e
+            # An entry without a login is a password-only secret (a key
+            # passphrase, say): it serves whatever user is asked for,
+            # unless an entry has the wanted login.
+            if not login and not mapped and fallback is None:
+                fallback = e
+        return fallback
+
+    def find(self, domain, user, lookup):
+        """Look the credential up in KeePassXC.
+
+        May show KeePassXC's own dialogs: connection approval on first
+        use, the unlock dialog, and per-entry access confirmation.
+
+        Args:
+            domain: The requested domain.
+            user: The requested user, or None.
+            lookup: The block's lookup, or None.
+
+        Returns:
+            Found or None: The credential (the requested user, else the
+            entry's login), or None when nothing matches or the user
+            refused access in KeePassXC.
+
+        Raises:
+            sesscred.errors.SourceUnavailable: KeePassXC cannot be used.
+        """
+        from .kpxc import (
+            ERR_ACTION_CANCELLED_OR_DENIED,
+            KpxcError,
+            ProtocolError,
+        )
+
+        urls = self.urls(domain, lookup)
+        if not urls:
+            log.debug("keepassxc: %r is not a host name; no lookup", domain)
+            return None
+        client, assoc = self._ready()
+        for url in urls:
+            log.debug("keepassxc: searching %s", url)
+            try:
+                entries = client.get_logins(url, assoc["id"], assoc["key"])
+            except KpxcError as e:
+                if e.code == ERR_ACTION_CANCELLED_OR_DENIED:
+                    log.debug("keepassxc: access refused in KeePassXC")
+                    return None
+                raise SourceUnavailable(f"KeePassXC: {e}") from None
+            except (ProtocolError, TimeoutError, OSError) as e:
+                raise SourceUnavailable(f"KeePassXC: {e}") from None
+            entry = self.select(entries, lookup, user)
+            if entry is not None:
+                login = entry.get("login") or ""
+                return Found(
+                    user=user if user is not None else login,
+                    password=entry["password"],
+                    entry=entry.get("name") or None,
+                )
+        return None
+
+    def close(self):
+        """Close the connection."""
+        if self._client is not None:
+            self._client.close()
+            self._client = None

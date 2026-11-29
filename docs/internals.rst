@@ -1,0 +1,61 @@
+Implementation reference
+========================
+
+These modules are documented for maintainers, not as integration
+interfaces (see :doc:`api` for the compatibility policy). The design
+document is the authoritative record of decisions and safety rules; the
+summaries below come from the source docstrings, and the source links
+show the rest.
+
+Decision records
+----------------
+
+* :download:`Design: threat model, sessions, policy, implementation <../DESIGN.md>`
+* :download:`README <../README.md>`
+
+Query flow and policy
+---------------------
+
+.. automodule:: sesscred.engine
+   :members:
+   :exclude-members: Credential
+
+.. automodule:: sesscred.policy
+   :members:
+
+.. automodule:: sesscred.config
+   :members:
+
+Requesters
+----------
+
+.. automodule:: sesscred.process
+   :members:
+
+.. automodule:: sesscred.requester
+   :members:
+
+Cache
+-----
+
+.. automodule:: sesscred.cache
+   :members:
+   :exclude-members: EntryInfo
+
+.. automodule:: sesscred.cache.keyring
+   :members:
+
+Sources and dialogs
+-------------------
+
+.. automodule:: sesscred.sources.keepassxc
+   :members:
+
+.. automodule:: sesscred.prompt
+   :members:
+
+Askpass helper
+--------------
+
+.. automodule:: sesscred.askpass
+   :members:

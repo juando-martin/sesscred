@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Juan D. Martin
+"""Terminal dialog, ``tty``.
+
+Talks to ``/dev/tty``, the controlling terminal, never to standard input
+or output, which carry the command's data (``$(sesscred get ...)``).
+Passwords are read with echo off. Pending input is discarded before a
+yes/no question, so keystrokes typed earlier cannot answer it. Every
+read gives up at the request's timeout.
+"""
+
+import os
+import select
+import termios
+import time
+
+from . import Answer, Prompter
+
+#: The controlling terminal device.
+TTY = "/dev/tty"
+
+
+class Cancelled(Exception):
+    """The user cancelled, input ended, or the timeout passed."""
+
+
+#: What ends a dialog as cancelled: the user, the timeout, or a terminal
+#: that went away (termios.error is not an OSError).
+_FAILED = (Cancelled, KeyboardInterrupt, OSError, termios.error)
+
+
+class _Terminal:
+    """An open ``/dev/tty`` with a deadline for all reads."""
+
+    def __init__(self, timeout):
+        self.fd = os.open(TTY, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        self.deadline = time.monotonic() + timeout
+
+    def close(self):
+        """Close the terminal."""
+        os.close(self.fd)
+
+    def write(self, text):
+        """Write text, turning newlines into CR LF for raw-ish modes."""
+        data = text.replace("\n", "\r\n").encode("utf-8", "replace")
+        while data:
+            n = os.write(self.fd, data)
+            data = data[n:]
+
+    def say(self, text):
+        """Write a closing message; a terminal that went away (hung up)
+        is ignored."""
+        try:
+            self.write(text)
+        except OSError:
+            pass
+
+    def flush_input(self):
+        """Discard input typed but not yet read."""
+        try:
+            termios.tcflush(self.fd, termios.TCIFLUSH)
+        except termios.error:
+            pass
+
+    def readline(self, echo):
+        """Read one line, with or without echo.
+
+        The terminal settings are restored afterwards, even on error.
+
+        Raises:
+            Cancelled: End of input or the deadline passed.
+        """
+        old = None
+        try:
+            old = termios.tcgetattr(self.fd)
+        except termios.error:
+            pass
+        if old is not None and not echo:
+            new = list(old)
+            new[3] &= ~(termios.ECHO | termios.ECHONL)
+            new[3] |= termios.ICANON | termios.ISIG
+            termios.tcsetattr(self.fd, termios.TCSAFLUSH, new)
+        buf = b""
+        try:
+            while not buf.endswith(b"\n"):
+                left = self.deadline - time.monotonic()
+                if left <= 0:
+                    raise Cancelled
+                ready, _, _ = select.select([self.fd], [], [], left)
+                if not ready:
+                    raise Cancelled
+                chunk = os.read(self.fd, 1024)
+                if not chunk:  # end of input (Ctrl-D on an empty line)
+                    raise Cancelled
+                buf += chunk
+        finally:
+            if old is not None and not echo:
+                try:
+                    termios.tcsetattr(self.fd, termios.TCSAFLUSH, old)
+                except termios.error:
+                    pass  # hung up: nothing left to restore
+                self.say("\n")
+        return buf[:-1].decode("utf-8", "replace").rstrip("\r")
+
+
+def _open(req):
+    """Open the terminal for a request; None if there is none."""
+    try:
+        return _Terminal(req.timeout)
+    except OSError:
+        return None
+
+
+class TtyPrompter(Prompter):
+    """Dialogs on the controlling terminal.
+
+    Ctrl-C, end of input (Ctrl-D) or the timeout cancel; for yes/no
+    questions only ``y`` or ``yes`` answer "yes".
+    """
+
+    name = "tty"
+
+    @classmethod
+    def usable(cls):
+        """True if ``/dev/tty`` can be opened (there is a controlling
+        terminal)."""
+        try:
+            fd = os.open(TTY, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        except OSError:
+            return False
+        os.close(fd)
+        return True
+
+    def _header(self, term, req):
+        """Write the title and the request's lines."""
+        term.write("\n" + "\n".join([f"[{req.title}]"] + req.lines()) + "\n")
+
+    def ask_credentials(self, req):
+        """Ask ``User:`` (unless fixed) and ``Password:`` (no echo)."""
+        term = _open(req)
+        if term is None:
+            return None
+        try:
+            self._header(term, req)
+            user = req.user
+            if user is None:
+                term.write("User: ")
+                user = term.readline(echo=True).strip()
+            term.write("Password: ")
+            password = term.readline(echo=False)
+            return Answer(user, password)
+        except _FAILED:
+            term.say("\nCancelled.\n")
+            return None
+        finally:
+            term.close()
+
+    def confirm(self, req):
+        """Ask ``Allow? [y/N]`` after discarding pending input."""
+        term = _open(req)
+        if term is None:
+            return False
+        try:
+            self._header(term, req)
+            term.flush_input()  # earlier keystrokes must not answer
+            term.write("Allow? [y/N] ")
+            answer = term.readline(echo=True).strip().lower()
+            return answer in ("y", "yes")
+        except _FAILED:
+            term.say("\nDenied.\n")
+            return False
+        finally:
+            term.close()
+
+    def ask_text(self, req, secret=True):
+        """Ask for one line, hidden when ``secret``."""
+        term = _open(req)
+        if term is None:
+            return None
+        try:
+            self._header(term, req)
+            term.write("> ")
+            return term.readline(echo=not secret)
+        except _FAILED:
+            term.say("\nCancelled.\n")
+            return None
+        finally:
+            term.close()
+
+    def notify(self, req):
+        """Write the message and return at once."""
+        term = _open(req)
+        if term is None:
+            return
+        try:
+            self._header(term, req)
+        finally:
+            term.close()

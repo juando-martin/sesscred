@@ -1,0 +1,121 @@
+Integration contracts
+=====================
+
+Choosing an interface
+---------------------
+
+* **The command** (``sesscred get``) is the interface for shell
+  scripts and other programs. It owns configuration loading, dialogs
+  and exit statuses, and identifies its *parent* process as the
+  requester.
+* **The askpass helper** (``sesscred-askpass``) is for ``sudo -A`` and
+  ``ssh`` only; it identifies sudo or ssh as the requester.
+* **The library** (:func:`sesscred.get_credentials`) is for Python
+  programs. It identifies the *calling process itself* as the
+  requester, so requester definitions should name the Python script.
+
+All three apply the same configuration and policy, and may show
+dialogs or ask KeePassXC. None of them should be called while holding
+a lock another sesscred dialog could need.
+
+Using the command from scripts
+------------------------------
+
+Run it with separate arguments, never through a shell command string
+built from untrusted text. Output formats:
+
+``--format lines`` (default)
+   The user and the password, each followed by a newline.
+``--format password``
+   Only the password and a newline.
+``--format json``
+   ``{"user": "...", "password": "..."}`` and a newline. Use it when a
+   user or password may contain a newline: the other formats refuse
+   those (exit status 3).
+
+On a terminal the password is replaced by ``********`` in every
+format, so the real value is only available through a pipe or a file.
+Read it with ``$(...)`` or ``read``, and pass it to the next program on
+its standard input or a private file descriptor: command lines and
+environment variables of a process can be read by other processes.
+
+Exit statuses: 0 success; 1 no credential (not found, cancelled,
+refused) or nothing to forget; 2 usage or configuration error (the
+message names the problem); 3 other errors (no session keyring of its
+own, kernel key quota exceeded); 127 when ``sesscred run`` cannot start
+its command.
+
+Wrong passwords and retries
+---------------------------
+
+A cached or stored password can be wrong. When the service rejects it,
+ask again with ``--retry`` (``retry=True`` in the library): the cached
+entry is forgotten, the sources are skipped (they would give the same
+answer) and the user is asked to type it::
+
+   # user = "USER:PASSWORD" for curl -K -, through a pipe only
+   curl_user() { paste -sd: | sed 's/[\\"]/\\&/g; s/.*/user = "&"/'; }
+
+   creds=$(sesscred get example.com) || exit 1
+   until printf '%s\n' "$creds" | curl_user | curl -fsK - https://example.com/api
+   do  creds=$(sesscred get --retry example.com) || exit 1
+   done
+
+``printf`` is a shell builtin, so the password never appears on a
+command line.
+
+The askpass helper does this by itself: sudo and ssh run it again from
+the same process after a wrong password.
+
+Unattended use
+--------------
+
+``--no-input`` (``interactive=False``) never asks the user to type a
+credential; the command fails with status 1 when it is not cached and
+no source has it. Confirmations the configuration requires are still
+asked, because the configuration demands them; with no display and no
+terminal they are refused. To let a job run unattended, list its
+requester in ``trusted`` or set ``confirm = false`` for its domains.
+
+Cron jobs and ``systemd --user`` services do not share the login's
+cache (see :doc:`getting-started`).
+
+Python library shape
+--------------------
+
+An illustrative fragment, not executed by the documentation build::
+
+   from sesscred import get_credentials, SesscredError
+
+   try:
+       cred = get_credentials("example.com", interactive=False)
+   except SesscredError as e:      # configuration or session problem
+       raise SystemExit(f"sesscred: {e}")
+   if cred is None:                # not found, cancelled or refused
+       raise SystemExit("no credential")
+   user, password = cred
+
+The library never prints and never exits. Log messages go to the
+``sesscred`` logger, silent unless the application configures logging.
+
+Password-source plug-ins
+------------------------
+
+A new password source (a secrets service, another password manager) is
+a Python class registered under the ``sesscred.sources`` entry point
+group; see :mod:`sesscred.sources` for the contract and an example.
+Its settings and lookups are checked by ``sesscred config check``
+through the schema it declares (:mod:`sesscred.schema`).
+
+What not to depend on
+---------------------
+
+* The cache's storage layout (keyring descriptions, payload format),
+  the askpass retry files and the KeePassXC association file are
+  internal and may change. Use ``sesscred list`` or
+  :func:`sesscred.list_credentials` to see what is cached.
+* Requester identification reads ``/proc`` and can be fooled by a
+  process running as the same user. It is a safety check that makes the
+  user aware of who is asking, not authentication.
+* The modules documented in :doc:`internals` and :doc:`modules` are not
+  interfaces, whatever their visibility in Python.
