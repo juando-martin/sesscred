@@ -143,3 +143,136 @@ def test_tty_hangup_keeps_the_original_exception(monkeypatch):
         term.close()
         os.close(master)
         os.close(slave)
+
+
+# Save forms ----------------------------------------------------------------
+
+from sesscred.prompt import CHOICE, INFO, Field, Prompter  # noqa: E402
+
+FIELDS = [
+    Field("label", "Label", "sesscred: alice@example.com", required=True),
+    Field("user", "User name", "alice", kind=INFO),
+    Field("collection", "Collection", "Login", kind=CHOICE,
+          choices=("Login", "Work", "-evil", "a|b")),
+]  # fmt: skip
+FORM = Request("sesscred", "Save it?", timeout=30, accept="Save",
+               reject="Don't save")  # fmt: skip
+
+
+class Scripted(Prompter):
+    name = "scripted"
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.shown = []
+
+    @classmethod
+    def usable(cls):
+        return True
+
+    def ask_credentials(self, req):
+        return None
+
+    def confirm(self, req):
+        return False
+
+    def ask_text(self, req, secret=True):
+        return None
+
+    def show_form(self, req, fields):
+        self.shown.append((req, [f.key for f in fields]))
+        return self.answers.pop(0)
+
+
+def test_ask_form_defaults_required_and_info():
+    p = Scripted(["  ", "Work"])
+    values = p.ask_form(FORM, FIELDS)
+    assert values == {"label": "sesscred: alice@example.com",
+                      "collection": "Work", "user": "alice"}  # fmt: skip
+    req, keys = p.shown[0]
+    assert keys == ["label", "collection"]  # info is not a field
+    assert "User name: alice" in req.lines()
+
+
+def test_ask_form_asks_again_then_gives_up():
+    required = [Field("url", "URL", required=True)]
+    p = Scripted([""], ["https://x.example.com"])
+    assert Scripted.ask_form(p, FORM, required) == {
+        "url": "https://x.example.com"
+    }
+    assert "URL is required" in p.shown[1][0].message
+    p = Scripted([""], [""], [""], ["never shown"])
+    assert p.ask_form(FORM, required) is None and len(p.shown) == 3
+    p = Scripted(["bad\x1bvalue"], None)
+    assert p.ask_form(FORM, [Field("x", "X")]) is None
+    assert "X: not a valid value" in p.shown[1][0].message
+
+
+def test_zenity_form(fake):
+    rec = fake((0, "\x1fWork\n"))
+    values = gui.ZenityPrompter().ask_form(FORM, FIELDS)
+    assert values["label"] == "sesscred: alice@example.com"
+    assert values["collection"] == "Work"
+    args = rec.calls[0]
+    assert "--add-entry=Label (empty keeps sesscred: alice@example.com)" in (
+        args
+    )
+    assert "--add-combo=Collection" in args
+    assert "--combo-values=Login|Work" in args  # "-evil" and "a|b" dropped
+    assert "--ok-label=Save" in args and "--cancel-label=Don't save" in args
+    assert "User name: alice" in text_arg(args)
+
+
+def test_yad_form_prefills(fake):
+    rec = fake((0, "my label\x1fWork\x1f\n"))
+    values = gui.YadPrompter().ask_form(FORM, FIELDS)
+    assert values == {"label": "my label", "collection": "Work",
+                      "user": "alice"}  # fmt: skip
+    args = rec.calls[0]
+    assert "--field=Label" in args and "--field=Collection:CBE" in args
+    assert args[-2:] == ["sesscred: alice@example.com",
+                         "^Login\x1eWork\x1ea|b"]  # fmt: skip
+    assert "--button=Don't save:1" in args and "--button=Save:0" in args
+
+
+def test_yad_form_never_passes_an_option_like_default(fake):
+    rec = fake((0, "\x1f\n"))
+    gui.YadPrompter().ask_form(FORM, [Field("u", "User", "--escape-ok")])
+    assert rec.calls[0][-1] == ""
+
+
+def test_kdialog_form_is_a_sequence(fake):
+    rec = fake((0, "\n"), (0, "Work\n"))
+    values = gui.KdialogPrompter().ask_form(FORM, FIELDS)
+    assert values["label"] == "sesscred: alice@example.com"
+    assert values["collection"] == "Work"
+    first, second = rec.calls
+    assert "--inputbox" in first and first[-1] == "sesscred: alice@example.com"
+    assert "--combobox" in second and second[-2:] == ["--default", "Login"]
+    rec = fake((1, ""))
+    assert gui.KdialogPrompter().ask_form(FORM, FIELDS) is None
+
+
+def test_tty_form(monkeypatch):
+    import os
+    import select
+
+    from sesscred.prompt import tty
+
+    master, slave = os.openpty()
+    monkeypatch.setattr(tty, "TTY", os.ttyname(slave))
+    try:
+        os.write(master, b"\nWork\n")
+        values = tty.TtyPrompter().ask_form(FORM, FIELDS)
+        shown = b""
+        while select.select([master], [], [], 0.2)[0]:
+            shown += os.read(master, 4096)
+        shown = shown.decode()
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert values["label"] == "sesscred: alice@example.com"
+    assert values["collection"] == "Work"
+    assert "Label [sesscred: alice@example.com]: " in shown
+    assert "Collection choices: Login, Work" in shown
+    assert "User name: alice" in shown

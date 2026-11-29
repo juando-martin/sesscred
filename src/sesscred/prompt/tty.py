@@ -14,7 +14,8 @@ import select
 import termios
 import time
 
-from . import Answer, Prompter
+from . import CHOICE, Answer, Prompter
+from ..values import display
 
 #: The controlling terminal device.
 TTY = "/dev/tty"
@@ -163,12 +164,39 @@ class TtyPrompter(Prompter):
         try:
             self._header(term, req)
             term.flush_input()  # earlier keystrokes must not answer
-            term.write("Allow? [y/N] ")
+            term.write(f"{display(req.accept, 40)}? [y/N] ")
             answer = term.readline(echo=True).strip().lower()
             return answer in ("y", "yes")
         except _FAILED:
             term.say("\nDenied.\n")
             return False
+        finally:
+            term.close()
+
+    def show_form(self, req, fields):
+        """One line per field, the suggestion in brackets (Enter keeps
+        it), the choices listed above."""
+        term = _open(req)
+        if term is None:
+            return None
+        try:
+            self._header(term, req)
+            term.write(
+                "(Enter keeps the value in brackets; Ctrl-C cancels.)\n"
+            )
+            out = []
+            for f in fields:
+                if f.kind == CHOICE and f.choices:
+                    names = ", ".join(display(c, 60) for c in f.choices)
+                    term.write(f"  {display(f.label, 60)} choices: {names}\n")
+                default = display(f.default, 200)
+                hint = f" [{default}]" if default else ""
+                term.write(f"{display(f.label, 60)}{hint}: ")
+                out.append(term.readline(echo=True))
+            return out
+        except _FAILED:
+            term.say("\nCancelled.\n")
+            return None
         finally:
             term.close()
 

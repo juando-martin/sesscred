@@ -123,3 +123,26 @@ def test_command_name_not_utf8(tmp_path):
     p = process_chain(8, proc=str(tmp_path))[0]
     assert p.comm == "sicherung-grö\udcc3"
     assert p.path == "/home/u/sicherung-größe.sh"
+
+
+@pytest.mark.parametrize(
+    "exe, argv, kind, tty, expected",
+    [
+        ("/usr/bin/bash", ("bash",), "interpreter", 34816, True),
+        ("/usr/bin/bash", ("-bash",), "interpreter", 34816, True),
+        ("/usr/bin/zsh", ("zsh", "-i"), "interpreter", 34816, True),
+        ("/usr/bin/bash", ("bash", "-c", "x"), "interpreter", 34816, False),
+        ("/usr/bin/bash", ("bash", "-lc", "x"), "interpreter", 34816, False),
+        ("/usr/bin/fish", ("fish", "--command", "x"), "interpreter", 1, False),
+        ("/usr/bin/bash", ("bash",), "interpreter", 0, False),  # no tty
+        ("/usr/bin/bash", ("bash", "s.sh"), "script", 34816, False),
+        ("/usr/bin/python3", ("python3",), "interpreter", 34816, False),
+    ],
+)
+def test_is_interactive_shell(exe, argv, kind, tty, expected):
+    from sesscred.process import Process, is_interactive_shell
+
+    proc = Process(pid=10, ppid=1, start=5, comm="x", exe=exe,
+                   argv=argv, cwd="/", tty_nr=tty, path=exe, args="",
+                   kind=kind)  # fmt: skip
+    assert is_interactive_shell(proc) is expected

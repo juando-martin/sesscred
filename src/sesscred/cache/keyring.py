@@ -264,6 +264,16 @@ class KeyringCache(Cache):
                 entry=data.get("entry"),
                 stored=float(data.get("stored") or 0),
                 expires=data.get("expires"),
+                ref=(
+                    data.get("ref")
+                    if isinstance(data.get("ref"), str)
+                    else None
+                ),
+                pending=(
+                    data.get("pending")
+                    if isinstance(data.get("pending"), dict)
+                    else None
+                ),
             )
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
@@ -333,6 +343,8 @@ class KeyringCache(Cache):
                 "entry": entry.entry,
                 "stored": entry.stored,
                 "expires": entry.expires,
+                "ref": entry.ref,
+                "pending": entry.pending,
             },
             separators=(",", ":"),
         ).encode("utf-8")

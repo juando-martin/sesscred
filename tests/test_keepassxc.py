@@ -195,3 +195,170 @@ def test_state_file_not_private_is_reported(server):
     path.chmod(0o644)
     with pytest.raises(SourceUnavailable, match="keepassxc.json"):
         find(server, "nas.home")
+
+
+# Writing (set-login) --------------------------------------------------------
+
+from sesscred.sources import Conflict  # noqa: E402
+from sesscred.sources.keepassxc import DEFAULT_GROUP  # noqa: E402
+
+
+def with_source(server, call, **settings):
+    src = source(server, **settings)
+    try:
+        return call(src)
+    finally:
+        src.close()
+
+
+def test_found_entries_carry_their_uuid(server):
+    server.entries["https://nas.home"] = [NAS]
+    assert find(server, "nas.home").ref == "1"
+
+
+def test_save_fields(server):
+    fields = with_source(
+        server, lambda s: s.save_fields("nas.example.com", "alice", None)
+    )
+    by_key = {f.key: f for f in fields}
+    assert by_key["url"].default == "https://nas.example.com"
+    assert by_key["url"].required
+    assert by_key["user"].kind == "info" and by_key["user"].default == "alice"
+    group = by_key["group"]
+    assert group.default == DEFAULT_GROUP
+    assert group.choices == ("Root", "Internet", "Internet/Shops",
+                             DEFAULT_GROUP)  # fmt: skip
+    assert by_key["title"].default == "nas.example.com"
+    fields = with_source(server, lambda s: s.save_fields("myhost[sudo]", "a",
+                                                         None),
+                         group="Internet")  # fmt: skip
+    by_key = {f.key: f for f in fields}
+    assert (
+        by_key["url"].default == "" and by_key["group"].default == "Internet"
+    )
+    lookup = {"url": "https://intranet.example.com:8443/login"}
+    fields = with_source(server, lambda s: s.save_fields("x", "a", lookup))
+    assert {f.key: f for f in fields}["title"].default == (
+        "intranet.example.com:8443"
+    )
+
+
+def save(server, values, domain="nas.example.com", user="alice", pw="pw"):
+    return with_source(
+        server, lambda s: s.save(domain, user, pw, None, values)
+    )
+
+
+def test_save_adds_an_entry_in_the_chosen_group(server):
+    saved = save(server, {"url": "nas.example.com", "group": "Internet"})
+    (entry,) = server.entries["https://nas.example.com"]
+    assert (entry["login"], entry["password"], entry["group"]) == (
+        "alice", "pw", "g1",
+    )  # fmt: skip
+    assert saved.ref == entry["uuid"] and saved.entry == "nas.example.com"
+    (request,) = server.set_logins
+    assert request["groupUuid"] == "g1" and request["group"] == "Internet"
+    assert "uuid" not in request
+
+
+def test_save_in_the_default_group_sends_no_group(server):
+    save(server, {"url": "https://nas.example.com", "group": DEFAULT_GROUP})
+    assert "groupUuid" not in server.set_logins[0]
+
+
+def test_save_creates_a_new_group_when_allowed(server):
+    save(server, {"url": "https://a.example.com", "group": "Work/VPN"})
+    assert server.set_logins[0]["groupUuid"].startswith("g")
+    assert "create-new-group" in server.log
+    server.allow_group = False
+    with pytest.raises(SourceUnavailable, match="KeePassXC"):
+        save(server, {"url": "https://b.example.com", "group": "Other"})
+
+
+def test_save_never_overwrites_and_checks_the_result(server):
+    server.entries["https://nas.example.com"] = [
+        {"login": "alice", "password": "old", "name": "NAS", "uuid": "7"}
+    ]
+    with pytest.raises(Conflict, match="another password for alice"):
+        save(server, {"url": "https://nas.example.com"})
+    same = save(server, {"url": "https://nas.example.com"}, pw="old")
+    assert same.ref == "7" and server.set_logins == []
+    server.store = False
+    with pytest.raises(SourceUnavailable, match="did not store"):
+        save(server, {"url": "https://other.example.com"})
+    with pytest.raises(SourceUnavailable, match="not a URL"):
+        save(server, {"url": "https://"})
+
+
+def test_update(server):
+    server.entries["https://nas.example.com"] = [
+        {"login": "alice", "password": "old", "name": "NAS", "uuid": "7"},
+        {"login": "", "password": "pass", "name": "Key", "uuid": "8"},
+    ]
+
+    def update(ref, user="alice", domain="nas.example.com"):
+        return with_source(
+            server, lambda s: s.update(ref, domain, user, "new", None)
+        )
+
+    saved = update("7")
+    assert (saved.ref, saved.entry) == ("7", "NAS")
+    assert server.entries["https://nas.example.com"][0]["password"] == "new"
+    assert server.set_logins[-1]["uuid"] == "7"
+    with pytest.raises(Conflict, match="no longer matches"):
+        update("7", user="bob")
+    with pytest.raises(Conflict, match="no longer matches"):
+        update("99")
+    with pytest.raises(Conflict, match="without a user"):
+        update("8", user="")
+    with pytest.raises(Conflict, match="no URL"):
+        update("7", domain="myhost[sudo]")
+    server.allow_update = False
+    with pytest.raises(SourceUnavailable, match="refused in KeePassXC"):
+        update("7")
+
+
+def test_engine_saves_then_updates_in_keepassxc(server):
+    from sesscred.cache.memory import MemoryCache
+    from sesscred.config import parse
+    from sesscred.engine import Engine
+    from sesscred.prompt import Answer, Prompter
+    from sesscred.requester import Requester
+
+    class User(Prompter):
+        name = "user"
+        typed = ["first", "second"]
+
+        @classmethod
+        def usable(cls):
+            return True
+
+        def ask_credentials(self, req):
+            return Answer("alice", User.typed.pop(0))
+
+        def confirm(self, req):
+            return req.accept == "Update"
+
+        def ask_text(self, req, secret=True):
+            return None
+
+        def show_form(self, req, fields):
+            return ["now" if f.key == "when" else "" for f in fields]
+
+    text = (f'[defaults]\nsources = ["keepassxc"]\nsave = ["keepassxc"]\n'
+            f'[source.keepassxc]\nsocket = "{server.path}"\n')  # fmt: skip
+    cache = MemoryCache()
+
+    def engine():
+        return Engine(parse(text), cache=cache, prompter=User(),
+                      requester=Requester((), ()))  # fmt: skip
+
+    assert engine().get("nas.example.com").credential == ("alice", "first")
+    (entry,) = server.entries["https://nas.example.com"]
+    assert entry["password"] == "first"
+    hit = cache.get("nas.example.com")
+    assert (hit.source, hit.ref) == ("keepassxc", entry["uuid"])
+    r = engine().get("nas.example.com", retry=True)
+    assert r.credential == ("alice", "second")
+    assert entry["password"] == "second"
+    assert server.set_logins[-1]["uuid"] == entry["uuid"]

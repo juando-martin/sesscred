@@ -41,6 +41,7 @@ __all__ = [
     "get_credentials",
     "list_credentials",
     "forget_credentials",
+    "save_credential",
     "Credential",
     "EntryInfo",
     "SesscredError",
@@ -151,3 +152,32 @@ def forget_credentials(
     if (domain is None) == (not all):
         raise ValueError("give a domain or all=True, not both")
     return _engine(config, name).forget(domain, user, everything=all)
+
+
+def save_credential(domain, user=None, *, to=None, config=None, name=None):
+    """Store a cached credential in a password source, after asking.
+
+    Shows the source's save form (sesscred's own dialog); nothing is
+    written unless the user chooses *Save*. Use it once a credential is
+    known to work, for example after a successful login.
+
+    Args:
+        domain: The domain of the cached credential.
+        user: The user, or None for the domain's cached entry.
+        to: The source to store it in, e.g. ``"secretservice"``;
+            default the first ``save`` source of the domain's policy.
+        config: Configuration file, as for :func:`get_credentials`.
+        name: Cache name instead of ``session.name``.
+
+    Returns:
+        str or None: The source it was stored in, or None: not cached,
+        cancelled, no source can store it, or the store refused (the
+        reason is logged).
+
+    Raises:
+        UsageError: Invalid domain, user or cache name.
+        ConfigError: The configuration file is invalid or unsafe.
+        SessionError: The session cache cannot be used here.
+    """
+    result = _engine(config, name).save(domain, user, to=to)
+    return result.source if result.ok else None

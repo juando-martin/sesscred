@@ -15,6 +15,7 @@ from sesscred.cache.memory import MemoryCache
 from sesscred.config import parse
 from sesscred.engine import Engine
 from sesscred.errors import ConfigError, SourceUnavailable
+from sesscred.sources import Conflict
 from sesscred.requester import Requester
 from sesscred.sources import SourceContext, registry
 from sesscred.sources.secretservice import (
@@ -148,6 +149,7 @@ def test_settings_are_checked():
         "unlock": False,
         "timeout": None,
         "search": ("network",),
+        "collection": "default",
     }
     with pytest.raises(ConfigError, match='expected one of "sesscred"'):
         parse(text + 'search = ["kwallet"]\n')
@@ -478,3 +480,145 @@ def test_missing_secretstorage(real_bus, monkeypatch):
     monkeypatch.setattr(builtins, "__import__", no_secretstorage)
     with pytest.raises(SourceUnavailable, match=r"sesscred\[secretservice\]"):
         find("d")
+
+
+# Writing, against the real gnome-keyring ------------------------------------
+
+
+def writer():
+    return source(collection="default")
+
+
+def items(collection):
+    return {i.get_label(): i for i in collection.get_all_items()}
+
+
+def test_real_save_fields(keyring, real_bus):
+    src = writer()
+    try:
+        fields = {
+            f.key: f for f in src.save_fields("nas.example.com", "alice", None)
+        }
+    finally:
+        src.close()
+    assert fields["label"].default == "sesscred: alice@nas.example.com"
+    assert fields["user"].kind == "info" and fields["user"].default == "alice"
+    collection = fields["collection"]
+    assert collection.default == keyring.get_label()
+    assert collection.default in collection.choices
+
+
+def test_real_save_find_and_replace(keyring, real_bus):
+    values = {"label": "sesscred: alice@nas", "collection": "default"}
+    src = writer()
+    try:
+        saved = src.save("nas.example.com", "alice", "pw-1", None, values)
+        found = src.find("nas.example.com", "alice", None)
+        assert (found.password, found.ref) == ("pw-1", saved.ref)
+        # Saving again replaces sesscred's own item.
+        again = src.save("nas.example.com", "alice", "pw-2", None,
+                         dict(values, label="renamed"))  # fmt: skip
+        assert again.ref == saved.ref
+    finally:
+        src.close()
+    (item,) = keyring.get_all_items()
+    assert item.get_label() == "renamed" and item.get_secret() == b"pw-2"
+    attributes = item.get_attributes()
+    assert attributes["xdg:schema"] == SCHEMA
+    assert attributes["service"] == "nas.example.com"
+    assert attributes["username"] == "alice"
+    assert attributes["application"] == "sesscred"
+
+
+def test_real_save_never_overwrites_a_foreign_item(keyring, real_bus):
+    keyring.create_item("python-keyring", {"service": "d", "username": "bob"},
+                        b"theirs")  # fmt: skip
+    values = {"label": "x", "collection": "default"}
+    src = writer()
+    try:
+        with pytest.raises(Conflict, match="python-keyring"):
+            src.save("d", "bob", "mine", None, values)
+        same = src.save("d", "bob", "theirs", None, values)
+        assert same.entry == "python-keyring"
+        # Another user's item is no conflict.
+        src.save("d", "carol", "hers", None, values)
+    finally:
+        src.close()
+    assert sorted(items(keyring)) == ["python-keyring", "x"]
+    assert items(keyring)["python-keyring"].get_secret() == b"theirs"
+
+
+def test_real_save_unknown_collection(keyring, real_bus):
+    src = writer()
+    try:
+        with pytest.raises(SourceUnavailable, match='no collection "Nope"'):
+            src.save("d", "u", "p", None, {"label": "x", "collection": "Nope"})
+    finally:
+        src.close()
+
+
+def test_real_update_checks_the_item(keyring, real_bus):
+    item = keyring.create_item(
+        "git", {"server": "git.example.com", "user": "bob"}, b"old"
+    )
+    src = writer()
+    try:
+        saved = src.update(item.item_path, "git.example.com", "bob", "new",
+                           None)  # fmt: skip
+        assert saved.ref == item.item_path
+        with pytest.raises(Conflict, match="no longer matches"):
+            src.update(item.item_path, "other.example.com", "bob", "x", None)
+        with pytest.raises(Conflict, match="no longer matches"):
+            src.update(item.item_path, "git.example.com", "carol", "x", None)
+        with pytest.raises(Conflict, match="no longer exists"):
+            src.update(item.item_path + "9", "git.example.com", "bob", "x",
+                       None)  # fmt: skip
+    finally:
+        src.close()
+    assert item.get_secret() == b"new"
+
+
+def test_real_locked_collection_is_not_written(keyring, real_bus):
+    keyring.lock()
+    src = writer()
+    try:
+        with pytest.raises(SourceUnavailable, match="locked"):
+            src.save(
+                "d", "u", "p", None, {"label": "x", "collection": "default"}
+            )
+    finally:
+        src.close()
+
+
+def test_real_engine_saves_what_was_typed(keyring, real_bus):
+    from sesscred.prompt import Answer, Prompter
+
+    class Typist(Prompter):
+        name = "typist"
+
+        @classmethod
+        def usable(cls):
+            return True
+
+        def ask_credentials(self, req):
+            return Answer("alice", "typed-pw")
+
+        def confirm(self, req):
+            return False
+
+        def ask_text(self, req, secret=True):
+            return None
+
+        def show_form(self, req, fields):
+            return ["" if f.key != "when" else "now" for f in fields]
+
+    text = (
+        '[defaults]\nsources = ["secretservice"]\nsave = ["secretservice"]\n'
+    )
+    e = Engine(parse(text), cache=MemoryCache(), prompter=Typist(),
+               requester=Requester((), ()))  # fmt: skip
+    assert e.get("nas.example.com").credential == ("alice", "typed-pw")
+    (item,) = keyring.get_all_items()
+    assert item.get_secret() == b"typed-pw"
+    assert item.get_label() == "sesscred: alice@nas.example.com"
+    assert e.cache.get("nas.example.com").source == "secretservice"

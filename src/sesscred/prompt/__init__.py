@@ -15,15 +15,20 @@ timeout means "cancelled" or "no", never "yes".
 """
 
 import abc
+import dataclasses
 import os
 import shutil
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..values import display
+from ..values import _has_control, display
 
 #: Most lines of a message shown (ssh's host-key question has several).
 MESSAGE_LINES = 20
+#: Times a form is shown again when a value is missing or invalid.
+FORM_TRIES = 3
+#: Longest value accepted in a form field, in characters.
+FIELD_MAX = 1000
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,10 @@ class Request:
     details: tuple = ()
     #: Seconds before the dialog gives up (counts as cancelled).
     timeout: int = 120
+    #: Label of the button that says yes (questions, forms).
+    accept: str = "Allow"
+    #: Label of the button that says no (the default).
+    reject: str = "Deny"
 
     def lines(self):
         """Return the message and details as sanitised display lines.
@@ -75,6 +84,71 @@ class Answer:
     user: str
     #: The password, exactly as typed.
     password: str = field(repr=False)
+
+
+#: The kinds of a :class:`Field`, in order: free text; a value picked
+#: from ``choices`` (or typed, where the dialog allows); text shown but
+#: not editable.
+TEXT, CHOICE, INFO = "text", "choice", "info"
+
+
+@dataclass(frozen=True)
+class Field:
+    """One field of a form (:meth:`Prompter.ask_form`).
+
+    Labels, defaults and choices are sanitised before they are shown.
+    """
+
+    #: Key of the value in the returned ``dict``.
+    key: str
+    #: What the dialog shows next to the field.
+    label: str
+    #: The suggested value; an empty answer keeps it.
+    default: str = ""
+    #: :data:`TEXT`, :data:`CHOICE` or :data:`INFO`.
+    kind: str = TEXT
+    #: Values offered for a :data:`CHOICE`.
+    choices: tuple = ()
+    #: The form is shown again while this field is empty.
+    required: bool = False
+    #: For a :data:`CHOICE`: only one of ``choices`` is accepted (yad
+    #: lets the user type anything in a combo box).
+    strict: bool = False
+
+
+def finish_form(fields, raw):
+    """Check the raw answers of a form.
+
+    Surrounding whitespace is removed; an empty answer takes the field's
+    default.
+
+    Args:
+        fields: The editable :class:`Field` objects, in order.
+        raw: Their answers, as strings.
+
+    Returns:
+        tuple: ``(values, problem)``: a dict and None, or None and a
+        message to show when asking again.
+    """
+    values = {}
+    for f, value in zip(fields, raw):
+        value = value.strip() or f.default
+        if _has_control(value) or len(value) > FIELD_MAX:
+            return None, f"{f.label}: not a valid value"
+        if f.required and not value:
+            return None, f"{f.label} is required"
+        if f.strict and value and value not in f.choices:
+            return None, f"{f.label}: choose one of " + ", ".join(f.choices)
+        values[f.key] = value
+    return values, None
+
+
+def as_argument(value, limit=300):
+    """Return a default or choice sanitised for a dialog tool's command
+    line, or ``""`` if the tool could take it for an option (it starts
+    with ``-``); an empty answer still keeps the real default."""
+    value = display(value, limit)
+    return "" if value.startswith("-") else value
 
 
 class Prompter(abc.ABC):
@@ -129,6 +203,55 @@ class Prompter(abc.ABC):
         Returns:
             str or None: The text, or None if cancelled.
         """
+
+    def ask_form(self, req, fields):
+        """Show a form; return its values, or None if cancelled.
+
+        :data:`INFO` fields are shown with the message. A form with a
+        missing required value or an invalid one is shown again, with
+        the problem, up to :data:`FORM_TRIES` times.
+
+        Args:
+            req: The :class:`Request`; ``accept`` and ``reject`` label
+                the buttons.
+            fields: :class:`Field` objects.
+
+        Returns:
+            dict or None: Field key to value (info fields give their
+            default), or None if cancelled, closed or timed out.
+        """
+        editable = [f for f in fields if f.kind != INFO]
+        info = tuple(
+            f"{display(f.label, 60)}: {display(f.default, 200)}"
+            for f in fields
+            if f.kind == INFO
+        )
+        req = dataclasses.replace(req, details=info + tuple(req.details))
+        shown = req
+        for _ in range(FORM_TRIES):
+            raw = self.show_form(shown, editable)
+            if raw is None or len(raw) != len(editable):
+                return None
+            values, problem = finish_form(editable, raw)
+            if problem is None:
+                values.update(
+                    {f.key: f.default for f in fields if f.kind == INFO}
+                )
+                return values
+            shown = dataclasses.replace(
+                req, message=f"{req.message}\n\n{problem}"
+            )
+        return None
+
+    def show_form(self, req, fields):
+        """Show the editable fields of a form once (for
+        :meth:`ask_form`).
+
+        Returns:
+            list or None: One raw answer per field, or None if
+            cancelled. The default shows nothing and cancels.
+        """
+        return None
 
     def notify(self, req):
         """Show a message that needs no answer (askpass notifications).

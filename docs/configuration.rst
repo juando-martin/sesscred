@@ -127,6 +127,17 @@ Without a lookup, a domain that looks like a host name is searched as
 searched. When several entries match, the first one KeePassXC returns
 is used.
 
+Saving to KeePassXC (``save = ["keepassxc"]``) adds an entry through the
+same connection, without a KeePassXC dialog, in the group chosen in the
+form (``group`` above sets the suggestion; typing a new path such as
+``Work/VPN`` creates it, after KeePassXC asks). KeePassXC sets the
+entry's title from the URL's host, and keeps the change until it saves
+the database (at once with *Automatically save after every change*).
+The URL is how sesscred finds the entry again: for a domain that is not
+a host name (``myhost[sudo]``), give the same URL in a
+``keepassxc = "URL"`` lookup. An existing entry with the same URL and
+user but another password is never overwritten.
+
 Desktop keyring: ``[source.secretservice]``
 -------------------------------------------
 
@@ -174,6 +185,51 @@ next source, leaving the dialog open.
 The keyring has no access control of its own: once it is unlocked, any
 program running as you can read all of it. ``confirm`` only covers what
 programs get *through* sesscred.
+
+Saving what you type: ``save``
+------------------------------
+
+With ``save`` in ``[defaults]`` or a block, sesscred offers to keep a
+credential you type in a password source, so the next session finds it
+there::
+
+   [defaults]
+   sources = ["keepassxc", "secretservice"]
+   save = ["secretservice"]
+
+   [[credential]]
+   domain = "myhost[sudo]"
+   save = []                  # never offer for sudo passwords
+
+With several sources (``save = ["keepassxc", "secretservice"]``), a first
+dialog asks where to save, the first one pre-selected. ``save = ["*"]``
+offers every source that can store credentials.
+
+After you type a credential, a form shows what will be stored,
+pre-filled: for the desktop keyring the label, the user and the
+collection; for KeePassXC the URL, the user, the group and the title
+KeePassXC will give the entry. Nothing is written unless you press
+*Save*. The form also asks when:
+
+*when it works* (the default)
+   sesscred waits for a sign that the password was right. For sudo and
+   ssh: they did not ask again (they always do after a wrong
+   password). For scripts: another program reused it from the cache
+   without a retry. A wrong password discards it, and the right one
+   you type next is offered instead.
+*now*
+   Store it at once. This is the suggestion when you run
+   ``sesscred get`` yourself at a shell prompt, since nothing else will
+   show that the password worked.
+
+When a password from a ``save`` source turns out to be wrong (sudo or
+ssh ask again, or ``sesscred get --retry``), sesscred asks whether to
+update that same item with the one you type (KeePassXC asks to confirm
+that too, unless *Always allow updating entries* is set in its browser
+settings). ``sesscred save DOMAIN`` stores a cached credential later,
+asking where when no ``save`` source is configured (``--to SOURCE``
+chooses), and ``sesscred list`` shows the saves still waiting. sesscred never overwrites an item created by another
+program with a different password, and never deletes anything.
 
 More source instances: ``[source.NAME]`` with ``type``
 -------------------------------------------------------

@@ -98,6 +98,20 @@ An illustrative fragment, not executed by the documentation build::
 The library never prints and never exits. Log messages go to the
 ``sesscred`` logger, silent unless the application configures logging.
 
+Saving a credential once it works
+---------------------------------
+
+A script that knows its login succeeded (an HTTP 200, a mount that
+worked) can store the credential at once instead of waiting for
+sesscred's own evidence::
+
+   creds=$(sesscred get nas.example.com) || exit 1
+   ... log in ...  && sesscred save nas.example.com
+
+or, from Python, :func:`sesscred.save_credential`. Both show the save
+form (nothing is written without *Save*), or commit the save already
+approved with *when it works*.
+
 Password-source plug-ins
 ------------------------
 
@@ -105,7 +119,9 @@ A new password source (a secrets service, another password manager) is
 a Python class registered under the ``sesscred.sources`` entry point
 group; see :mod:`sesscred.sources` for the contract and an example.
 Its settings and lookups are checked by ``sesscred config check``
-through the schema it declares (:mod:`sesscred.schema`).
+through the schema it declares (:mod:`sesscred.schema`). A source that
+can store credentials also derives from :class:`sesscred.sources.Writer`
+and describes its save form with ``save_fields()``.
 
 What not to depend on
 ---------------------

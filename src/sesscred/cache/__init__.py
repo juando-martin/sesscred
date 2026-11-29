@@ -41,6 +41,14 @@ class Entry:
     stored: float = 0.0
     #: When it expires, in seconds since the epoch, or None (session).
     expires: Optional[float] = None
+    #: The source's handle of the item (see
+    #: :attr:`sesscred.sources.Found.ref`), so a wrong password can be
+    #: corrected in the same item; or None.
+    ref: Optional[str] = None
+    #: A save the user approved, waiting for evidence that the password
+    #: works (DESIGN §7a): a JSON-compatible ``dict`` with no secrets,
+    #: or None.
+    pending: Optional[dict] = None
 
     def info(self):
         """Return the entry without its password, as :class:`EntryInfo`."""
@@ -51,6 +59,7 @@ class Entry:
             self.entry,
             self.stored,
             self.expires,
+            (self.pending or {}).get("to"),
         )
 
 
@@ -73,6 +82,8 @@ class EntryInfo(NamedTuple):
     stored: float
     #: Expiry time (seconds since the epoch), or None.
     expires: Optional[float]
+    #: The source a pending save will store it in, or None.
+    pending: Optional[str] = None
 
 
 class Cache(abc.ABC):
@@ -158,7 +169,7 @@ class Cache(abc.ABC):
         return [(e.domain, e.user) for e in self.entries()]
 
 
-def make_entry(domain, user, password, source, entry=None, ttl=None):
+def make_entry(domain, user, password, source, entry=None, ttl=None, ref=None):
     """Create an :class:`Entry` stored now.
 
     Args:
@@ -168,6 +179,7 @@ def make_entry(domain, user, password, source, entry=None, ttl=None):
         source: Source name, or ``"prompt"``.
         entry: Source's label for it, or None.
         ttl: Seconds until it expires, or None for the session.
+        ref: The source's handle of the item, or None.
 
     Returns:
         Entry: With ``stored`` set to now and ``expires`` computed.
@@ -181,6 +193,7 @@ def make_entry(domain, user, password, source, entry=None, ttl=None):
         entry=entry,
         stored=now,
         expires=now + ttl if ttl else None,
+        ref=ref,
     )
 
 

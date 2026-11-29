@@ -11,6 +11,19 @@
   KWallet 6) over D-Bus. Finds python-keyring items, network passwords
   (as stored by git's libsecret helper) and items selected by
   attributes; unlocks the keyring with its own dialog when allowed.
+- Saving what you type: the new `save` policy setting names sources
+  that may store a typed credential. A form (pre-filled; label and
+  collection for the keyring) asks first, and by default the credential
+  is stored only once it has worked (sudo or ssh did not ask again,
+  another program reused it; typed at a shell prompt, the form suggests
+  saving at once). After a wrong stored password, sesscred
+  offers to update that item. New `sesscred save` command and
+  `save_credential()` function; `sesscred list` shows pending saves.
+  The `secretservice` source can store items (`collection` setting),
+  and so can `keepassxc` (URL, group and title in the form; `group`
+  setting; updates confirmed by KeePassXC). With several `save`
+  sources, or `save = ["*"]` (every source that can), a first dialog
+  asks where; `sesscred save` without configured sources asks too.
 - Plug-in interface: sources derive from `Reader` and/or `Writer`;
   `Found` gains `ref`; new `Saved` and `Conflict`. Plug-ins written for
   0.1 still work as readers. `save` is now a reserved name.

@@ -299,7 +299,10 @@ class Client:
 
     # Requests --------------------------------------------------------------
 
-    def request(self, action, payload, trigger_unlock=False, timeout=None):
+    def request(
+        self, action, payload, trigger_unlock=False, timeout=None,
+        status=False,
+    ):  # fmt: skip
         """Send an encrypted request and return the decrypted reply.
 
         Args:
@@ -308,6 +311,9 @@ class Client:
             trigger_unlock: Ask KeePassXC to show its unlock dialog if
                 the database is locked.
             timeout: Seconds to wait instead of :attr:`timeout`.
+            status: The decrypted reply reports its outcome in an
+                ``error`` field (``"success"`` or ``"error"``), as
+                ``set-login`` does; it is returned, not raised.
 
         Returns:
             dict: The decrypted reply.
@@ -348,7 +354,9 @@ class Client:
             raise ProtocolError("cannot decrypt reply") from None
         if not isinstance(data, dict):
             raise ProtocolError("reply is not a JSON object")
-        self._check_error(data)
+        if not status or "errorCode" in data:
+            # With status, "error" holds the outcome: the caller reads it.
+            self._check_error(data)
         if data.get("success") not in ("true", True):
             raise ProtocolError("request not successful")
         return data
@@ -434,6 +442,100 @@ class Client:
             raise
         entries = data.get("entries") or []
         return [e for e in entries if isinstance(e, dict)]
+
+    def set_login(self, url, login, password, ident, uuid=None,
+                  group_uuid=None, group=None, timeout=None):  # fmt: skip
+        """Add an entry, or update the entry ``uuid`` (``set-login``).
+
+        KeePassXC adds an entry without asking, in the group
+        ``group_uuid`` (else its "KeePassXC-Browser Passwords" group);
+        an update shows its own confirmation unless the user allowed
+        updates in its settings. It cannot update an entry with an
+        empty user name, and an unknown ``uuid`` adds a new entry.
+
+        Args:
+            url: The entry's URL (KeePassXC derives the title from it).
+            login: The user name.
+            password: The password.
+            ident: Association ID.
+            uuid: The entry to update, or None to add one.
+            group_uuid: The group's UUID, or None.
+            group: The group's name (sent with ``group_uuid``).
+            timeout: Seconds to wait (an update may wait for the user).
+
+        Returns:
+            bool: True if KeePassXC reported success. It reports
+            success for every add, even one it could not make.
+
+        Raises:
+            KpxcError, ProtocolError, TimeoutError, OSError: As
+                :meth:`request`.
+        """
+        payload = {"url": url, "submitUrl": url, "id": ident,
+                   "login": login, "password": password}  # fmt: skip
+        if uuid:
+            payload["uuid"] = uuid
+        if group_uuid:
+            payload["groupUuid"] = group_uuid
+            payload["group"] = group or ""
+        data = self.request("set-login", payload, timeout=timeout,
+                            status=True)  # fmt: skip
+        return data.get("error") in (None, "", "success")
+
+    def database_groups(self):
+        """Return the database's groups (``get-database-groups``).
+
+        Returns:
+            list: ``(path, uuid)`` pairs, the root first (its own name),
+            then every group below it as ``Parent/Child`` paths, the
+            form ``create-new-group`` and ``findGroupByPath`` use.
+
+        Raises:
+            KpxcError, ProtocolError, TimeoutError, OSError: As
+                :meth:`request`.
+        """
+        data = self.request("get-database-groups", {})
+        groups = data.get("groups")
+        if isinstance(groups, dict):  # KeePassXC 2.7 nests it once more
+            groups = groups.get("groups")
+        out = []
+
+        def walk(nodes, prefix):
+            for node in nodes if isinstance(nodes, list) else ():
+                if not isinstance(node, dict):
+                    continue
+                name, uuid = node.get("name"), node.get("uuid")
+                if not isinstance(name, str) or not isinstance(uuid, str):
+                    continue
+                path = f"{prefix}/{name}" if prefix else name
+                out.append((path, uuid))
+                walk(node.get("children"), path)
+
+        for root in groups if isinstance(groups, list) else ():
+            if isinstance(root, dict) and isinstance(root.get("uuid"), str):
+                out.append((str(root.get("name") or "Root"), root["uuid"]))
+                walk(root.get("children"), "")
+        return out
+
+    def create_group(self, path, timeout=None):
+        """Create a group, or find it if it exists (``create-new-group``).
+
+        KeePassXC asks the user before creating a new group.
+
+        Args:
+            path: ``Parent/Child`` path below the root.
+            timeout: Seconds to wait for the user.
+
+        Returns:
+            tuple: ``(name, uuid)`` of the group.
+
+        Raises:
+            KpxcError: Refused or impossible, and other errors as
+                :meth:`request`.
+        """
+        data = self.request("create-new-group", {"groupName": path},
+                            timeout=timeout)  # fmt: skip
+        return data.get("name"), data.get("uuid")
 
     def wait_signal(self, name, timeout):
         """Wait for an unsolicited signal from KeePassXC.

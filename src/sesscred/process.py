@@ -508,3 +508,23 @@ def is_alive(pid, start, proc="/proc"):
     """
     info = read_process(pid, proc)
     return info is not None and info.start == start
+
+
+def is_interactive_shell(proc):
+    """True if ``proc`` is an interactive shell on a terminal: a shell
+    with no script and no ``-c`` command, with a controlling terminal.
+
+    Args:
+        proc: A :class:`Process`.
+    """
+    if proc.kind != "interpreter" or not proc.tty_nr:
+        return False
+    name = os.path.basename(proc.exe or (proc.argv[0] if proc.argv else ""))
+    if name.lstrip("-") not in _SHELLS:
+        return False
+    for arg in proc.argv[1:]:
+        if arg == "--command" or (
+            arg.startswith("-") and not arg.startswith("--") and "c" in arg
+        ):
+            return False
+    return True

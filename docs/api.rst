@@ -44,11 +44,13 @@ Library
 
 .. autofunction:: forget_credentials
 
+.. autofunction:: save_credential
+
 .. autoclass:: Credential
    :members: user, password
 
 .. autoclass:: EntryInfo
-   :members: domain, user, source, entry, stored, expires
+   :members: domain, user, source, entry, stored, expires, pending
 
 Exceptions
 ----------

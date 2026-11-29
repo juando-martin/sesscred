@@ -188,6 +188,21 @@ def build_parser():
                    "the password, or JSON")  # fmt: skip
 
     p = sub.add_parser(
+        "save", parents=[common],
+        help="store a cached credential in a password source",
+        description="Store the cached credential of DOMAIN (and USER) in "
+        "a password source such as the desktop keyring, after showing "
+        "its save form. Use it once the credential is known to work.",
+    )  # fmt: skip
+    _domain_user(p)
+    from .completion import writer_completer
+
+    p.add_argument("--to", metavar="SOURCE",
+                   help="the source to store it in (default: the first "
+                   "of the policy's save setting)",
+                   ).completer = writer_completer  # fmt: skip
+
+    p = sub.add_parser(
         "list", parents=[common], help="list cached entries",
         description="List the cached entries, optionally only those of "
         "DOMAIN (and USER). Passwords are never shown.",
@@ -340,6 +355,19 @@ def cmd_get(args):
     return EXIT_OK
 
 
+def cmd_save(args):
+    """``save``: store a cached credential in a source (exit 0 saved, 1
+    not cached, cancelled or refused, 3 the store failed)."""
+    from .engine import Status
+
+    result = _engine(args).save(args.domain, args.user, to=args.to)
+    if result.ok:
+        print(f"Saved in {result.source}.")
+        return EXIT_OK
+    sys.stderr.write(f"sesscred: {result.message}\n")
+    return EXIT_ERROR if result.status is Status.FAILED else EXIT_NONE
+
+
 def _when(timestamp):
     """Format a time for ``list``: ``YYYY-MM-DD HH:MM``, or ``-``."""
     if not timestamp:
@@ -366,11 +394,13 @@ def cmd_list(args):
     table = [("DOMAIN", "USER", "SOURCE", "STORED", "EXPIRES")]
     for e in rows:
         source = e.source + (f": {e.entry}" if e.entry else "")
+        if e.pending:
+            source += f" (save to {e.pending} when it works)"
         table.append(
             (
                 display(e.domain, 60),
                 display(e.user, 40),
-                display(source, 50),
+                display(source, 70),
                 _when(e.stored),
                 _when(e.expires) if e.expires else "logout",
             )
@@ -527,6 +557,7 @@ def cmd_completion(args):
 #: Subcommand name to function.
 COMMANDS = {
     "get": cmd_get,
+    "save": cmd_save,
     "list": cmd_list,
     "forget": cmd_forget,
     "run": cmd_run,

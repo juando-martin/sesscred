@@ -45,6 +45,8 @@ boundary**.
   outlive the session in the cache, are never written to a terminal,
   log or command line by sesscred, and a credential the configuration
   says to confirm is never released without an explicit "yes".
+  sesscred writes to a persistent store only after the user said yes
+  in its dialog (§7a).
 
 Requester identification (§8) reads `/proc` and is therefore advisory.
 Its result is shown to the user and used for policy, never trusted as
@@ -120,11 +122,13 @@ Known limits, which the documentation must state:
  typing allowed? ◄──────────────────────────────────┘
    │ yes        └──no──────────────────────────────► NOTHING
    ▼
- dialog asks to type ──typed──► store if allowed ─► RETURN
+ dialog asks to type ──typed──► OFFER WRITE ─► store if allowed ─► RETURN
    └──cancelled / timeout──────────────────────────► NOTHING
 
  CONFIRM: only when the policy requires it for this requester (§7);
           otherwise "approved" without asking.
+OFFER WRITE: only with `save` sources (§7a): after a retry, "update
+          the item it came from?"; otherwise the save form.
 ```
 
 1. Validate the domain and user (§11.1). Load the configuration and
@@ -149,8 +153,13 @@ Known limits, which the documentation must state:
 7. If typing is allowed (`input = true` in the policy and the caller
    did not ask for `--no-input`), show the password dialog, which names
    the requester. A credential the user types is approved by typing it:
-   no separate confirmation. Store it if `cache` allows and return it.
+   no separate confirmation. If the policy has `save` sources, offer
+   to store it there (§7a). Store it in the cache if `cache` allows and
+   return it.
 8. Otherwise, or if the user cancels, return nothing.
+
+Every query first settles the pending saves whose evidence has arrived
+(§7a.3), when the configuration has `save` sources.
 
 A source's or dialog's failure is reported on stderr (without secrets)
 and treated as "nothing found" for that step; failure to *store* in the
@@ -185,6 +194,7 @@ For each request the policy (§10.4) gives:
 | `blocked` | list of requester names | `[]` | Requesters always refused, without asking. |
 | `input` | `true` / `false` | `true` | Whether the user may be asked to type this credential. |
 | `sources` | list of source names | `[]` | Sources to ask, in order. |
+| `save` | list of source names | `[]` | Sources that may store what the user types, always after asking (§7a). |
 
 Decision for releasing a credential to the current requester:
 
@@ -202,6 +212,83 @@ A denial ends the query: exit status 1, message on stderr.
 The confirmation dialog shows the domain, the user, where the
 credential comes from (cache / KeePassXC entry title), the requester
 (§8.4) and the controlling terminal. Its default button is "No".
+
+## 7a. Writing to sources
+
+sesscred stores credentials in persistent stores (the desktop keyring,
+later KeePassXC) only in these cases, all inside the session lock and
+all after the user said yes in a sesscred dialog:
+
+| Flow | When | Dialog |
+| --- | --- | --- |
+| F2 save | the user typed a credential and the policy has `save` sources | with several usable ones, "Save to" (the first pre-selected); then that source's save form |
+| F3 update | a retry (§9) forgot an entry that came from a `save` source and names its item (`ref`), and the user typed a new password for the same user | "Update the password of USER for DOMAIN in SOURCE (ENTRY)?", Update / Keep, default Keep |
+| F4 explicit | `sesscred save DOMAIN [USER] [--to SOURCE]`, `save_credential()` | as F2, with the policy's `save` sources, else every source that can write (a pending save is committed without a dialog) |
+
+Never in the background, never from a source's lookup, never because
+of a cache hit alone. Nothing is ever deleted from a store.
+
+`save = ["*"]` stands for every source instance that can write, in the
+order of `config check`. "Save to" accepts only the names it offers.
+
+### 7a.1 The save form
+
+One dialog with every field that matters for the target store,
+pre-filled, from `Writer.save_fields()`: for the Secret Service the
+label, the user (shown) and the collection. The password is never shown
+or edited: it is the one just typed. Buttons *Save* / *Don't save*;
+closing it, a timeout or no dialog means no. Empty answers keep the
+suggestion; a required field left empty shows the form again (three
+times at most). yad is used for forms when zenity was chosen and yad is
+configured and installed, since zenity cannot pre-fill fields; kdialog
+shows one dialog per field; the terminal one prompt per field.
+
+### 7a.2 Save when it works
+
+sesscred never learns that a password worked, only that it failed (a
+retry). So the save form of a typed credential (F2) also asks *Save:
+when it works* (the default) or *now*. When sesscred was run from an
+interactive shell (a shell on a terminal with no script and no `-c`),
+the user typed the command, and no later process will show that the
+password worked: the form then suggests *now*. "When it works" records a
+**pending save** in the cache entry only (target, the form's answers,
+the asking process and its attempt number; no secret beyond the cached
+one), written later with no further dialog once there is evidence. With
+`cache = false` there is no entry to keep it in, so the form offers
+only "now".
+
+### 7a.3 Evidence
+
+Checked at the start of every later query (no background process):
+
+- **sudo and ssh** (through the askpass helper, which passes the
+  process it answers and how many answers it already gave it): they ask
+  again after a wrong password. The save is written when that process
+  is still running 10 seconds after the answer without having asked
+  again, or has ended without asking again on an attempt below 3 (the
+  default of sudo's `passwd_tries` and ssh's
+  `NumberOfPasswordPrompts`). Ending after the third attempt means it
+  gave up: the pending save is discarded. The process asking again is
+  a retry, which forgets the entry and with it the pending save.
+- **Other callers** (`sesscred get`, the library): a cache hit from a
+  different process, with no `--retry` in between, writes it. A script
+  that knows the login worked can run `sesscred save DOMAIN` at once.
+- `sesscred list` shows pending saves; they end with the session. With
+  `-v`, every query says which pending saves wait and why.
+
+Rejected: probing with `sudo -n true` (Debian's sudo 1.9 keeps tickets
+per terminal, and every probe is logged), a watcher process left
+running after the helper exits (sesscred has no background processes).
+
+### 7a.4 Conflicts
+
+A writer replaces only items sesscred created for (domain, user), and
+the very item a wrong password came from (F3, after checking that it
+still describes the credential). When another program's item already
+holds a different password for the credential, nothing is written
+(`Conflict`) and a warning says so; the same password counts as saved.
+A failed write is a warning: the credential is still returned and
+cached.
 
 ## 8. Requester identification
 
@@ -459,6 +546,7 @@ Commands:
 | `get DOMAIN [USER] [--retry] [--no-input] [--format F]` | Obtain a credential (§5). |
 | `list [DOMAIN [USER]]` | Show cached entries: domain, user, source, stored, expires. |
 | `forget DOMAIN [USER]` / `forget --all` | Remove entries. |
+| `save DOMAIN [USER] [--to SOURCE]` | Store the cached credential in a source after its save form, or commit its pending save (§7a). Exit 0 saved, 1 not cached or cancelled, 3 the store failed. |
 | `run [--] COMMAND [ARG...]` | Run COMMAND with a private cache for it and its descendants (§4). |
 | `askpass PROMPT` | Same as `sesscred-askpass PROMPT` (§13). |
 | `requester` | Show the requester chain and matching definitions (§8.4). |
@@ -568,7 +656,8 @@ tools/docs.py      strict documentation build and loopback preview
 ### 12.3 Library API
 
 ```python
-from sesscred import get_credentials, list_credentials, forget_credentials
+from sesscred import (get_credentials, list_credentials, forget_credentials,
+                      save_credential)
 
 cred = get_credentials("example.com")              # Credential | None
 cred = get_credentials("myhost[sudo]", "alice", retry=True)
@@ -579,10 +668,15 @@ get_credentials(domain, user=None, *, retry=False, interactive=True,
 list_credentials(*, config=None, name=None) -> list[EntryInfo]
 forget_credentials(domain=None, user=None, *, all=False,
                    config=None, name=None) -> int
+save_credential(domain, user=None, *, to=None, config=None,
+                name=None) -> str | None
 ```
 
 - `Credential` is a named tuple `(user, password)` of `str`.
-  `EntryInfo` is `(domain, user, source, entry, stored, expires)`.
+  `EntryInfo` is `(domain, user, source, entry, stored, expires,
+  pending)`.
+- `save_credential()` is F4 (§7a): it returns the source written to,
+  or `None`.
 - `domain` and `user` may be `str` or UTF-8 `bytes`.
 - `interactive=False` is `--no-input`. `config` is a path; `name` a
   cache name.
@@ -677,9 +771,10 @@ class Source(abc.ABC):                  # what every source has
 class Reader(Source):                   # can look credentials up
     def find(self, domain, user, lookup) -> Found | None: ...
 
-class Writer(Source):                   # can store them (from 0.3)
-    def save(self, domain, user, password, lookup) -> Saved: ...
-    def update(self, ref, domain, user, password) -> Saved: ...
+class Writer(Source):                   # can store them (§7a)
+    def save_fields(self, domain, user, lookup) -> list[Field]: ...
+    def save(self, domain, user, password, lookup, values) -> Saved: ...
+    def update(self, ref, domain, user, password, lookup) -> Saved: ...
 
 @dataclass
 class Found:
@@ -707,8 +802,10 @@ class Found:
   when it cannot be used now (not running, locked and not unlocked);
   either way the next source is tried.
 - `Writer` methods are only called after the user said yes in a
-  sesscred dialog of the same query; a writer never overwrites an item
-  it did not create (`Conflict`). Nothing calls them yet.
+  sesscred dialog (§7a); a writer never overwrites an item it did not
+  create (`Conflict`), except the item `update()` is asked to fix.
+  `save_fields()` describes the save form; its answers reach `save()`
+  as `values`.
 - The schemas let `config check` validate plug-in settings too;
   `config check` also lists each instance with its type and
   capabilities (`read`, `write`).
@@ -767,6 +864,24 @@ Protocol client (`kpxc.py`), following KeePassXC's
   which also gives `None`; error 6 (cancelled or denied) is treated the
   same way should a version send it.
 - Socket timeouts on every read: `timeout`.
+- Writing (§7a), checked against KeePassXC's `BrowserAction` and
+  `BrowserService`: `get-logins` entries carry a `uuid`, kept as
+  `Found.ref`. The save form offers the URL (the lookup's, else
+  `https://DOMAIN` for host names, else empty and required), the user
+  (shown), the group (paths from `get-database-groups`; the `group`
+  setting, else "KeePassXC-Browser Passwords") and the title KeePassXC
+  will derive from the URL's host and port (shown: `set-login` has no
+  title, notes or custom fields). `save` refuses (`Conflict`) when an
+  entry with the same URL and login has another password, picks or
+  creates the group (`create-new-group`, which KeePassXC confirms),
+  sends `set-login` without `uuid`, and then looks the entry up again,
+  since KeePassXC answers "success" to every add. `update(ref)` checks
+  that `get-logins` for the URL still returns the entry `ref` with that
+  login, then sends `set-login` with `uuid`; KeePassXC asks unless
+  *Always allow updating entries* is set, refuses entries with an
+  empty login, and reports the outcome in the reply's `error` field
+  (`"success"` or `"error"`). Nothing is saved to disk by the protocol:
+  KeePassXC does when it autosaves or the user saves.
 
 ### 12.8a Secret Service source
 
@@ -798,6 +913,20 @@ KWallet 6).
   gnome-keyring 48 aborts when a pending unlock prompt is dismissed,
   which would take the user's keyring down. The dialog stays until the
   user answers.
+- Writing (§7a): `save` stores items with schema
+  `io.readthedocs.sesscred.Credential`, attributes `domain`, `user`,
+  and python-keyring's `service`/`username` (so other programs find
+  them), plus `application = sesscred`, in the collection chosen in the
+  form (default: the `collection` setting, `"default"` meaning the
+  service's default collection). It replaces the secret and label of
+  sesscred's own item for (domain, user) in that collection; an item of
+  another program with `service`/`username` and a different password is
+  a `Conflict`. `update(ref)` re-reads the item, checks it still
+  matches one of the queries for the request (lookup or conventions)
+  and its login, and replaces its secret. A locked collection is
+  unlocked as for reading. Items are created through sesscred's own
+  timed `CreateItem` call, not secretstorage's, whose prompt handling
+  has no time limit.
 - No access control: once a collection is unlocked, every program of
   the user can read it over D-Bus. sesscred's confirmation covers only
   what passes through sesscred (§2).
@@ -814,6 +943,7 @@ class Prompter(abc.ABC):
     def confirm(self, req) -> bool              # default answer: no
     def ask_text(self, req, secret) -> str | None   # askpass, other prompts
     def notify(self, req)                       # askpass, no answer
+    def ask_form(self, req, fields) -> dict | None  # save forms (§7a.1)
 ```
 
 `req` carries a title, the message, the domain, a fixed user if known,
@@ -837,7 +967,16 @@ the requester description and the terminal.
   `--timeout`. `kdialog`: `--inputbox`, `--password`,
   `--warningyesno`. `yad`: `--form` with `:H` hidden field,
   `--question`-style buttons. Timeouts are also enforced by killing the
-  child.
+  child. Button labels come from the request (Allow/Deny, Save/Don't
+  save, Update/Keep).
+- Forms (`ask_form`): yad `--form` with pre-filled fields (values as
+  extra arguments) and editable combos (`CBE`, items separated by an
+  unprintable character); zenity `--forms`, which cannot pre-fill, with
+  the suggestion in each label and a combo box for choices; kdialog one
+  `--inputbox`/`--combobox` per field; tty one line per field. A
+  default or choice starting with `-` is never passed to a tool (it
+  could be read as an option); the suggestion still applies to an
+  empty answer.
 - `tty`: opens `/dev/tty` (never stdin/stdout, which carry data),
   writes the message, reads the password with echo off, discards
   pending input before yes/no questions (`tcflush`) so earlier
@@ -970,6 +1109,4 @@ Google-style docstrings, viewcode), following the setup of kp-sync's
 - Backend tied to the logind graphical session, for desktops whose
   terminals run outside the login session (§4).
 - `sesscred config add/edit` commands (with `tomlkit`).
-- Writing to sources (`save`): storing typed or corrected credentials
-  in the Secret Service and KeePassXC after an explicit yes.
 - More sources as plug-ins: `pass`, Bitwarden CLI.

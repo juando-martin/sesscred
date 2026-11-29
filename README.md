@@ -158,6 +158,14 @@ program or script name; `{ path = "rsync", args = "*backup*" }` also
 matches arguments. Run `sesscred requester` from your script to see how
 sesscred sees it.
 
+**Saving what you type.** `save = ["secretservice"]` (or `"keepassxc"`,
+several, or `"*"` for any) offers, after you type a credential, to keep
+it there: a form shows what will be stored (label and collection, or
+URL and group), and by default it is stored only once the password has
+worked (sudo or ssh did not ask again). A wrong stored password is
+updated in place after a retry, when you agree. `sesscred save DOMAIN`
+stores a cached credential at any time.
+
 **KeePassXC lookups.** `keepassxc = "URL"`, or `{ url, title, login }`:
 `url` is searched in KeePassXC (`https://`, then `http://`, when no
 scheme is given), `title` picks the entry by title, and `login` is the
@@ -168,10 +176,11 @@ Other tables: `[prompt]` (`ui = ["zenity", "kdialog", "yad", "tty"]`,
 `timeout = 120`), `[session]` (`name`, for independent caches like
 `-n NAME`), `[source.keepassxc]` (`unlock = true` to show KeePassXC's
 unlock dialog, `socket`, `timeout`), `[source.secretservice]`
-(`unlock`, `timeout`, `search`; lookups `secretservice = "SERVICE"` or
-`{ ATTR = "VALUE" }`), `[source.NAME]` with `type = "..."` for a second
-instance of a source, and `wrappers` (extra programs to
-look through, like `env` and `timeout` already are).
+(`unlock`, `timeout`, `search`, `collection` for saved items; lookups
+`secretservice = "SERVICE"` or `{ ATTR = "VALUE" }`), `[source.NAME]`
+with `type = "..."` for a second instance of a source, and `wrappers`
+(extra programs to look through, like `env` and `timeout` already
+are).
 
 ```sh
 sesscred config check               # every problem, with suggestions

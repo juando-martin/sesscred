@@ -75,16 +75,21 @@ from importlib import metadata
 from typing import Any, Callable, ClassVar, Dict, Optional, Tuple
 
 from ..errors import SourceUnavailable
+from ..prompt import CHOICE, INFO, TEXT, Field
 from ..schema import Setting
 
 __all__ = [
+    "CHOICE",
     "Conflict",
+    "Field",
     "Found",
+    "INFO",
     "Reader",
     "Saved",
     "Source",
     "SourceContext",
     "SourceUnavailable",
+    "TEXT",
     "Writer",
     "capabilities",
     "registry",
@@ -247,15 +252,43 @@ class Writer(Source):
     """A source that can store credentials.
 
     sesscred calls these methods only after the user said yes, in a
-    sesscred dialog of the same query, to storing the credential here.
+    sesscred dialog of the same query, to storing the credential here:
+    a save form built from :meth:`save_fields` (for :meth:`save`), or an
+    update question (for :meth:`update`).
     """
 
+    def save_fields(self, domain, user, lookup):
+        """Return the fields of the save form, pre-filled.
+
+        Everything that matters for the new item (a label, a group),
+        as :class:`~sesscred.prompt.Field` objects; the password is
+        never one of them. May contact the store (to list its groups)
+        and raise :class:`~sesscred.errors.SourceUnavailable`. The
+        default asks nothing.
+
+        Args:
+            domain: The requested domain.
+            user: The user just typed (may be empty).
+            lookup: The block's lookup for this source, or None.
+
+        Returns:
+            list: Fields; their values reach :meth:`save` as ``values``.
+        """
+        return []
+
     @abc.abstractmethod
-    def save(self, domain, user, password, lookup) -> Saved:
+    def save(self, domain, user, password, lookup, values) -> Saved:
         """Store a credential.
 
         Creates the item, or replaces the one sesscred created for
         (``domain``, ``user``).
+
+        Args:
+            domain: The requested domain.
+            user: The user (may be empty).
+            password: The secret.
+            lookup: The block's lookup for this source, or None.
+            values: The save form's answers, by field key.
 
         Raises:
             Conflict: A different item, not created by sesscred, holds
@@ -264,8 +297,15 @@ class Writer(Source):
         """
 
     @abc.abstractmethod
-    def update(self, ref, domain, user, password) -> Saved:
+    def update(self, ref, domain, user, password, lookup) -> Saved:
         """Replace the secret of the item ``ref`` (from :attr:`Found.ref`).
+
+        Args:
+            ref: The item's handle.
+            domain: The requested domain.
+            user: The user.
+            password: The new secret.
+            lookup: The block's lookup for this source, or None.
 
         Raises:
             Conflict: The item no longer describes (``domain``, ``user``).

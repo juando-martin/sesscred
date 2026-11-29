@@ -246,3 +246,25 @@ def name_completer(prefix, parsed_args, **_):
     names = set(_quietly(cache_names))
     names |= set(_quietly(lambda: [_config(parsed_args).name]))
     return sorted(n for n in names if n.startswith(prefix))
+
+
+def writer_completer(prefix, parsed_args, **_):
+    """Suggest the source instances that can store credentials.
+
+    Args:
+        prefix: What has been typed so far.
+        parsed_args: The arguments parsed so far (for ``-c``).
+
+    Returns:
+        list: Matching source names, sorted.
+    """
+    from .sources import capabilities
+
+    def names():
+        return [
+            n
+            for n, _, cls in _config(parsed_args).source_instances()
+            if "write" in capabilities(cls)
+        ]
+
+    return sorted(n for n in _quietly(names) if n.startswith(prefix))

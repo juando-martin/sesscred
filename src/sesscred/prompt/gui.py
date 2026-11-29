@@ -25,10 +25,12 @@ import os
 import subprocess
 
 from ..values import display
-from . import Answer, Prompter, have_program, has_display
+from . import CHOICE, Answer, Prompter, as_argument, have_program, has_display
 
 #: Form field separator, a control character users cannot type.
 SEP = "\x1f"
+#: Separator of a yad combo's items, another control character.
+ITEM_SEP = "\x1e"
 #: Seconds allowed beyond the dialog's own timeout before killing it.
 GRACE = 5
 #: Prefixes of environment variables removed for the tools.
@@ -152,10 +154,35 @@ class ZenityPrompter(_Tool):
         """A question with Allow/Deny buttons, Deny focused."""
         status, _ = self.run(
             ["--question", *self._base(req), f"--text={pango(req.text())}",
-             "--default-cancel", "--ok-label=Allow", "--cancel-label=Deny"],
+             "--default-cancel", f"--ok-label={req.accept}",
+             f"--cancel-label={req.reject}"],
             req,
         )  # fmt: skip
         return status == 0
+
+    def show_form(self, req, fields):
+        """``--forms``. zenity cannot pre-fill entries, so each label
+        shows its suggestion, kept by an empty answer; a choice is a
+        combo box (not editable) with the suggestion first."""
+        args = ["--forms", *self._base(req), f"--text={pango(req.text())}",
+                f"--separator={SEP}", f"--ok-label={req.accept}",
+                f"--cancel-label={req.reject}"]  # fmt: skip
+        for f in fields:
+            label = display(f.label, 60)
+            items = [as_argument(c, 100) for c in f.choices]
+            items = [c for c in items if c and "|" not in c]
+            if f.kind == CHOICE and items:
+                default = as_argument(f.default, 100)
+                if default and "|" not in default:
+                    items = [default] + [c for c in items if c != default]
+                args += [f"--add-combo={label}",
+                         "--combo-values=" + "|".join(items)]  # fmt: skip
+                continue
+            shown = as_argument(f.default, 100)
+            if shown:
+                label += f" (empty keeps {shown})"
+            args.append(f"--add-entry={label}")
+        return self._form(args, req, len(fields))
 
     def ask_text(self, req, secret=True):
         """An entry dialog, hidden when ``secret``."""
@@ -207,10 +234,34 @@ class YadPrompter(_Tool):
         status, _ = self.run(
             [*self._base(req), "--image=dialog-question",
              f"--text={pango(req.text())}",
-             "--button=Deny:1", "--button=Allow:0"],
+             f"--button={_button(req.reject)}:1",
+             f"--button={_button(req.accept)}:0"],
             req,
         )  # fmt: skip
         return status == 0
+
+    def show_form(self, req, fields):
+        """``--form`` with pre-filled text fields and editable combo
+        boxes (``CBE``); the values follow as extra arguments."""
+        args = ["--form", *self._base(req), f"--text={pango(req.text())}",
+                f"--separator={SEP}", f"--item-separator={ITEM_SEP}",
+                f"--button={_button(req.reject)}:1",
+                f"--button={_button(req.accept)}:0"]  # fmt: skip
+        values = []
+        for f in fields:
+            label = display(f.label, 60).replace(":", " ")
+            default = as_argument(f.default)
+            if f.kind == CHOICE:
+                items = [as_argument(c, 100) for c in f.choices]
+                items = [c for c in items if c and c != default]
+                if default:
+                    items.insert(0, "^" + default)
+                args.append(f"--field={label}:CBE")
+                values.append(ITEM_SEP.join(items))
+            else:
+                args.append(f"--field={label}")
+                values.append(default)
+        return self._form(args + values, req, len(fields))
 
     def ask_text(self, req, secret=True):
         """A one-field form, hidden when ``secret``."""
@@ -224,6 +275,11 @@ class YadPrompter(_Tool):
         """A message with an OK button; returns when closed."""
         self.run([*self._base(req), f"--text={pango(req.text())}",
                   "--button=OK:0"], req)  # fmt: skip
+
+
+def _button(label):
+    """A yad button label: no ``:`` (it separates the exit code)."""
+    return display(label, 40).replace(":", " ")
 
 
 class KdialogPrompter(_Tool):
@@ -260,10 +316,33 @@ class KdialogPrompter(_Tool):
         """A warning question with Allow/Deny buttons."""
         status, _ = self.run(
             [*self._base(req), "--warningyesno", qt(req.text()),
-             "--yes-label", "Allow", "--no-label", "Deny"],
+             "--yes-label", req.accept, "--no-label", req.reject],
             req,
         )  # fmt: skip
         return status == 0
+
+    def show_form(self, req, fields):
+        """kdialog has no forms: one ``--inputbox`` (pre-filled) or
+        ``--combobox`` per field; cancelling any cancels the form."""
+        out = []
+        for f in fields:
+            text = qt(req.text() + f"\n\n{display(f.label, 60)}:")
+            default = as_argument(f.default)
+            items = [as_argument(c, 100) for c in f.choices]
+            items = [c for c in items if c]
+            if f.kind == CHOICE and items:
+                if default and default not in items:
+                    items.insert(0, default)
+                args = [*self._base(req), "--combobox", text, *items]
+                if default:
+                    args += ["--default", default]
+            else:
+                args = [*self._base(req), "--inputbox", text, default]
+            status, answer = self.run(args, req)
+            if status != 0:
+                return None
+            out.append(answer.rstrip("\n"))
+        return out
 
     def ask_text(self, req, secret=True):
         """A password box when ``secret``, else an input box."""

@@ -66,6 +66,9 @@ def check_cache_name(value):
         raise UsageError(f"invalid cache name: {e}") from None
 
 
+#: The ``save`` entry meaning "every source that can store credentials".
+ANY_WRITER = "*"
+
 #: Policy settings, allowed in ``[defaults]`` and ``[[credential]]``
 #: blocks (DESIGN §7).
 POLICY = {
@@ -99,6 +102,13 @@ POLICY = {
         S.boolean,
         True,
         "Whether the user may be asked to type this credential.",
+    ),
+    "save": Setting(
+        S.list_of(S.nonempty_string),
+        (),
+        "Sources that may store what the user types (or corrects after a"
+        ' wrong password), always after asking; "*" means every source'
+        " that can. With several, the form asks which.",
     ),
 }
 
@@ -257,6 +267,8 @@ class Policy:
     blocked: tuple
     #: Whether the user may be asked to type the credential.
     input: bool
+    #: Source names that may store typed credentials, after asking.
+    save: tuple = ()
     #: Where each setting's value came from, by setting name
     #: (``"block #N"``, ``"[defaults]"`` or ``"built-in"``).
     origins: dict = field(default_factory=dict, compare=False)
@@ -736,6 +748,16 @@ def build(data, path=None):
             ):
                 problems.append(
                     f'{where}.sources: the source "{name}" cannot read'
+                )
+        for name in settings.get("save", ()):
+            if name == ANY_WRITER:
+                continue
+            if check_source_name(name, f"{where}.save") and (
+                "write" not in capabilities(source_class(name))
+            ):
+                problems.append(
+                    f'{where}.save: the source "{name}" cannot store '
+                    "credentials"
                 )
 
     if problems:

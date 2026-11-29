@@ -2,10 +2,10 @@
 # Copyright (C) 2026 Juan D. Martin
 """Secret Service password source, ``secretservice`` (DESIGN §12.8a).
 
-Reads items from the desktop keyring through the freedesktop.org Secret
-Service D-Bus API: gnome-keyring, KeePassXC with *Secret Service
-Integration* enabled, KWallet 6, and other services that own
-``org.freedesktop.secrets`` on the session bus. Requires the
+Reads and stores items in the desktop keyring through the
+freedesktop.org Secret Service D-Bus API: gnome-keyring, KeePassXC with
+*Secret Service Integration* enabled, KWallet 6, and other services that
+own ``org.freedesktop.secrets`` on the session bus. Requires the
 ``secretservice`` extra (secretstorage, which brings jeepney and
 cryptography).
 
@@ -17,7 +17,14 @@ others). A ``[[credential]]`` block can name the item instead:
 ``secretservice = "SERVICE"`` or ``secretservice = { ATTR = "VALUE" }``.
 
 Settings (``[source.secretservice]``): ``unlock``, ``timeout``,
-``search``.
+``search``, ``collection``.
+
+Items sesscred stores (only after the user said yes in its save form)
+have the schema :data:`SCHEMA`, the attributes ``domain`` and ``user``,
+and also python-keyring's ``service`` and ``username``, so other
+programs find them; ``application = sesscred`` marks them. sesscred
+never overwrites an item it did not create, except to update the very
+item a wrong password came from, when the user asks.
 
 The Secret Service has no access control of its own: once a collection
 is unlocked, any program running as the user can read all of it over
@@ -33,7 +40,7 @@ from .. import schema as S
 from ..errors import SourceUnavailable
 from ..schema import Setting
 from ..values import display
-from . import Found, Reader
+from . import CHOICE, INFO, Conflict, Field, Found, Reader, Saved, Writer
 
 log = logging.getLogger("sesscred")
 
@@ -49,6 +56,13 @@ BUS_NAME = "org.freedesktop.secrets"
 SERVICE_PATH = "/org/freedesktop/secrets"
 SERVICE_IFACE = "org.freedesktop.Secret.Service"
 ITEM_IFACE = "org.freedesktop.Secret.Item"
+COLLECTION_IFACE = "org.freedesktop.Secret.Collection"
+#: The value of ``application`` on items sesscred creates.
+APPLICATION = "sesscred"
+#: Content type of the secrets sesscred stores.
+CONTENT_TYPE = "text/plain; charset=utf8"
+#: The ``collection`` setting naming the default collection.
+DEFAULT_COLLECTION = "default"
 PROMPT_IFACE = "org.freedesktop.Secret.Prompt"
 PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
 #: The object path meaning "no prompt needed".
@@ -291,12 +305,83 @@ class Bus:
 
     def secret(self, path):
         """Return the secret of the (unlocked) item at ``path`` as text."""
+        item = self._ss.Item(self.conn, path, self._open_session())
+        return item.get_secret().decode("utf-8", errors="replace")
+
+    def _open_session(self):
         if self._session is None:
             from secretstorage.util import open_session
 
             self._session = open_session(self.conn)
-        item = self._ss.Item(self.conn, path, self._session)
-        return item.get_secret().decode("utf-8", errors="replace")
+        return self._session
+
+    def _encode(self, password):
+        """The secret structure for ``password`` (encrypted in the DH
+        session)."""
+        from secretstorage.util import format_secret
+
+        return format_secret(
+            self._open_session(), password.encode("utf-8"), CONTENT_TYPE
+        )
+
+    def _property(self, path, interface, name):
+        (value,) = self._call(
+            path, PROPERTIES_IFACE, "Get", "ss", interface, name
+        )
+        return value[1]
+
+    def collections(self):
+        """Return the collections as a list of (path, label)."""
+        paths = self._property(SERVICE_PATH, SERVICE_IFACE, "Collections")
+        return [
+            (str(p), str(self._property(p, COLLECTION_IFACE, "Label")))
+            for p in paths
+        ]
+
+    def alias(self, name):
+        """Return the collection path of an alias, or None."""
+        (path,) = self._call(
+            SERVICE_PATH, SERVICE_IFACE, "ReadAlias", "s", name
+        )
+        return None if path == NO_PROMPT else str(path)
+
+    def locked(self, path, item=False):
+        """True if the collection (or, with ``item``, the item) at
+        ``path`` is locked."""
+        iface = ITEM_IFACE if item else COLLECTION_IFACE
+        return bool(self._property(path, iface, "Locked"))
+
+    def create(self, collection, label, attributes, password):
+        """Create an item (never replacing one); return its path.
+
+        Raises:
+            SourceUnavailable: The service refused, or its dialog was
+                dismissed or not answered in time.
+        """
+        properties = {
+            ITEM_IFACE + ".Label": ("s", label),
+            ITEM_IFACE + ".Attributes": ("a{ss}", attributes),
+        }
+        path, prompt = self._call(
+            collection, COLLECTION_IFACE, "CreateItem", "a{sv}(oayays)b",
+            properties, self._encode(password), False,
+        )  # fmt: skip
+        if prompt != NO_PROMPT:
+            dismissed, path = run_prompt(self.conn, prompt, self.timeout)
+            if dismissed:
+                raise SourceUnavailable("the keyring's dialog was dismissed")
+        return str(path)
+
+    def set_secret(self, path, password):
+        """Replace the secret of the item at ``path``."""
+        self._call(
+            path, ITEM_IFACE, "SetSecret", "(oayays)", self._encode(password)
+        )
+
+    def set_label(self, path, label):
+        """Change the label of the item at ``path``."""
+        self._call(path, PROPERTIES_IFACE, "Set", "ssv", ITEM_IFACE, "Label",
+                   ("s", label))  # fmt: skip
 
     def close(self):
         """Close the connection."""
@@ -309,8 +394,8 @@ class Bus:
 # The source --------------------------------------------------------------
 
 
-class SecretServiceSource(Reader):
-    """Credentials from the Secret Service (the desktop keyring).
+class SecretServiceSource(Reader, Writer):
+    """Credentials from, and to, the Secret Service (the desktop keyring).
 
     Args:
         settings: Checked ``[source.secretservice]`` settings.
@@ -338,6 +423,12 @@ class SecretServiceSource(Reader):
             "Conventions tried, in order, for a domain without a lookup:"
             ' "sesscred" (items sesscred wrote), "keyring" (python-keyring\'s'
             ' service/username), "network" (server/user, for host names).',
+        ),
+        "collection": Setting(
+            S.nonempty_string,
+            DEFAULT_COLLECTION,
+            'Where saved credentials go by default: "default" (the'
+            " keyring's default collection) or a collection's label.",
         ),
     }
     #: The D-Bus layer; replaced in tests.
@@ -466,6 +557,129 @@ class SecretServiceSource(Reader):
         if stayed_locked:
             raise SourceUnavailable("the keyring is locked")
         return None
+
+    # Writing ---------------------------------------------------------------
+
+    @staticmethod
+    def attributes(domain, user):
+        """The attributes of an item sesscred stores."""
+        return {
+            "xdg:schema": SCHEMA,
+            "domain": domain,
+            "user": user,
+            "service": domain,
+            "username": user,
+            "application": APPLICATION,
+        }
+
+    def _collections(self, bus):
+        """(labels, default label) for the save form."""
+        found = bus.collections()
+        labels = [label for _, label in found if label]
+        wanted = self.settings.get("collection", DEFAULT_COLLECTION)
+        default = wanted
+        if wanted == DEFAULT_COLLECTION:
+            path = bus.alias(DEFAULT_COLLECTION)
+            default = next((lbl for p, lbl in found if p == path), "")
+        return labels, default
+
+    def _collection_path(self, bus, label):
+        """The path of the collection ``label`` (or the alias
+        ``default``)."""
+        if label == DEFAULT_COLLECTION:
+            path = bus.alias(DEFAULT_COLLECTION)
+            if path:
+                return path
+        for path, name in bus.collections():
+            if name == label:
+                return path
+        raise SourceUnavailable(f'the keyring has no collection "{label}"')
+
+    def _unlocked(self, bus, path, item=False):
+        """Make sure the collection (or item) at ``path`` is unlocked."""
+        if not bus.locked(path, item):
+            return
+        if not self.settings.get("unlock", True):
+            raise SourceUnavailable("the keyring is locked")
+        if path not in bus.unlock([path]):
+            raise SourceUnavailable("the keyring stayed locked")
+
+    def save_fields(self, domain, user, lookup):
+        """Label, user (shown) and collection."""
+        labels, default = self._collections(self._connect())
+        who = f"{user}@{domain}" if user else domain
+        return [
+            Field("label", "Label", f"sesscred: {who}", required=True),
+            Field("user", "User name", user, kind=INFO),
+            Field("collection", "Collection", default, kind=CHOICE,
+                  choices=tuple(labels), required=True),
+        ]  # fmt: skip
+
+    def save(self, domain, user, password, lookup, values):
+        """Store the credential (DESIGN §12.8a).
+
+        Replaces the secret of the item sesscred stored before for
+        (``domain``, ``user``) in that collection; refuses (Conflict)
+        when an item of another program has a different password for
+        python-keyring's ``service``/``username``; else creates one.
+        """
+        bus = self._connect()
+        label = values.get("label") or f"sesscred: {domain}"
+        collection = self._collection_path(
+            bus, values.get("collection") or DEFAULT_COLLECTION
+        )
+        self._unlocked(bus, collection)
+        prefix = collection.rstrip("/") + "/"
+        attributes = self.attributes(domain, user)
+        mine = {k: attributes[k] for k in ("xdg:schema", "domain", "user")}
+        unlocked, locked = bus.search(mine)
+        ours = [p for p in unlocked + locked if p.startswith(prefix)]
+        if ours:
+            path = ours[0]
+            bus.set_secret(path, password)
+            bus.set_label(path, label)
+            return Saved(path, display(label, 80))
+        foreign = {"service": domain}
+        if user:
+            foreign["username"] = user
+        unlocked, locked = bus.search(foreign)
+        for path in unlocked:
+            item = bus.item(path)
+            if item.attributes.get("xdg:schema") == SCHEMA:
+                continue  # ours, in another collection
+            if (self.login(item, "username") or "") != user:
+                continue
+            if bus.secret(path) == password:
+                return Saved(path, display(item.label, 80) or None)
+            raise Conflict(
+                "a different password is stored in "
+                f"{display(item.label, 80)!r}; not saved"
+            )
+        if locked:
+            raise Conflict("a locked item may already hold it; not saved")
+        path = bus.create(collection, label, attributes, password)
+        return Saved(path, display(label, 80))
+
+    def update(self, ref, domain, user, password, lookup):
+        """Replace the secret of the item a wrong password came from,
+        after checking it still describes (``domain``, ``user``)."""
+        bus = self._connect()
+        try:
+            item = bus.item(ref)
+        except SourceUnavailable:
+            raise Conflict("the item no longer exists") from None
+        for query in self._queries(domain, lookup):
+            matches = all(
+                item.attributes.get(k) == v
+                for k, v in query.attributes.items()
+            )
+            if matches and self.login(item, query.user_attr) in (user, None):
+                break
+        else:
+            raise Conflict("the item no longer matches the credential")
+        self._unlocked(bus, ref, item=True)
+        bus.set_secret(ref, password)
+        return Saved(ref, display(item.label, 80) or None)
 
     def close(self):
         if self._bus is not None:

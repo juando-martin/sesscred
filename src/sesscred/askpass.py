@@ -308,7 +308,7 @@ def run(prompt, *, config=None, name=None):
         refused yes/no question (``no`` is printed too) or on error.
     """
     from .config import load
-    from .engine import TITLE, Engine
+    from .engine import TITLE, Asker, Engine
     from .errors import SesscredError
     from .process import is_alive, process_chain
     from .prompt import Request
@@ -319,7 +319,6 @@ def run(prompt, *, config=None, name=None):
         raw = process_chain(os.getppid())
         parent = raw[0] if raw else None
         kind = classify(prompt, parent, os.environ)
-        engine = Engine(cfg, name=name, start_pid=os.getppid())
         text = prompt.strip()
         # sudo and ssh read the answer through a pipe: a terminal means
         # the helper was run by hand, which is never a retry.
@@ -332,6 +331,15 @@ def run(prompt, *, config=None, name=None):
             earlier = answered(runtime, parent)
             if is_sudo(parent) and not is_sudo_password(text, earlier):
                 kind = Kind("text")  # another PAM question: never cached
+        asker = None
+        if runtime is not None:
+            # sudo and ssh ask again after a wrong password: a pending
+            # save waits for them (DESIGN §7a).
+            attempt = 1 + sum(
+                (d, u) == (kind.domain, kind.user) for d, u, _ in earlier
+            )
+            asker = Asker(parent.pid, parent.start, True, attempt)
+        engine = Engine(cfg, name=name, start_pid=os.getppid(), asker=asker)
         log.debug("askpass: %s %s", kind.action, kind.domain or "")
 
         if kind.action in ("confirm", "notify", "text"):

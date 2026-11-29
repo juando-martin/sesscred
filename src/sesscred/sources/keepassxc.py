@@ -15,7 +15,14 @@ association key is kept in ``$XDG_STATE_HOME/sesscred/keepassxc.json``
 running as the user query KeePassXC, like a browser extension's key
 would.
 
-Settings (``[source.keepassxc]``): ``socket``, ``unlock``, ``timeout``.
+Saving (after the user said yes in sesscred's save form) uses the same
+connection's ``set-login``: a new entry with the form's URL, the user and
+the password, in the chosen group; KeePassXC names it after the URL's
+host. After a wrong password, the entry it came from can be updated
+(KeePassXC asks to confirm, unless its settings allow updates).
+
+Settings (``[source.keepassxc]``): ``socket``, ``unlock``, ``timeout``,
+``group``.
 Lookup (``keepassxc = ...`` in a ``[[credential]]`` block): ``"URL"``
 or ``{ url, title, login }``.
 """
@@ -28,7 +35,8 @@ from .. import schema as S
 from ..errors import SessionError, SourceUnavailable
 from ..runtime import FileLock, read_private, write_private
 from ..schema import Setting, suggestion
-from . import Found, Reader
+from ..values import display
+from . import CHOICE, INFO, Conflict, Field, Found, Reader, Saved, Writer
 
 log = logging.getLogger("sesscred")
 
@@ -38,6 +46,8 @@ HOSTLIKE = re.compile(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?")
 LOOKUP_KEYS = ("url", "title", "login")
 #: Association file, in the state directory.
 STATE_FILE = "keepassxc.json"
+#: The group KeePassXC puts browser entries in when none is given.
+DEFAULT_GROUP = "KeePassXC-Browser Passwords"
 
 
 def _timeout(value):
@@ -47,7 +57,7 @@ def _timeout(value):
     return S.integer(5, 3600)(value)
 
 
-class KeePassXCSource(Reader):
+class KeePassXCSource(Reader, Writer):
     """Credentials from KeePassXC.
 
     One object makes one connection, reused for every URL tried in a
@@ -78,6 +88,12 @@ class KeePassXCSource(Reader):
             _timeout,
             None,
             "Seconds to wait for KeePassXC (default: the dialog timeout).",
+        ),
+        "group": Setting(
+            S.nonempty_string,
+            None,
+            "Group offered for saved entries, as a path below the root"
+            f' ("Parent/Child"; default: "{DEFAULT_GROUP}").',
         ),
     }
 
@@ -390,12 +406,133 @@ class KeePassXCSource(Reader):
             entry = self.select(entries, lookup, user)
             if entry is not None:
                 login = entry.get("login") or ""
+                uuid = entry.get("uuid")
                 return Found(
                     user=user if user is not None else login,
                     password=entry["password"],
                     entry=entry.get("name") or None,
+                    ref=uuid if isinstance(uuid, str) and uuid else None,
                 )
         return None
+
+    # Writing --------------------------------------------------------------
+
+    @staticmethod
+    def suggested_url(domain, lookup):
+        """The URL offered in the save form: the lookup's, else
+        ``https://DOMAIN`` for a host-like domain, else empty."""
+        urls = KeePassXCSource.urls(domain, lookup)
+        return urls[0] if urls else ""
+
+    @staticmethod
+    def title_of(url):
+        """The title KeePassXC gives an entry: the URL's host and port."""
+        from urllib.parse import urlsplit
+
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname or ""
+            port = parts.port
+        except ValueError:
+            return ""
+        return f"{host}:{port}" if host and port else host
+
+    def _call(self, action, *args, **kw):
+        """Run a client request, turning failures into
+        :class:`~sesscred.errors.SourceUnavailable`."""
+        from .kpxc import KpxcError, ProtocolError
+
+        client, _ = self._ready()
+        try:
+            return getattr(client, action)(*args, **kw)
+        except (KpxcError, ProtocolError, TimeoutError, OSError) as e:
+            raise SourceUnavailable(f"KeePassXC: {e}") from None
+
+    def _logins(self, url):
+        """Entries KeePassXC returns for ``url`` (may ask the user)."""
+        _, assoc = self._ready()
+        return self._call("get_logins", url, assoc["id"], assoc["key"])
+
+    def save_fields(self, domain, user, lookup):
+        """URL (required), user (shown), group, and the title KeePassXC
+        will give the entry (shown)."""
+        groups = [path for path, _ in self._call("database_groups")]
+        default = self.settings.get("group") or DEFAULT_GROUP
+        if default not in groups:
+            groups.append(default)
+        url = self.suggested_url(domain, lookup)
+        title = self.title_of(url) or "(from the URL)"
+        return [
+            Field("url", "URL", url, required=True),
+            Field("user", "User name", user, kind=INFO),
+            Field("group", "Group", default, kind=CHOICE,
+                  choices=tuple(groups), required=True),
+            Field("title", "Title (set by KeePassXC)", title, kind=INFO),
+        ]  # fmt: skip
+
+    def _group(self, path):
+        """``(uuid, name)`` of the group ``path``, created if needed
+        (KeePassXC asks); ``(None, None)`` for KeePassXC's default."""
+        for known, uuid in self._call("database_groups"):
+            if known == path:
+                return uuid, path.rsplit("/", 1)[-1]
+        if path == DEFAULT_GROUP:
+            return None, None  # KeePassXC creates it on its own
+        name, uuid = self._call("create_group", path, timeout=self.timeout)
+        if not uuid:
+            raise SourceUnavailable(f'KeePassXC did not create "{path}"')
+        return uuid, name
+
+    def save(self, domain, user, password, lookup, values):
+        """Add an entry with ``set-login``.
+
+        Refuses (Conflict) when KeePassXC already has an entry with the
+        same URL and login but another password; succeeds without a
+        change when it has the same password. KeePassXC reports success
+        for every add, so the entry is looked up afterwards.
+        """
+        url = values.get("url") or self.suggested_url(domain, lookup)
+        if url and "://" not in url:
+            url = f"https://{url}"
+        if not self.title_of(url):
+            raise SourceUnavailable(f"not a URL with a host: {url!r}")
+        for entry in self._logins(url):
+            if (entry.get("login") or "") == user:
+                if entry.get("password") == password:
+                    return Saved(entry.get("uuid"), entry.get("name"))
+                raise Conflict(
+                    f"KeePassXC has another password for {user or '(no user)'}"
+                    f" in {display(entry.get('name') or url, 80)!r}; not saved"
+                )
+        group_uuid, group = self._group(values.get("group") or DEFAULT_GROUP)
+        _, assoc = self._ready()
+        self._call("set_login", url, user, password, assoc["id"],
+                   group_uuid=group_uuid, group=group)  # fmt: skip
+        for entry in self._logins(url):
+            if (entry.get("login") or "") == user and (
+                entry.get("password") == password
+            ):
+                return Saved(entry.get("uuid"), entry.get("name"))
+        raise SourceUnavailable(
+            "KeePassXC did not store the entry (is a database open?)"
+        )
+
+    def update(self, ref, domain, user, password, lookup):
+        """Replace the password of the entry ``ref`` with ``set-login``
+        (KeePassXC asks to confirm, unless its settings allow it)."""
+        url = self.suggested_url(domain, lookup)
+        if not url:
+            raise Conflict("no URL to find the entry with")
+        current = [e for e in self._logins(url) if e.get("uuid") == ref]
+        if not current or (current[0].get("login") or "") != user:
+            raise Conflict("the entry no longer matches the credential")
+        if not user:
+            raise Conflict("KeePassXC cannot update an entry without a user")
+        _, assoc = self._ready()
+        if not self._call("set_login", url, user, password, assoc["id"],
+                          uuid=ref, timeout=self.timeout):  # fmt: skip
+            raise SourceUnavailable("the update was refused in KeePassXC")
+        return Saved(ref, current[0].get("name"))
 
     def close(self):
         """Close the connection."""

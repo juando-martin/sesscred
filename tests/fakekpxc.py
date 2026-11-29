@@ -34,6 +34,16 @@ class FakeKeePassXC:
         self.bad_nonce = False
         self.unlock_delay = 0.2
         self.log = []
+        #: Group tree as returned by get-database-groups.
+        self.groups = [{"name": "Root", "uuid": "g0", "children": [
+            {"name": "Internet", "uuid": "g1", "children": [
+                {"name": "Shops", "uuid": "g2", "children": []}]},
+        ]}]  # fmt: skip
+        self.allow_update = True  # the user's answer to the update dialog
+        self.allow_group = True  # the user's answer to "create group?"
+        self.store = True  # False: set-login "succeeds" but adds nothing
+        self.set_logins = []  # the decrypted set-login requests
+        self._uuid = 100
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(self.path)
         self._sock.listen(8)
@@ -88,6 +98,32 @@ class FakeKeePassXC:
                         break
                     buf = buf.lstrip()[end:]
                     self._process(conn, state, msg)
+
+    def _set_login(self, inner):
+        """KeePassXC's BrowserService::addEntry / updateEntry."""
+        url = inner["url"]
+        uuid = inner.get("uuid")
+        if uuid:
+            for entries in self.entries.values():
+                for e in entries:
+                    if e["uuid"] == uuid:
+                        if not e.get("login") or not self.allow_update:
+                            return "error"
+                        e["login"], e["password"] = (
+                            inner["login"], inner["password"],
+                        )  # fmt: skip
+                        return "success"
+        if not self.store:
+            return "success"
+        from urllib.parse import urlsplit
+
+        self._uuid += 1
+        self.entries.setdefault(url, []).append({
+            "login": inner["login"], "password": inner["password"],
+            "name": urlsplit(url).hostname, "uuid": f"e{self._uuid}",
+            "group": inner.get("groupUuid") or "default",
+        })  # fmt: skip
+        return "success"
 
     def _error(self, conn, action, code):
         self._send(conn, {"action": action, "errorCode": str(code),
@@ -144,6 +180,28 @@ class FakeKeePassXC:
             if not found:
                 return self._error(conn, action, 15)
             reply = {"count": len(found), "entries": found, "hash": "dbhash"}
+        elif action == "get-database-groups":
+            if not state["associated"]:
+                return self._error(conn, action, 8)
+            reply = {"groups": {"groups": self.groups}}
+        elif action == "create-new-group":
+            if not state["associated"]:
+                return self._error(conn, action, 8)
+            if not self.allow_group:
+                return self._error(conn, action, 20)
+            self._uuid += 1
+            name = inner["groupName"].rsplit("/", 1)[-1]
+            uuid = f"g{self._uuid}"
+            self.groups[0]["children"].append(
+                {"name": inner["groupName"], "uuid": uuid, "children": []}
+            )
+            reply = {"name": name, "uuid": uuid}
+        elif action == "set-login":
+            if not state["associated"]:
+                return self._error(conn, action, 8)
+            self.set_logins.append(inner)
+            reply = {"count": None, "entries": None, "hash": "dbhash",
+                     "error": self._set_login(inner)}  # fmt: skip
         else:
             return self._error(conn, action, 12)
         out_nonce = increment(nonce)

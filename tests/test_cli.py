@@ -312,3 +312,10 @@ def test_terminated_dialog_is_cleaned_up(env, tmp_path):
     time.sleep(0.2)
     child.close()
     assert child.exitstatus == 1  # terminated: no credential
+
+
+def test_save_needs_a_cached_credential(env):
+    r = run(env, "save", "nothing.here", "--to", "secretservice")
+    assert r.returncode == 1 and "not in the cache" in r.stderr
+    r = run(env, "save", "nothing.here")  # nothing configured: any source
+    assert r.returncode == 1 and "not in the cache" in r.stderr
