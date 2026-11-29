@@ -31,6 +31,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/juando-martin/sesscred"
+Documentation = "https://sesscred.readthedocs.io/"
 Source = "https://github.com/juando-martin/sesscred"
 Issues = "https://github.com/juando-martin/sesscred/issues"
 Changelog = "https://github.com/juando-martin/sesscred/blob/main/CHANGES.md"

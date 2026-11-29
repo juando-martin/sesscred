@@ -1,5 +1,11 @@
 # Changes
 
+## 0.1.1
+
+- Package metadata links the manual at https://sesscred.readthedocs.io/.
+- Release and CI workflows use the Node.js 24 versions of the GitHub
+  actions.
+
 ## 0.1.0
 
 First release.
