@@ -1,6 +1,10 @@
 # Changes
 
-## 0.4.0 (unreleased)
+## 0.4.0
+
+The first release since 0.1.1: it also contains the changes listed
+under 0.3.0 and 0.2.0, which were shared only as snapshot tags and never
+published on PyPI.
 
 - `git-credential-sesscred`, a git credential helper: git asks sesscred
   for HTTPS credentials; its `store` writes a pending save at once (the
