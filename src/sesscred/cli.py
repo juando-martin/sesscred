@@ -375,15 +375,24 @@ def _when(timestamp):
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(timestamp))
 
 
+def _updatable(cfg, info):
+    """True if a wrong password for the entry ``info`` would offer to
+    update its item: it knows the item, and its source is in the
+    domain's ``save`` setting."""
+    save = cfg.resolve(info.domain, info.user).policy.save
+    return info.source in save or "*" in save
+
+
 def cmd_list(args):
     """``list``: print a table of cached entries; never passwords."""
     from .values import check_domain, check_user, display
 
     domain = check_domain(args.domain) if args.domain else None
     user = check_user(args.user)
+    engine = _engine(args)
     rows = [
         e
-        for e in _engine(args).entries()
+        for e in engine.entries()
         if (domain is None or e.domain == domain)
         and (user is None or e.user == user)
     ]
@@ -396,6 +405,8 @@ def cmd_list(args):
         source = e.source + (f": {e.entry}" if e.entry else "")
         if e.pending:
             source += f" (save to {e.pending} when it works)"
+        elif e.linked and _updatable(engine.config, e):
+            source += " (updatable)"
         table.append(
             (
                 display(e.domain, 60),

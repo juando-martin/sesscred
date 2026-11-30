@@ -9,6 +9,8 @@
   stored item.
 - A python-keyring backend, `sesscred.pykeyring.SesscredKeyring` (extra
   `sesscred[keyring]`), used only when selected.
+- `sesscred list` marks *(updatable)* the entries whose stored item a
+  wrong password would offer to update; `EntryInfo` gains `linked`.
 - Dialogs get the keyboard focus when they open (X11, with `xdotool`
   installed), even when the window manager's focus-stealing prevention
   would leave them behind the terminal.

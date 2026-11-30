@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from sesscred import gitcred
+from test_secretservice import keyring, private_bus  # noqa: F401 fixtures
 from sesscred.cache import make_entry
 from sesscred.config import load
 
@@ -197,18 +198,24 @@ def test_main_ignores_unknown_actions(monkeypatch):
 # With a real git ----------------------------------------------------------
 
 
+def git_env(tmp_path):
+    """git's environment: no user or system configuration, no prompts;
+    the rest (SESSCRED_CONFIG, the D-Bus address) as the test set it."""
+    return dict(os.environ, HOME=str(tmp_path), GIT_CONFIG_NOSYSTEM="1",
+                GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
+                GIT_ASKPASS="", SSH_ASKPASS="")  # fmt: skip
+
+
 @pytest.fixture
 def git(config, tmp_path):
     if shutil.which("git") is None or not HELPER.exists():
         pytest.skip("git or the installed helper is missing")
-    env = dict(os.environ, HOME=str(tmp_path), GIT_CONFIG_NOSYSTEM="1",
-               GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
-               GIT_ASKPASS="", SSH_ASKPASS="")  # fmt: skip
 
     def run(*args, input):
         return subprocess.run(
             ["git", "-c", f"credential.helper={HELPER}", "credential", *args],
-            input=input, env=env, capture_output=True, text=True, timeout=60,
+            input=input, env=git_env(tmp_path), capture_output=True,
+            text=True, timeout=60,
         )  # fmt: skip
 
     return run
@@ -238,3 +245,84 @@ def test_real_git_store_ignores_other_helpers_credentials(git):
     r = git("approve", input=request + "password=from-another-helper\n\n")
     assert r.returncode == 0, r.stderr
     assert cache().get("new.example.com", "bob") is None
+
+
+# Cloning from a real HTTP server ------------------------------------------
+
+
+@pytest.fixture
+def server(config, tmp_path):
+    if shutil.which("git") is None or not HELPER.exists():
+        pytest.skip("git or the installed helper is missing")
+    from githttp import GitServer
+
+    root = tmp_path / "server"
+    root.mkdir()
+    srv = GitServer(root, "alice", "right-pw").start()
+    yield srv
+    srv.close()
+
+
+def clone(server, tmp_path, name):
+    url = server.url.replace("http://", "http://alice@")
+    return subprocess.run(
+        ["git", "-c", f"credential.helper={HELPER}", "clone", "-q", url,
+         str(tmp_path / name)],
+        env=git_env(tmp_path), capture_output=True, text=True, timeout=120,
+    )  # fmt: skip
+
+
+def test_clone_with_the_cached_password(server, tmp_path):
+    seed(server.domain, "alice", "right-pw")
+    r = clone(server, tmp_path, "one")
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "one" / "README").exists()
+    assert (200, "GET", "/test.git/info/refs?service=git-upload-pack") in (
+        server.log
+    )
+    assert cache().get(server.domain, "alice").password == "right-pw"
+
+
+def test_clone_with_a_wrong_password_then_retry(server, tmp_path):
+    seed(server.domain, "alice", "wrong-pw")
+    r = clone(server, tmp_path, "one")
+    assert r.returncode != 0 and not (tmp_path / "one" / "README").exists()
+    assert server.log[-1][0] == 401
+    assert gitcred._read_erased(time.time())  # git's erase was recorded
+    # The next attempt is a retry: the wrong entry is forgotten; with no
+    # dialog here, nothing is answered and git gives up.
+    r = clone(server, tmp_path, "two")
+    assert r.returncode != 0
+    assert cache().get(server.domain, "alice") is None
+    assert not gitcred._read_erased(time.time())
+
+
+def test_clone_success_writes_the_pending_save(
+    server, tmp_path, keyring, write_config, monkeypatch
+):
+    import dataclasses
+
+    from sesscred.engine import Engine
+    from sesscred.process import read_process
+
+    name = load().name
+    text = (f'[prompt]\nui = []\n[session]\nname = "{name}"\n'
+            '[defaults]\nsave = ["secretservice"]\n')  # fmt: skip
+    monkeypatch.setenv("SESSCRED_CONFIG", str(write_config(text, "s.toml")))
+    me = read_process(os.getpid())
+    entry = dataclasses.replace(
+        make_entry(server.domain, "alice", "right-pw", "prompt"),
+        pending={"to": "secretservice", "kind": "exit", "pid": me.pid,
+                 "start": me.start, "attempt": 1, "at": time.time(),
+                 "values": {"label": "sesscred: test", "collection":
+                            "default"}},
+    )  # fmt: skip
+    Engine(load()).cache.put(entry)
+    r = clone(server, tmp_path, "one")
+    assert r.returncode == 0, r.stderr
+    # git's store (the login worked) wrote it, without any dialog.
+    (item,) = keyring.get_all_items()
+    assert item.get_label() == "sesscred: test"
+    assert item.get_secret() == b"right-pw"
+    hit = cache().get(server.domain, "alice")
+    assert hit.source == "secretservice" and hit.pending is None

@@ -60,6 +60,7 @@ class Entry:
             self.stored,
             self.expires,
             (self.pending or {}).get("to"),
+            self.ref is not None,
         )
 
 
@@ -84,6 +85,9 @@ class EntryInfo(NamedTuple):
     expires: Optional[float]
     #: The source a pending save will store it in, or None.
     pending: Optional[str] = None
+    #: True if the entry knows its item in the source, so a wrong
+    #: password can be corrected in that same item.
+    linked: bool = False
 
 
 class Cache(abc.ABC):

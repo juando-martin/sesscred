@@ -50,7 +50,8 @@ Library
    :members: user, password
 
 .. autoclass:: EntryInfo
-   :members: domain, user, source, entry, stored, expires, pending
+   :members: domain, user, source, entry, stored, expires, pending,
+      linked
 
 Exceptions
 ----------

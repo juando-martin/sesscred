@@ -544,7 +544,7 @@ Commands:
 | Command | Meaning |
 | --- | --- |
 | `get DOMAIN [USER] [--retry] [--no-input] [--format F]` | Obtain a credential (§5). |
-| `list [DOMAIN [USER]]` | Show cached entries: domain, user, source, stored, expires. |
+| `list [DOMAIN [USER]]` | Show cached entries: domain, user, source, stored, expires. The source says when a save waits for evidence, and marks *(updatable)* entries whose stored item a wrong password would offer to update (the entry knows the item, and its source is in the domain's `save`). |
 | `forget DOMAIN [USER]` / `forget --all` | Remove entries. |
 | `save DOMAIN [USER] [--to SOURCE]` | Store the cached credential in a source after its save form, or commit its pending save (§7a). Exit 0 saved, 1 not cached or cancelled, 3 the store failed. |
 | `run [--] COMMAND [ARG...]` | Run COMMAND with a private cache for it and its descendants (§4). |
@@ -683,7 +683,9 @@ save_credential(domain, user=None, *, to=None, config=None,
 
 - `Credential` is a named tuple `(user, password)` of `str`.
   `EntryInfo` is `(domain, user, source, entry, stored, expires,
-  pending)`.
+  pending, linked)`: `pending` names the source a pending save waits
+  for, `linked` says the entry knows its stored item (never the handle
+  itself).
 - `save_credential()` is F4 (§7a): it returns the source written to,
   or `None`.
 - `domain` and `user` may be `str` or UTF-8 `bytes`.
@@ -1135,6 +1137,13 @@ requester is git (the helper's parent).
   keyring first, so tests never touch the user's real cache.
 - End-to-end: the command under `sesscred run`, the terminal dialog
   driven through a pseudo-terminal (`pexpect`).
+- Secret Service: a real `gnome-keyring-daemon` on a private
+  `dbus-daemon` with no service activation (§12.8a).
+- git: real `git credential fill/approve/reject`, and real `git clone`
+  over HTTP from a server in the test process (`git http-backend` with
+  Basic authentication): the cached password, a wrong one followed by a
+  retry, and a pending save written by git's `store` into the private
+  gnome-keyring.
 - Manual checklist (kept in `PROGRESS.md`): GUI dialogs, real
   KeePassXC association, unlock and lookup, `sudo -A` with a wrong
   password first, `ssh` password and passphrase prompts, password typers.

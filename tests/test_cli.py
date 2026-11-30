@@ -319,3 +319,27 @@ def test_save_needs_a_cached_credential(env):
     assert r.returncode == 1 and "not in the cache" in r.stderr
     r = run(env, "save", "nothing.here")  # nothing configured: any source
     assert r.returncode == 1 and "not in the cache" in r.stderr
+
+
+def test_list_marks_updatable_entries(env, write_config):
+    import dataclasses
+
+    from sesscred.cache import make_entry
+    from sesscred.cache.keyring import KeyringCache
+
+    cfg = write_config('[prompt]\nui = ["tty"]\ntimeout = 10\n'
+                       '[defaults]\nsave = ["keepassxc"]\n',
+                       "save.toml")  # fmt: skip
+    env = dict(env, SESSCRED_CONFIG=str(cfg))
+    cache = KeyringCache(name_args(env)[1])
+    for domain, source, ref in [
+        ("a.example.com", "keepassxc", "uuid-1"),  # in save, linked
+        ("b.example.com", "secretservice", "/path"),  # not in save
+        ("c.example.com", "keepassxc", None),  # no item known
+    ]:
+        entry = make_entry(domain, "alice", "pw", source, "label")
+        cache.put(dataclasses.replace(entry, ref=ref))
+    out = run(env, "list").stdout.splitlines()
+    marked = [line.split()[0] for line in out if "(updatable)" in line]
+    assert marked == ["a.example.com"]
+    assert "uuid-1" not in "\n".join(out)  # the handle is never shown
