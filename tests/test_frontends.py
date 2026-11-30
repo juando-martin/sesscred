@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Juan D. Martin
+"""Front ends for other programs: the python-keyring backend and the git
+credential helper (DESIGN §12.11, §13a)."""
+
+import io
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from sesscred import gitcred
+from sesscred.cache import make_entry
+from sesscred.config import load
+
+BIN = Path(sys.executable).parent
+HELPER = BIN / "git-credential-sesscred"
+
+
+@pytest.fixture
+def config(write_config, isolated_env, monkeypatch):
+    """A configuration with no dialogs and a cache of this test's own."""
+    name = "t" + isolated_env.name[-40:].replace("_", "-")
+    path = write_config(f'[prompt]\nui = []\n[session]\nname = "{name}"\n')
+    monkeypatch.setenv("SESSCRED_CONFIG", str(path))
+    return path
+
+
+def cache():
+    from sesscred.engine import Engine
+
+    return Engine(load()).cache
+
+
+def seed(domain, user, password):
+    cache().put(make_entry(domain, user, password, "prompt"))
+
+
+# python-keyring backend ------------------------------------------------------
+
+
+@pytest.fixture
+def backend(config):
+    pytest.importorskip("keyring")
+    from sesscred.pykeyring import SesscredKeyring
+
+    return SesscredKeyring()
+
+
+def test_backend_is_never_chosen_on_its_own():
+    keyring = pytest.importorskip("keyring")
+    from keyring.backend import get_all_keyring
+    from keyring.backends.chainer import ChainerBackend
+
+    from sesscred.pykeyring import SesscredKeyring
+
+    assert SesscredKeyring.priority < 0
+    assert any(isinstance(k, SesscredKeyring) for k in get_all_keyring())
+    assert not isinstance(keyring.get_keyring(), SesscredKeyring)
+    assert not any(
+        isinstance(k, SesscredKeyring) for k in ChainerBackend.backends
+    )
+
+
+def test_backend_get_set_delete(backend):
+    from keyring.errors import PasswordDeleteError
+
+    assert backend.get_password("pypi.example.com", "alice") is None
+    backend.set_password("pypi.example.com", "alice", "s3cret")
+    assert backend.get_password("pypi.example.com", "alice") == "s3cret"
+    cred = backend.get_credential("pypi.example.com", None)
+    assert (cred.username, cred.password) == ("alice", "s3cret")
+    hit = cache().get("pypi.example.com", "alice")
+    assert hit.password == "s3cret"
+    backend.delete_password("pypi.example.com", "alice")
+    assert cache().get("pypi.example.com", "alice") is None
+    with pytest.raises(PasswordDeleteError):
+        backend.delete_password("pypi.example.com", "alice")
+
+
+def test_backend_errors_are_keyring_errors(backend):
+    from keyring.errors import KeyringError, PasswordSetError
+
+    with pytest.raises(KeyringError):
+        backend.get_password("", "alice")
+    with pytest.raises(PasswordSetError):
+        backend.set_password("bad\x1bdomain", "alice", "pw")
+
+
+def test_backend_through_the_keyring_api(config, monkeypatch):
+    keyring = pytest.importorskip("keyring")
+    from sesscred.pykeyring import SesscredKeyring
+
+    seed("index.example.com", "bob", "token")
+    previous = keyring.get_keyring()
+    keyring.set_keyring(SesscredKeyring())
+    try:
+        assert keyring.get_password("index.example.com", "bob") == "token"
+    finally:
+        keyring.set_keyring(previous)
+
+
+# git credential helper -------------------------------------------------------
+
+
+def test_parse():
+    text = (
+        "protocol=https\nhost=git.example.com:8443\nusername=al=ice\n"
+        "capability[]=authtype\n\nhost=ignored\n"
+    )
+    request = gitcred.parse(text)
+    assert request == {"protocol": "https", "host": "git.example.com:8443",
+                       "username": "al=ice"}  # fmt: skip
+    assert gitcred.domain_of(request) == "git.example.com:8443"
+    assert gitcred.domain_of({"protocol": "cert", "path": "/x"}) is None
+
+
+class FakeEngine:
+    calls = []
+    credential = ("alice", "pw")
+
+    def get(self, domain, user, retry=False):
+        FakeEngine.calls.append(("get", domain, user, retry))
+        from sesscred.engine import Credential, Result, Status
+
+        if FakeEngine.credential is None:
+            return Result(Status.NOT_FOUND, message="not found")
+        return Result(Status.OK, Credential(*FakeEngine.credential))
+
+    def put(self, domain, user, password, works=False, known=False):
+        FakeEngine.calls.append(("put", domain, user, password, works, known))
+
+
+@pytest.fixture
+def fake_engine(isolated_env, monkeypatch):
+    FakeEngine.calls = []
+    FakeEngine.credential = ("alice", "pw")
+    monkeypatch.setattr(gitcred, "_engine", FakeEngine)
+    return FakeEngine
+
+
+def answer(action, text):
+    out = io.StringIO()
+    assert gitcred.run(action, text, out) == 0
+    return out.getvalue()
+
+
+def test_get_store_erase(fake_engine):
+    request = "protocol=https\nhost=git.example.com\nusername=alice\n\n"
+    assert answer("get", request) == "username=alice\npassword=pw\n"
+    answer("store", request + "password=pw\n")  # git adds the password
+    answer("store", "protocol=https\nhost=git.example.com\nusername=alice\n"
+           "password=pw\n\n")  # fmt: skip
+    answer("erase", request)
+    answer("get", request)
+    answer("get", request)
+    assert fake_engine.calls == [
+        ("get", "git.example.com", "alice", False),
+        ("put", "git.example.com", "alice", "pw", True, True),
+        ("get", "git.example.com", "alice", True),  # after the erase
+        ("get", "git.example.com", "alice", False),  # only once
+    ]
+
+
+def test_erase_without_user_marks_any_user(fake_engine):
+    answer("erase", "host=git.example.com\n\n")
+    answer("get", "host=git.example.com\n\n")
+    assert fake_engine.calls[-1] == ("get", "git.example.com", None, True)
+
+
+def test_erase_expires(fake_engine):
+    gitcred.mark_erased("d", "u", now=1000)
+    assert not gitcred.take_erased("d", "u", now=1000 + gitcred.ERASED_FOR)
+    gitcred.mark_erased("d", "u", now=1000)
+    assert gitcred.take_erased("d", "u", now=1001)
+    assert not gitcred.take_erased("d", "u", now=1002)
+
+
+def test_nothing_without_host_or_credential(fake_engine):
+    assert answer("get", "protocol=cert\npath=/x\n\n") == ""
+    FakeEngine.credential = None
+    assert answer("get", "host=git.example.com\n\n") == ""
+    FakeEngine.credential = ("alice", "pw\nprotocol=evil")
+    assert answer("get", "host=git.example.com\n\n") == ""
+
+
+def test_main_ignores_unknown_actions(monkeypatch):
+    monkeypatch.setattr(gitcred.sys, "stdin", io.StringIO(""))
+    assert gitcred.main(["frobnicate"]) == 0
+    assert gitcred.main([]) == 2
+
+
+# With a real git ----------------------------------------------------------
+
+
+@pytest.fixture
+def git(config, tmp_path):
+    if shutil.which("git") is None or not HELPER.exists():
+        pytest.skip("git or the installed helper is missing")
+    env = dict(os.environ, HOME=str(tmp_path), GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
+               GIT_ASKPASS="", SSH_ASKPASS="")  # fmt: skip
+
+    def run(*args, input):
+        return subprocess.run(
+            ["git", "-c", f"credential.helper={HELPER}", "credential", *args],
+            input=input, env=env, capture_output=True, text=True, timeout=60,
+        )  # fmt: skip
+
+    return run
+
+
+def test_real_git_fill_approve_reject(git):
+    seed("git.example.com", "alice", "from-sesscred")
+    request = "protocol=https\nhost=git.example.com\nusername=alice\n\n"
+    r = git("fill", input=request)
+    assert r.returncode == 0, r.stderr
+    assert "password=from-sesscred" in r.stdout.splitlines()
+    # git approve: the credential worked (sesscred already has it).
+    r = git("approve", input=request + "password=from-sesscred\n")
+    assert r.returncode == 0
+    # git reject: refused; the next fill is a retry, which forgets the
+    # cached entry and, with no dialog here, has nothing to answer.
+    r = git("reject", input=request + "password=from-sesscred\n")
+    assert r.returncode == 0
+    assert gitcred._read_erased(time.time())
+    r = git("fill", input=request)
+    assert r.returncode != 0  # no helper answer and no terminal prompt
+    assert cache().get("git.example.com", "alice") is None
+
+
+def test_real_git_store_ignores_other_helpers_credentials(git):
+    request = "protocol=https\nhost=new.example.com\nusername=bob\n"
+    r = git("approve", input=request + "password=from-another-helper\n\n")
+    assert r.returncode == 0, r.stderr
+    assert cache().get("new.example.com", "bob") is None

@@ -1,6 +1,25 @@
 # Changes
 
-## 0.3.0 (unreleased)
+## 0.4.0 (unreleased)
+
+- `git-credential-sesscred`, a git credential helper: git asks sesscred
+  for HTTPS credentials; its `store` writes a pending save at once (the
+  password worked; credentials from other helpers are ignored) and its
+  `erase` makes the next request a retry that offers to update the
+  stored item.
+- A python-keyring backend, `sesscred.pykeyring.SesscredKeyring` (extra
+  `sesscred[keyring]`), used only when selected.
+- Dialogs get the keyboard focus when they open (X11, with `xdotool`
+  installed), even when the window manager's focus-stealing prevention
+  would leave them behind the terminal.
+- Completion for `forget`, `list` and `save` offers only cached
+  domains and users, not the configured ones; names such as
+  `myhost[sudo]` are completed without backslashes unless a file in the
+  current directory matches them.
+- Releases run the full test suite first: the PyPI upload happens only
+  when it passes. CI no longer runs on tag pushes.
+
+## 0.3.0 (not released on PyPI; tag `snapshot-0.3.0.dev0`)
 
 - Saving what you type: the new `save` policy setting names sources
   that may store a typed credential. A form (pre-filled; label and
@@ -17,8 +36,6 @@
   asks where; `sesscred save` without configured sources asks too.
 - Plug-in interface: `Writer.save_fields()`; `save()` receives the
   form's values and `update()` the block's lookup.
-- Releases run the full test suite first: the PyPI upload happens only
-  when it passes. CI no longer runs on tag pushes.
 
 ## 0.2.0 (not released on PyPI; tag `snapshot-0.2.0.dev0`)
 

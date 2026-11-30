@@ -108,6 +108,14 @@ def test_completers(cache_name, monkeypatch):
     args.domain = "myhost[sudo]"
     assert user_completer("", args) == ["alice"]
     assert cache_name in name_completer("comp-", argparse.Namespace())
+    # Commands acting on cached entries complete only those.
+    for command in ("forget", "list", "save"):
+        args = argparse.Namespace(command=command)
+        assert domain_completer("", args) == ["nas.home"]
+        args.domain = "myhost[sudo]"
+        assert user_completer("", args) == []
+    args = argparse.Namespace(command="get")
+    assert domain_completer("", args) == ["myhost[sudo]", "nas.home"]
 
 
 def test_completers_are_quiet_on_errors(write_config, monkeypatch, capsys):
@@ -209,3 +217,21 @@ def test_completion_module_has_no_side_effects_on_import():
     import importlib
 
     importlib.reload(completion)
+
+
+def test_brackets_are_plain_unless_a_file_matches(tmp_path, monkeypatch):
+    from sesscred.completion import bracket_is_literal, finder
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("_ARGCOMPLETE_SHELL", "bash")
+    names = ["myhost[sudo]", "/home/alice/.ssh/id[ssh]", "a b", "x*[y]"]
+    quote = finder().quote_completions
+    assert bracket_is_literal("myhost[sudo]")
+    assert quote(names, "", None) == [
+        "myhost[sudo]", "/home/alice/.ssh/id[ssh]", "a\\ b", "x\\*[y]",
+    ]  # fmt: skip
+    (tmp_path / "myhosts").touch()  # matches the pattern myhost[sudo]
+    assert not bracket_is_literal("myhost[sudo]")
+    assert quote(names[:1], "", None) == ["myhost\\[sudo\\] "]
+    # Inside quotes nothing is escaped anyway.
+    assert quote(names[:1], "'", None) == ["myhost[sudo]"]

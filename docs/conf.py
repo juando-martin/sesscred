@@ -46,5 +46,13 @@ html_css_files = ["layout.css"]
 exclude_patterns = ["_build"]
 autodoc_member_order = "bysource"
 autodoc_typehints = "none"
+# sesscred.pykeyring builds on python-keyring, which the docs extra does
+# not install: mock it then (only then, since a mocked import would stay
+# in the process); its names are not linked either way.
+try:
+    import keyring  # noqa: F401
+except ImportError:
+    autodoc_mock_imports = ["keyring"]
+nitpick_ignore_regex = [(r"py:.*", r"keyring\..*")]
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False

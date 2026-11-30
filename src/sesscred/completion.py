@@ -197,24 +197,41 @@ def _config_pairs(parsed_args):
     return pairs
 
 
+#: The commands that act on cached entries only, so their completions
+#: come from the cache and not from the configuration.
+CACHE_ONLY = {"forget", "list", "save"}
+
+
+def _pairs(parsed_args):
+    """The (domain, user) pairs to suggest: the cache's, plus the
+    configuration's literal ones except for :data:`CACHE_ONLY`
+    commands."""
+    pairs = list(_quietly(lambda: _cache_keys(parsed_args)))
+    if getattr(parsed_args, "command", None) not in CACHE_ONLY:
+        pairs += _quietly(lambda: _config_pairs(parsed_args))
+    return pairs
+
+
 def domain_completer(prefix, parsed_args, **_):
-    """Suggest cached domains and literal domains of the configuration.
+    """Suggest cached domains, and literal domains of the configuration
+    (except for commands that act on cached entries: ``forget``,
+    ``list``, ``save``).
 
     Args:
         prefix: What has been typed so far.
-        parsed_args: The arguments parsed so far (for ``-c`` and
-            ``-n``).
+        parsed_args: The arguments parsed so far (for ``-c``, ``-n``
+            and the command).
 
     Returns:
         list: Matching domain names, sorted.
     """
-    domains = {d for d, _ in _quietly(lambda: _cache_keys(parsed_args))}
-    domains |= {d for d, _ in _quietly(lambda: _config_pairs(parsed_args))}
+    domains = {d for d, _ in _pairs(parsed_args)}
     return sorted(d for d in domains if d.startswith(prefix))
 
 
 def user_completer(prefix, parsed_args, **_):
-    """Suggest users cached or configured for the domain already typed.
+    """Suggest users cached (or, as for domains, configured) for the
+    domain already typed.
 
     Args:
         prefix: What has been typed so far.
@@ -225,9 +242,7 @@ def user_completer(prefix, parsed_args, **_):
         list: Matching user names, sorted.
     """
     domain = getattr(parsed_args, "domain", None)
-    pairs = list(_quietly(lambda: _cache_keys(parsed_args)))
-    pairs += _quietly(lambda: _config_pairs(parsed_args))
-    users = {u for d, u in pairs if d == domain and u}
+    users = {u for d, u in _pairs(parsed_args) if d == domain and u}
     return sorted(u for u in users if u.startswith(prefix))
 
 
@@ -268,3 +283,53 @@ def writer_completer(prefix, parsed_args, **_):
         ]
 
     return sorted(n for n in _quietly(names) if n.startswith(prefix))
+
+
+# Quoting -------------------------------------------------------------------
+
+
+def bracket_is_literal(text):
+    """True if bash passes ``text``, unquoted, with its ``[`` and ``]``
+    unchanged: no file matches it as a pattern.
+
+    ``*`` and ``?`` stay escaped in any case, so only the bracket
+    expressions count. (With ``failglob`` or ``nullglob`` set, bash
+    treats an unmatched pattern differently; those are not defaults.)
+    """
+    import glob
+
+    pattern = "".join(glob.escape(c) if c in "*?" else c for c in text)
+    try:
+        return not glob.glob(pattern)
+    except (OSError, ValueError):
+        return False
+
+
+def finder():
+    """Return argcomplete's completion finder, with plain brackets.
+
+    Unquoted completions keep argcomplete's escaping, except that ``[``
+    and ``]`` are not escaped when no file matches the name as a
+    pattern, so ``myhost[sudo]`` is listed and inserted as typed.
+    """
+    import argcomplete
+
+    class Finder(argcomplete.CompletionFinder):
+        def quote_completions(self, completions, cword_prequote,
+                              last_wordbreak_pos):  # fmt: skip
+            quoted = super().quote_completions(
+                completions, cword_prequote, last_wordbreak_pos
+            )
+            shell = os.environ.get("_ARGCOMPLETE_SHELL", "bash")
+            if cword_prequote or shell != "bash":
+                return quoted
+            return [
+                (
+                    q.replace("\\[", "[").replace("\\]", "]")
+                    if ("[" in c or "]" in c) and bracket_is_literal(c)
+                    else q
+                )
+                for c, q in zip(completions, quoted)
+            ]
+
+    return Finder()

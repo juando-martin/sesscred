@@ -98,6 +98,55 @@ An illustrative fragment, not executed by the documentation build::
 The library never prints and never exits. Log messages go to the
 ``sesscred`` logger, silent unless the application configures logging.
 
+git: ``git-credential-sesscred``
+--------------------------------
+
+Make sesscred git's credential helper (installed with sesscred) for
+the hosts it should handle::
+
+   git config --global credential.https://git.example.com.helper sesscred
+
+or for every host, when no other helper is configured::
+
+   git config --global credential.helper sesscred
+
+git asks its helpers in turn, so with several (GitHub CLI's
+``gh auth git-credential`` for ``github.com``, say) a global sesscred
+could be asked first and show its dialog before the other helper
+answers; enabling sesscred per host avoids that. After a successful
+login git tells *every* helper; sesscred ignores credentials it did not
+give.
+
+git then gets HTTPS credentials from sesscred: the cache, your sources
+and, failing those, sesscred's dialog, for the domain ``HOST`` (or
+``HOST:PORT``) and the user in the URL. git tells sesscred what
+happened, which makes saving reliable: when the server accepted the
+credential, a save you approved (*when it works*) is written at once;
+when it refused it, the next attempt asks you again and offers to update
+the stored item. ``SESSCRED_VERBOSE=1 git fetch`` shows what sesscred
+does.
+
+Python programs: the keyring backend
+------------------------------------
+
+Programs that use the ``keyring`` library (twine, poetry, pip, your
+scripts) can ask sesscred too. Install sesscred with the ``keyring``
+extra in the same environment as the program, then select the backend,
+for one command::
+
+   PYTHON_KEYRING_BACKEND=sesscred.pykeyring.SesscredKeyring twine upload dist/*
+
+or for your user, in ``~/.config/python_keyring/keyringrc.cfg``::
+
+   [backend]
+   default-keyring = sesscred.pykeyring.SesscredKeyring
+
+The backend is never chosen on its own: installing it changes nothing
+until you select it. ``keyring.get_password(service, user)`` is a
+sesscred request for the domain *service*; ``set_password`` caches the
+credential and offers to save it; ``delete_password`` forgets the
+cached entry (nothing is deleted from a store).
+
 Saving a credential once it works
 ---------------------------------
 

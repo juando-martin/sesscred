@@ -18,11 +18,17 @@ rules:
   ``DIALOG_TIMEOUT=0`` would make a timeout "yes"), and yad adds
   ``YAD_OPTIONS`` to its arguments (``--escape-ok``).
 - The tool's own timeout is backed by killing it a few seconds later.
+- Focus: window managers may open a dialog started from a terminal or a
+  background process without keyboard focus (focus-stealing
+  prevention). On X11 with ``xdotool`` installed, the dialog's window is
+  found by its process and activated (:class:`Focus`); this sends no
+  secret anywhere and changes nothing when it fails.
 """
 
 import html
 import os
 import subprocess
+import threading
 
 from ..values import display
 from . import CHOICE, Answer, Prompter, as_argument, have_program, has_display
@@ -37,6 +43,8 @@ GRACE = 5
 UNSAFE_PREFIXES = ("ZENITY_", "DIALOG_")
 #: Environment variables removed for the tools.
 UNSAFE_VARIABLES = {"YAD_OPTIONS"}
+#: Seconds allowed to activate a dialog window once it is found.
+FOCUS_WAIT = 5
 
 
 def tool_environment(environ=None):
@@ -67,6 +75,74 @@ def qt(text):
     )
 
 
+def can_focus():
+    """True if dialog windows can be activated: an X11 display (not
+    Wayland, where clients cannot activate windows) and ``xdotool``."""
+    return (
+        bool(os.environ.get("DISPLAY"))
+        and not os.environ.get("WAYLAND_DISPLAY")
+        and have_program("xdotool")
+    )
+
+
+class Focus:
+    """Activate the window of a dialog process once it appears.
+
+    ``xdotool search --sync --onlyvisible --pid PID`` waits for the
+    window; ``xdotool windowactivate`` then asks the window manager to
+    give it the keyboard focus. :meth:`stop` ends the search if the
+    dialog closed first.
+
+    Args:
+        pid: The dialog's process ID.
+    """
+
+    def __init__(self, pid):
+        self.proc = None
+        if not can_focus():
+            return
+        try:
+            self.proc = subprocess.Popen(
+                ["xdotool", "search", "--sync", "--onlyvisible", "--pid",
+                 str(pid)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, env=tool_environment(),
+            )  # fmt: skip
+        except OSError:
+            return
+        threading.Thread(target=self._activate, daemon=True).start()
+
+    def _activate(self):
+        try:
+            found = self.proc.stdout.readline().split()
+            if found:
+                subprocess.run(
+                    ["xdotool", "windowactivate", found[0]],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=FOCUS_WAIT,
+                    env=tool_environment(),
+                )  # fmt: skip
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        finally:
+            self.stop()
+
+    def stop(self):
+        """End the window search, if it is still running."""
+        proc = self.proc
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(FOCUS_WAIT)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 class _Tool(Prompter):
     """Common code of the GUI prompters.
 
@@ -93,19 +169,31 @@ class _Tool(Prompter):
             tool could not start or was killed after the timeout.
         """
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [self.program, *args],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=req.timeout + GRACE,
                 text=True,
                 errors="replace",
                 env=tool_environment(),
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError:
             return None, ""
-        return proc.returncode, proc.stdout
+        focus = Focus(proc.pid)
+        with proc:
+            try:
+                out, _ = proc.communicate(timeout=req.timeout + GRACE)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return None, ""
+            except BaseException:  # SIGTERM, Ctrl-C: no dialog left
+                proc.kill()
+                raise
+            finally:
+                focus.stop()
+        return proc.returncode, out
 
     def _form(self, args, req, nfields):
         """Run a form; return its ``nfields`` values, or None if it was

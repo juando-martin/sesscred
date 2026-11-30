@@ -617,7 +617,8 @@ class Engine:
             log.warning("%s: not %s: %s", name, action, type(e).__name__)
         return None
 
-    def _offer_write(self, res, user, password, previous):
+    def _offer_write(self, res, user, password, previous, works=False,
+                     given=False):  # fmt: skip
         """Offer to store a credential the user just typed.
 
         After a retry whose forgotten entry came from a ``save`` source
@@ -625,6 +626,11 @@ class Engine:
         offer a save form for the first usable ``save`` source (F2).
         Nothing is written without a "yes"; a failed write is a
         warning, and the credential is returned anyway.
+
+        Args:
+            works: The credential is known to work (git's ``store``):
+                save at once, no "when it works".
+            given: It was given by a program (:meth:`put`), not typed.
 
         Returns:
             tuple: (source, entry, ref, pending) for the cache entry:
@@ -647,7 +653,8 @@ class Engine:
         picked = self._choose(res, user, self._targets(policy.save))
         if picked is None:
             return _TYPED
-        written = self._offer_save(res, user, password, *picked)
+        written = self._offer_save(res, user, password, *picked,
+                                   works=works, given=given)  # fmt: skip
         if written is None or written in (_DECLINED, _FAILED):
             return _TYPED
         return written
@@ -727,7 +734,8 @@ class Engine:
         return (name, saved.entry or previous.entry,
                 saved.ref or previous.ref, None)  # fmt: skip
 
-    def _offer_save(self, res, user, password, name, writer, cached=False):
+    def _offer_save(self, res, user, password, name, writer, cached=False,
+                    works=False, given=False):  # fmt: skip
         """Show the save form of ``writer`` and save on "Save".
 
         The form of a credential just typed (and cached) also asks
@@ -750,7 +758,7 @@ class Engine:
         except Exception as e:
             log.warning("%s failed: %s", name, type(e).__name__)
             return None
-        deferrable = not cached and res.policy.store
+        deferrable = not cached and not works and res.policy.store
         if deferrable:
             # Typed at a shell prompt, nothing else will show that it
             # worked: suggest saving at once.
@@ -759,7 +767,8 @@ class Engine:
                      else WHEN_WORKS)  # fmt: skip
             fields.append(Field("when", "Save", first, kind=CHOICE,
                                 choices=(WHEN_WORKS, WHEN_NOW)))  # fmt: skip
-        what = "cached" if cached else "you just typed"
+        what = ("cached" if cached else "just given to sesscred" if given
+                else "you just typed")  # fmt: skip
         req = self._request(
             f"Save the password {what} for {display(user, 60) or '(no user)'}"
             f" on {display(res.domain, 120)} in {display(name, 60)}?",
@@ -784,6 +793,64 @@ class Engine:
             return _FAILED
         log.debug("%s: saved %s", name, saved.entry or "the item")
         return (name, saved.entry, saved.ref, None)
+
+    def put(self, domain, user, password, *, works=False, known=False):
+        """Take a credential from a program: cache it and offer to save
+        it, as if the user had typed it.
+
+        Used by the python-keyring backend (``set_password``) and the
+        git credential helper (``store``). When the same credential is
+        already cached, nothing is asked; with ``works`` its pending
+        save is written at once (git only stores what worked).
+
+        Args:
+            domain: The domain.
+            user: The user (None means empty).
+            password: The password.
+            works: The credential is known to work.
+            known: Act only if sesscred already has this very
+                credential cached (git's ``store`` also reports
+                credentials that other helpers gave): otherwise
+                nothing is cached or asked.
+
+        Returns:
+            Result: OK (no credential, ``source`` where it is now
+            stored), or DENIED for a blocked requester.
+        """
+        domain = check_domain(domain)
+        user = check_user(user) or ""
+        if not isinstance(password, str):
+            raise TypeError("password must be a string")
+        try:
+            return self._put(domain, user, password, works, known)
+        finally:
+            self.close()
+
+    def _put(self, domain, user, password, works, known=False):
+        """:meth:`put` after argument checks."""
+        res = self.config.resolve(domain, user)
+        if decide(res.policy, self.requester.names, typed=True) is (
+            Decision.DENY
+        ):
+            return Result(Status.DENIED, message="requester is blocked")
+        self._settle()
+        with self.lock():
+            hit = self.cache.get(domain, user)
+            if known and (hit is None or hit.password != password):
+                log.debug("not a credential sesscred gave: ignored")
+                return Result(Status.NOT_FOUND, message="not from sesscred")
+            if hit is not None and hit.password == password:
+                if works and hit.pending:
+                    log.debug("pending save: the credential worked")
+                    return Result(
+                        Status.OK, source=self._commit(hit) or hit.source
+                    )
+                return Result(Status.OK, source=hit.source)
+            source, entry, ref, pending = self._offer_write(
+                res, user, password, hit, works=works, given=True
+            )
+            self._store(res, user, password, source, entry, ref, pending)
+            return Result(Status.OK, source=source)
 
     def save(self, domain, user=None, *, to=None):
         """Store a cached credential in a source (F4), after its save

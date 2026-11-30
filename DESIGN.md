@@ -590,8 +590,13 @@ by rewriting the command line before calling argcomplete's function.
 Files already up to date are left alone; `--dry-run` only reports.
 
 Completers suggest domains (cached ones and literal `[[credential]]`
-domains), users (cached or configured for the domain typed) and cache
-names. They read the configuration and the *names* of cache entries
+domains; only cached ones for `forget`, `list` and `save`, which act on
+cache entries), users (cached or configured for the domain typed, with
+the same rule) and cache names. Unquoted completions are escaped for
+bash as usual, except `[` and `]` when no file in the current directory
+matches the name as a pattern: `myhost[sudo]` is shown and inserted as
+typed (bash passes an unmatched pattern unchanged unless `failglob` or
+`nullglob` is set). They read the configuration and the *names* of cache entries
 (key descriptions) only: never a password, a source or a dialog. Any
 problem yields no suggestions and no output.
 
@@ -614,6 +619,8 @@ problem yields no suggestions and no output.
   python-keyring, which hides attributes, collections and prompts; not
   libsecret through GObject introspection, which does not install into
   a virtual environment.
+- Extra `keyring`: `keyring ≥ 25`, for the python-keyring backend
+  (§12.11); only keyring imports that module.
 - Required: `argcomplete ≥ 3.0` (Bash completion, §11.2).
 - Extra `docs`: `sphinx ≥ 8, < 10` (§15.1).
 - Extra `edit` (later): `tomlkit`.
@@ -640,6 +647,8 @@ src/sesscred/
   sources/keepassxc.py  KeePassXC source
   sources/kpxc.py       KeePassXC browser-protocol client
   sources/secretservice.py  Secret Service (desktop keyring) source
+  pykeyring.py          python-keyring backend (§12.11)
+  gitcred.py            git credential helper (§13a)
   prompt/__init__.py  Prompter interface, request, selection
   prompt/tty.py      terminal dialog
   prompt/gui.py      zenity, kdialog and yad dialogs
@@ -977,6 +986,12 @@ the requester description and the terminal.
   default or choice starting with `-` is never passed to a tool (it
   could be read as an option); the suggestion still applies to an
   empty answer.
+- Focus: window managers with focus-stealing prevention (Mutter,
+  Muffin) may open a dialog started from a terminal or by sudo/ssh
+  without keyboard focus. On X11 with `xdotool` installed, the dialog's
+  window is found by its PID (`xdotool search --sync --onlyvisible
+  --pid`) and activated (`windowactivate`); the search is ended when the
+  dialog closes. Nothing is done on Wayland or without `xdotool`.
 - `tty`: opens `/dev/tty` (never stdin/stdout, which carry data),
   writes the message, reads the password with echo off, discards
   pending input before yes/no questions (`tcflush`) so earlier
@@ -994,6 +1009,24 @@ inherited SIGTERM/SIGHUP dispositions, resets SIGPIPE and SIGXFSZ
 (ignored by Python) to their defaults, and undoes Python's C-locale
 coercion (`LC_CTYPE`) before running the user's command, so it behaves
 as if started directly.
+
+### 12.11 python-keyring backend
+
+`sesscred.pykeyring:SesscredKeyring`, registered under the
+`keyring.backends` entry point, lets programs that use python-keyring
+(twine, poetry, pip, scripts) ask sesscred: `get_password(service,
+user)` and `get_credential(service, user | None)` are
+`Engine.get(service, user)`, with the calling program as requester;
+`set_password` is `Engine.put` (cache it, offer to save it, as if typed);
+`delete_password` forgets the cache entry only, and raises
+`PasswordDeleteError` when there was none. Its priority is −1: keyring
+picks the highest-priority backend, or, with several above 0, a
+`ChainerBackend` that asks each of them in turn (checked in keyring
+25.7.0), so a backend at 0 or above could be chosen or chained on its
+own and show sesscred dialogs for lookups the desktop keyring misses
+(0 ties with keyring's `fail` backend). Selected only by
+`default-keyring = sesscred.pykeyring.SesscredKeyring` in
+`keyringrc.cfg` or `PYTHON_KEYRING_BACKEND`.
 
 ## 13. Askpass helper
 
@@ -1047,6 +1080,35 @@ query is not recorded, since ssh then asks again without the password
 being wrong. A second request for a recorded pair from the same parent
 is a retry (§9). Files of processes that no longer exist are removed
 on each run.
+
+## 13a. git credential helper
+
+`git-credential-sesscred` (`git config credential.helper sesscred`)
+speaks git's credential protocol: an action argument and `key=value`
+lines on stdin, up to an empty line; `[]` keys (`capability[]`) are
+ignored. The domain is `host` as git gives it (with `:port`), the user
+`username`; requests without a host (`protocol=cert`) are ignored. The
+requester is git (the helper's parent).
+
+- `get`: `Engine.get`; prints `username=` and `password=`, or nothing
+  (git then asks in its own way). A credential with a newline or NUL is
+  never printed.
+- `store` (the server accepted the credential): `Engine.put(...,
+  works=True, known=True)`. A cached credential with a pending save is
+  written now (the evidence §7a.3 waits for). git sends `store` to every
+  helper, also for credentials another helper gave (GitHub CLI's
+  token): unless sesscred has that very credential cached, nothing is
+  cached or asked. The manual recommends enabling the helper per host
+  (`credential.https://HOST.helper`), since with several helpers a
+  global sesscred may be asked first.
+- `erase` (the server refused it): records (domain, user, time) in
+  `git-erased.json` in the runtime directory (mode 0600, no secrets);
+  the next `get` for that domain and user, within 10 minutes, is a
+  retry (§9): the cache entry is forgotten, the user asked, and the
+  item it came from offered for update (§7a, F3). A record without a
+  user matches any user.
+- Unknown actions are ignored, as git requires of helpers; errors are
+  logged and answer nothing.
 
 ## 14. Security requirements
 

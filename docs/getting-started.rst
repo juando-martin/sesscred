@@ -9,7 +9,8 @@ Requirements
   one through ``pam_keyinit`` or the display manager; ``sesscred get``
   says so if yours does not (see `Sessions`_).
 * For dialogs: ``zenity``, ``kdialog`` or ``yad`` when a display is
-  available, otherwise the terminal.
+  available, otherwise the terminal. On X11, ``xdotool`` (optional)
+  gives each dialog the keyboard focus when it opens.
 * For KeePassXC: *Settings → Browser Integration* enabled, and the
   ``keepassxc`` extra (PyNaCl).
 * For the desktop keyring (gnome-keyring, KWallet 6, KeePassXC's Secret

@@ -39,10 +39,12 @@ Changelog = "https://github.com/juando-martin/sesscred/blob/main/CHANGES.md"
 [project.optional-dependencies]
 keepassxc = ["PyNaCl>=1.5"]
 secretservice = ["secretstorage>=3.3"]
+keyring = ["keyring>=25"]
 docs = ["sphinx>=8,<10"]
 dev = [
     "PyNaCl>=1.5",
     "secretstorage>=3.3",
+    "keyring>=25",
     "pytest>=8",
     "pexpect>=4.8",
     "black>=26,<27",
@@ -52,10 +54,14 @@ dev = [
 [project.scripts]
 sesscred = "sesscred.cli:main"
 sesscred-askpass = "sesscred.askpass:main"
+git-credential-sesscred = "sesscred.gitcred:main"
 
 [project.entry-points."sesscred.sources"]
 keepassxc = "sesscred.sources.keepassxc:KeePassXCSource"
 secretservice = "sesscred.sources.secretservice:SecretServiceSource"
+
+[project.entry-points."keyring.backends"]
+sesscred = "sesscred.pykeyring"
 
 [tool.setuptools.dynamic]
 version = {attr = "sesscred.__version__"}

@@ -39,6 +39,7 @@ command lines.
 ```sh
 pip install "sesscred[keepassxc]"     # or: pipx install "sesscred[keepassxc]"
 pip install "sesscred[secretservice]" # the desktop keyring (gnome-keyring, ...)
+pip install "sesscred[keyring]"       # the python-keyring backend
 ```
 
 Python 3.11 or later on Linux. Dialogs use `zenity`, `kdialog` or `yad`
@@ -165,6 +166,11 @@ URL and group), and by default it is stored only once the password has
 worked (sudo or ssh did not ask again). A wrong stored password is
 updated in place after a retry, when you agree. `sesscred save DOMAIN`
 stores a cached credential at any time.
+
+**git and Python programs.** `git config --global credential.helper
+sesscred` makes git ask sesscred (and tell it when a password worked or
+was refused). With the `keyring` extra, programs using python-keyring
+can select `sesscred.pykeyring.SesscredKeyring` as their backend.
 
 **KeePassXC lookups.** `keepassxc = "URL"`, or `{ url, title, login }`:
 `url` is searched in KeePassXC (`https://`, then `http://`, when no

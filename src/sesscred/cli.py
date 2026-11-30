@@ -584,12 +584,11 @@ def main(argv=None):
         configuration error; 3 other errors; 127 ``run`` could not
         start its command.
     """
-    import argcomplete
-
+    from .completion import finder
     from .hardening import Terminated, harden
 
     parser = build_parser()
-    argcomplete.autocomplete(parser, always_complete_options=False)
+    finder()(parser, always_complete_options=False)
     harden()
     args = parser.parse_args(argv)
     setup_logging(getattr(args, "verbose", 0))

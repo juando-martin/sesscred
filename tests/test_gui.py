@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
+import os
+
 import pytest
 
 from sesscred.prompt import Request, gui
@@ -95,7 +97,7 @@ def test_zenity_empty_password_kept(fake):
 def test_tools_run_without_answer_changing_variables(monkeypatch):
     seen = {}
 
-    def run(args, **kw):
+    def popen(args, **kw):
         seen.update(kw["env"])
         raise OSError("not started")
 
@@ -103,7 +105,7 @@ def test_tools_run_without_answer_changing_variables(monkeypatch):
     monkeypatch.setenv("ZENITY_CANCEL", "0")
     monkeypatch.setenv("YAD_OPTIONS", "--escape-ok")
     monkeypatch.setenv("DISPLAY", ":7")
-    monkeypatch.setattr(gui.subprocess, "run", run)
+    monkeypatch.setattr(gui.subprocess, "Popen", popen)
     assert gui.ZenityPrompter().confirm(REQ) is False
     assert seen["DISPLAY"] == ":7"
     assert not {"DIALOG_TIMEOUT", "ZENITY_CANCEL", "YAD_OPTIONS"} & set(seen)
@@ -276,3 +278,68 @@ def test_tty_form(monkeypatch):
     assert "Label [sesscred: alice@example.com]: " in shown
     assert "Collection choices: Login, Work" in shown
     assert "User name: alice" in shown
+
+
+# Focus ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_tools(tmp_path, monkeypatch):
+    """A fake zenity (prints its answer) and xdotool (records calls)
+    first on PATH, on an X11 display."""
+    import stat
+    import sys
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "xdotool.log"
+    scripts = {
+        "zenity": "import time; time.sleep(0.3); print('answer')",
+        "xdotool": (
+            "import sys, time\n"
+            f"open({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1] == 'search':\n"
+            "    if '--pid' in sys.argv and HANG: time.sleep(60)\n"
+            "    print(4242, flush=True)\n"
+        ),
+    }
+    for name, body in scripts.items():
+        path = bin_dir / name
+        path.write_text(f"#!{sys.executable}\nHANG = False\n{body}\n")
+        path.chmod(stat.S_IRWXU)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("DISPLAY", ":7")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    return bin_dir, log
+
+
+def test_dialog_window_is_activated(fake_tools):
+    _, log = fake_tools
+    status, out = gui.ZenityPrompter().run(["--info"], REQ)
+    assert (status, out) == (0, "answer\n")
+    calls = log.read_text().splitlines()
+    assert calls[0].startswith("search --sync --onlyvisible --pid ")
+    assert calls[1] == "windowactivate 4242"
+
+
+def test_a_window_search_does_not_outlive_the_dialog(fake_tools):
+    import time
+
+    bin_dir, log = fake_tools
+    xdotool = bin_dir / "xdotool"
+    xdotool.write_text(
+        xdotool.read_text().replace("HANG = False", "HANG = True")
+    )
+    start = time.monotonic()
+    assert gui.ZenityPrompter().run(["--info"], REQ)[0] == 0
+    assert time.monotonic() - start < 10
+    assert "windowactivate" not in log.read_text()
+
+
+def test_no_focus_on_wayland_or_without_xdotool(fake_tools, monkeypatch):
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    assert not gui.can_focus()
+    monkeypatch.delenv("WAYLAND_DISPLAY")
+    assert gui.can_focus()
+    monkeypatch.setenv("PATH", "/nonexistent")
+    assert not gui.can_focus()

@@ -447,3 +447,71 @@ def test_waiting_pending_saves_are_logged(caplog, monkeypatch):
     cache = pending_engine(Asker(ME.pid, ME.start, retries=True))
     make(cache=cache, asker=OTHER)[0].get("other")
     assert "waiting (it is still running, less than 10s)" in caplog.text
+
+
+# Credentials given by programs (Engine.put) ---------------------------------
+
+
+def test_put_caches_and_offers_a_save():
+    cache = MemoryCache()
+    e, p = make(cache=cache, forms=[None])
+    assert e.put("index.example.com", "alice", "tok").ok
+    assert cache.get("index.example.com").password == "tok"
+    _, req, fields = forms(p)[0]
+    assert "password just given to sesscred for alice" in req.message
+    assert fields[-1].key == "when"
+
+
+def test_put_of_a_working_credential_saves_at_once():
+    e, p = make(forms=[{}])
+    assert e.put("git.example.com", "alice", "pw", works=True).source == (
+        "vault"
+    )
+    assert "when" not in [f.key for f in forms(p)[0][2]]
+    assert len(Vault.saves) == 1
+
+
+def test_put_confirms_a_pending_save_of_the_same_password():
+    cache = pending_engine(Asker(ME.pid, ME.start))
+    e, p = make(cache=cache)
+    assert e.put("host", "alice", "pw", works=True).source == "vault"
+    assert forms(p) == [] and len(Vault.saves) == 1
+    assert cache.get("host").pending is None
+    # Unknown to work (python-keyring): nothing written, nothing asked.
+    Vault.items, Vault.saves = {}, []
+    cache = pending_engine(Asker(ME.pid, ME.start))
+    e, p = make(cache=cache)
+    e.put("host", "alice", "pw")
+    assert forms(p) == [] and cache.get("host").pending
+
+
+def test_put_of_a_new_password_offers_to_update_the_item():
+    Vault.items["r"] = ("host", "alice", "old", {"label": "NAS"})
+    cache = MemoryCache()
+    make(cache=cache)[0].get("host")
+    e, p = make(cache=cache, confirms=[True])
+    e.put("host", "alice", "new", works=True)
+    assert Vault.updates == [("r", "host", "alice", "new")]
+    assert cache.get("host").password == "new"
+
+
+def test_put_known_only_ignores_unknown_credentials():
+    cache = MemoryCache()
+    e, p = make(cache=cache, forms=[{}])
+    r = e.put("github.com", "alice", "token", works=True, known=True)
+    assert r.status is Status.NOT_FOUND and cache.get("github.com") is None
+    assert forms(p) == [] and Vault.saves == []
+    # A different password than the cached one: also not sesscred's.
+    make("", cache=cache, answers=[Answer("alice", "mine")])[0].get("gh")
+    e, p = make(cache=cache)
+    e.put("gh", "alice", "theirs", works=True, known=True)
+    assert cache.get("gh").password == "mine" and forms(p) == []
+
+
+def test_put_is_refused_for_a_blocked_requester():
+    text = SAVE + 'blocked = ["evil"]\n[requester.evil]\nchain = ["x"]\n'
+    cfg = parse(text)
+    e = Engine(cfg, cache=MemoryCache(), prompter=FakePrompter(),
+               requester=Requester((), (cfg.requesters["evil"],)),
+               asker=Asker(ME.pid, ME.start))  # fmt: skip
+    assert e.put("host", "alice", "pw").status is Status.DENIED
