@@ -13,6 +13,7 @@ configuration plus exactly the intended change.
 import copy
 import dataclasses
 import difflib
+import enum
 import os
 import stat
 import tempfile
@@ -26,8 +27,21 @@ from .policy import decide
 from .requester import AGENTS, ANY, Definition, argument_text, matching
 from .values import display
 
-#: The two argument choices that are not patterns.
-EXACT, ANY_ARGS = "exact", "any"
+
+class Arguments(enum.Enum):
+    """The argument choices that are not patterns. Not strings: a typed
+    pattern must never be taken for one of them."""
+
+    #: The recorded ones.
+    EXACT = "exact"
+    #: Any.
+    ANY = "any"
+
+
+#: The recorded arguments.
+EXACT = Arguments.EXACT
+#: Any arguments.
+ANY_ARGS = Arguments.ANY
 
 
 class Refused(SesscredError):

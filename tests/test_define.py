@@ -228,16 +228,18 @@ def test_exact_means_exact():
     assert d.match(CHAIN)
     assert not d.match((SUDO, SeenProcess(SCRIPT, "--one", True)))
     assert not d.match((SUDO, SeenProcess(SCRIPT, "--all", False)))
-    none = Definition("x", _chain(define.build_chain((OUTER,), {0: "exact"})))
+    none = Definition(
+        "x", _chain(define.build_chain((OUTER,), {0: define.EXACT}))
+    )
     assert none.match((OUTER,))
     assert not none.match((SeenProcess("/usr/bin/xterm", "-e", True),))
 
 
 def test_warnings_and_preview():
-    text = " ".join(define.warnings(CHAIN, {0: "any"}, ["sudo"]))
+    text = " ".join(define.warnings(CHAIN, {0: define.ANY_ARGS}, ["sudo"]))
     assert "only sudo/ssh-like" in text and "verified path" in text
     assert "any arguments" in text
-    assert define.warnings(CHAIN, {1: "exact"}, []) == []
+    assert define.warnings(CHAIN, {1: define.EXACT}, []) == []
     other = seen(processes=(SUDO, OUTER))
     matched, commands = define.preview(["sudo"], [seen(), other], [CHAIN])
     assert len(matched) == 2 and commands == ["sudo mount"]
@@ -390,6 +392,16 @@ def test_run_notes_requesters_that_may_match_beyond_the_record(write_config):
     _, shown = drive(path, "1", "", "", "", "mount", "", "d", "n")
     assert "would be: allow" in shown
     assert "were not recorded: desk." in shown
+
+
+def test_a_typed_pattern_is_never_a_choice(write_config):
+    path = write_config(BASE)
+    recent.save("nas", "alice", requester())
+    drive(path, "1", "", "any", "exact", "mount", "", "n", "y")
+    _, sudo = tomllib.loads(path.read_text())["requester"]["mount"]["chain"]
+    assert sudo == {"path": "sudo", "args": "exact"}
+    d = parse(path.read_text()).requesters["mount"]
+    assert not d.match(CHAIN)
 
 
 def test_run_refuses_an_invalid_file_and_no_requests(write_config):
