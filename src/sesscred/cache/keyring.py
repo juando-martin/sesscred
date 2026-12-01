@@ -16,8 +16,7 @@ Layout (internal, may change between versions):
 - permissions possessor-all, user-view: only processes possessing the
   session keyring can read payloads.
 
-Uses ``linux-keyctl``; ``get_keyring_id`` (version 1.2) is used when
-available.
+Uses ``linux-keyctl`` 1.2 or later (``get_keyring_id``).
 """
 
 import errno
@@ -30,7 +29,7 @@ import linux_keyctl as K
 
 from ..errors import BackendError, SessionError
 from ..runtime import FileLock, runtime_dir
-from . import Cache, Entry
+from . import MAX_ALLOWED, Cache, Entry
 
 #: Description prefix of cache keyrings.
 PREFIX = b"sesscred:"
@@ -108,11 +107,10 @@ def check_session():
             the kernel keyring cannot be used at all.
     """
     try:
-        if hasattr(K, "get_keyring_id"):  # linux-keyctl >= 1.2
-            own = K.get_keyring_id(K.KEY_SPEC_SESSION_KEYRING)
-            shared = K.get_keyring_id(K.KEY_SPEC_USER_SESSION_KEYRING)
-            if own == shared:
-                raise SessionError(NO_SESSION)
+        own = K.get_keyring_id(K.KEY_SPEC_SESSION_KEYRING)
+        shared = K.get_keyring_id(K.KEY_SPEC_USER_SESSION_KEYRING)
+        if own == shared:
+            raise SessionError(NO_SESSION)
         # Also by name: in a user namespace, KEY_SPEC_USER_SESSION_KEYRING
         # is the namespace's own, while the inherited _uid_ses.UID keyring
         # is still the session keyring.
@@ -150,6 +148,21 @@ def cache_names():
         ):
             names.append(info.description[len(PREFIX) :].decode("ascii"))
     return sorted(names)
+
+
+def _allowed(value):
+    """The ``allowed`` list of a payload: hex digests only, at most
+    :data:`~sesscred.cache.MAX_ALLOWED`."""
+    if not isinstance(value, list):
+        return ()
+    digests = [
+        v
+        for v in value
+        if isinstance(v, str)
+        and len(v) == 64
+        and all(c in "0123456789abcdef" for c in v)
+    ]
+    return tuple(digests[-MAX_ALLOWED:])
 
 
 class KeyringCache(Cache):
@@ -274,6 +287,7 @@ class KeyringCache(Cache):
                     if isinstance(data.get("pending"), dict)
                     else None
                 ),
+                allowed=_allowed(data.get("allowed")),
             )
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
@@ -287,16 +301,12 @@ class KeyringCache(Cache):
     # Cache interface ------------------------------------------------------
 
     def lock_id(self):
-        """Return ``keyring-SESSION-NAME`` with linux-keyctl 1.2, which
-        creates nothing; else ``keyring-SERIAL``, which creates the
-        cache keyring."""
-        if hasattr(K, "get_keyring_id"):
-            try:
-                session = K.get_keyring_id(K.KEY_SPEC_SESSION_KEYRING)
-            except OSError as e:
-                raise _err("read", e) from None
-            return f"keyring-{session}-{self.name}"
-        return f"keyring-{self._keyring(create=True)}"
+        """Return ``keyring-SESSION-NAME``; creates nothing."""
+        try:
+            session = K.get_keyring_id(K.KEY_SPEC_SESSION_KEYRING)
+        except OSError as e:
+            raise _err("read", e) from None
+        return f"keyring-{session}-{self.name}"
 
     def get(self, domain, user=None):
         """Look up an entry: with a user, a ``search`` for its key; with
@@ -345,6 +355,7 @@ class KeyringCache(Cache):
                 "expires": entry.expires,
                 "ref": entry.ref,
                 "pending": entry.pending,
+                "allowed": list(entry.allowed),
             },
             separators=(",", ":"),
         ).encode("utf-8")

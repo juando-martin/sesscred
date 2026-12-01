@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
-"""Writing to sources: save forms, pending saves, updates after a retry
+"""Writing to stores: save forms, pending saves, updates after a retry
 and ``Engine.save`` (DESIGN §7a)."""
 
 import os
 
 import pytest
+from helpers import no_confirm
 
 from sesscred import engine as engine_module
 from sesscred.cache.memory import MemoryCache
@@ -15,12 +16,12 @@ from sesscred.errors import ConfigError
 from sesscred.process import read_process
 from sesscred.prompt import Answer, Field, Prompter
 from sesscred.requester import Requester
-from sesscred.sources import (
+from sesscred.stores import (
     Conflict,
     Found,
     Reader,
     Saved,
-    SourceUnavailable,
+    StoreUnavailable,
     Writer,
     register,
     unregister,
@@ -28,7 +29,7 @@ from sesscred.sources import (
 
 
 class Vault(Reader, Writer):
-    """A writable source keeping items in a class dictionary."""
+    """A writable store keeping items in a class dictionary."""
 
     items = {}  # ref -> (domain, user, password, values)
     saves = []
@@ -110,7 +111,7 @@ def vault():
     unregister("readonly")
 
 
-SAVE = '[defaults]\nsources = ["vault"]\nsave = ["vault"]\n'
+SAVE = '[defaults]\nstores = ["vault"]\nsave = ["vault"]\n'
 ME = read_process(os.getpid())
 OTHER = Asker(ME.pid + 1, 1)
 
@@ -118,7 +119,7 @@ OTHER = Asker(ME.pid + 1, 1)
 def make(text=SAVE, cache=None, asker=None, **prompts):
     prompter = FakePrompter(**prompts)
     e = Engine(
-        parse(text),
+        parse(no_confirm(text)),
         cache=cache if cache is not None else MemoryCache(),
         prompter=prompter,
         requester=Requester((), ()),
@@ -137,9 +138,9 @@ def forms(prompter):
 def test_save_needs_a_writer():
     parse(SAVE)
     parse('[defaults]\nsave = ["*"]\n')
-    with pytest.raises(ConfigError, match='"readonly" cannot store'):
+    with pytest.raises(ConfigError, match='"readonly" cannot save'):
         parse('[defaults]\nsave = ["readonly"]\n')
-    with pytest.raises(ConfigError, match='no source named "nope"'):
+    with pytest.raises(ConfigError, match='no store named "nope"'):
         parse('[[credential]]\ndomain = "d"\nsave = ["nope"]\n')
 
 
@@ -203,14 +204,14 @@ def test_broken_plugin_error_text_is_not_logged(caplog):
 def down():
     class Down(Vault):
         def save_fields(self, domain, user, lookup):
-            raise SourceUnavailable("not running")
+            raise StoreUnavailable("not running")
 
     register("down", Down)
     yield
     unregister("down")
 
 
-def test_several_save_sources_are_offered_in_a_picker(down):
+def test_several_save_stores_are_offered_in_a_picker(down):
     text = '[defaults]\nsave = ["vault", "down"]\n'
     e, p = make(text, answers=[Answer("a", "pw")],
                 forms=[{"to": "vault"}, {"when": "now"}])  # fmt: skip
@@ -224,7 +225,7 @@ def test_several_save_sources_are_offered_in_a_picker(down):
     assert len(Vault.saves) == 1
 
 
-def test_picking_an_unusable_source_saves_nothing(down, caplog):
+def test_picking_an_unusable_store_saves_nothing(down, caplog):
     text = '[defaults]\nsave = ["vault", "down"]\n'
     e, p = make(text, answers=[Answer("a", "pw")], forms=[{"to": "down"}])
     assert e.get("host").ok and Vault.saves == []
@@ -252,7 +253,7 @@ def test_without_cache_the_save_is_immediate():
     assert len(Vault.saves) == 1
 
 
-def test_no_offer_for_a_credential_from_a_source():
+def test_no_offer_for_a_credential_from_a_store():
     Vault.items["r"] = ("host", "alice", "pw", {})
     e, p = make()
     assert e.get("host").source == "vault" and forms(p) == []
@@ -372,10 +373,10 @@ def test_failed_update_keeps_the_credential(caplog):
     assert "not updated: the item no longer matches" in caplog.text
 
 
-def test_no_update_offer_when_the_source_is_not_in_save():
+def test_no_update_offer_when_the_store_is_not_in_save():
     Vault.items["r"] = ("host", "alice", "old", {})
     cache = MemoryCache()
-    text = '[defaults]\nsources = ["vault"]\n'
+    text = '[defaults]\nstores = ["vault"]\n'
     make(text, cache=cache)[0].get("host")
     e, p = make(text, cache=cache, answers=[Answer("alice", "new")])
     assert e.get("host", retry=True).ok and p.asked[1:] == []
@@ -404,11 +405,11 @@ def test_engine_save_outcomes():
     assert make(cache=cache, forms=[None])[0].save("host").status is (
         Status.CANCELLED
     )
-    Vault.fail = SourceUnavailable("locked")
+    Vault.fail = StoreUnavailable("locked")
     assert make(cache=cache, forms=[{}])[0].save("host").status is (
         Status.FAILED
     )
-    # Nothing configured: every source that can write is offered.
+    # Nothing configured: every store that can write is offered.
     Vault.fail = None
     e, p = make("", cache=cache, forms=[{"to": "vault"}, {"label": "x"}])
     assert e.save("host").source == "vault"

@@ -127,14 +127,14 @@ def test_completers_are_quiet_on_errors(write_config, monkeypatch, capsys):
     assert captured.out == "" and captured.err == ""
 
 
-def test_completion_never_opens_sources_or_dialogs(cache_name, monkeypatch):
+def test_completion_never_opens_stores_or_dialogs(cache_name, monkeypatch):
     def forbidden(*a, **k):
-        raise AssertionError("no sources or dialogs during completion")
+        raise AssertionError("no stores or dialogs during completion")
 
     monkeypatch.setattr("sesscred.prompt.select", forbidden)
     monkeypatch.setattr("sesscred.engine.Engine.get", forbidden)
     monkeypatch.setattr(
-        "sesscred.sources.keepassxc.KeePassXCSource.find", forbidden
+        "sesscred.stores.keepassxc.KeePassXCStore.find", forbidden
     )
     assert domain_completer("", argparse.Namespace())
 
@@ -235,3 +235,20 @@ def test_brackets_are_plain_unless_a_file_matches(tmp_path, monkeypatch):
     assert quote(names[:1], "", None) == ["myhost\\[sudo\\] "]
     # Inside quotes nothing is escaped anyway.
     assert quote(names[:1], "'", None) == ["myhost[sudo]"]
+
+
+def test_requester_show_completes_domains_and_users():
+    from sesscred.cli import build_parser
+
+    def sub(parser, name):
+        (action,) = [
+            a
+            for a in parser._actions
+            if isinstance(a, argparse._SubParsersAction)
+        ]
+        return action.choices[name]
+
+    show = sub(sub(build_parser(), "requester"), "show")
+    found = {a.dest: getattr(a, "completer", None) for a in show._actions}
+    assert found["domain"].__name__ == "domain_completer"
+    assert found["user"].__name__ == "user_completer"

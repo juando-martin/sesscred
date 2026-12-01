@@ -1,24 +1,27 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
-"""Source types, instances and capabilities (DESIGN §12.7)."""
+"""Store types, instances and capabilities (DESIGN §12.7)."""
 
 import json
 
 import pytest
 
 from fakekpxc import FakeKeePassXC
+from helpers import no_confirm
+
 from sesscred.cache.memory import MemoryCache
-from sesscred.config import describe_sources, explain, parse
+from sesscred.config import describe_stores, explain, parse
 from sesscred.engine import Engine
 from sesscred.errors import ConfigError
 from sesscred.requester import Requester
 from sesscred.runtime import state_dir
 from sesscred.schema import Setting, string
-from sesscred.sources import (
+from sesscred.sources import Source
+from sesscred.stores import (
     Found,
     Reader,
     Saved,
-    Source,
+    Store,
     Writer,
     capabilities,
     notes,
@@ -52,7 +55,7 @@ class Legacy(Source):
         return Found("old", f"pw-{self.name}")
 
 
-class Store(Writer):
+class WriteOnly(Writer):
     """Can write, cannot read."""
 
     def save(self, domain, user, password, lookup):
@@ -76,7 +79,11 @@ class Both(Reader, Writer):
 @pytest.fixture(autouse=True)
 def types():
     Echo.made = []
-    for name, cls in [("echo", Echo), ("legacy", Legacy), ("store", Store)]:
+    for name, cls in [
+        ("echo", Echo),
+        ("legacy", Legacy),
+        ("store", WriteOnly),
+    ]:
         register(name, cls)
     yield
     for name in ("echo", "legacy", "store"):
@@ -85,7 +92,7 @@ def types():
 
 def engine(text):
     return Engine(
-        parse(text),
+        parse(no_confirm(text)),
         cache=MemoryCache(),
         prompter=None,
         requester=Requester((), ()),
@@ -98,13 +105,13 @@ def engine(text):
 def test_capabilities():
     assert capabilities(Echo) == ("read",)
     assert capabilities(Legacy) == ("read",)
-    assert capabilities(Store) == ("write",)
+    assert capabilities(WriteOnly) == ("write",)
     assert capabilities(Both) == ("read", "write")
     assert notes(Echo) == () and "Reader" in notes(Legacy)[0]
 
 
 def test_register_refuses_unusable_classes():
-    class Nothing(Source):
+    class Nothing(Store):
         pass
 
     class Typed(Reader):
@@ -121,12 +128,92 @@ def test_register_refuses_unusable_classes():
         register("save", Echo)
 
 
+# The old names (sources, before 0.6) --------------------------------------
+
+
+def test_old_python_names(monkeypatch):
+    from sesscred import errors, sources, stores
+
+    assert sources.Source is stores.Store
+    assert sources.SourceContext is stores.StoreContext
+    assert sources.SourceUnavailable is errors.StoreUnavailable
+    assert errors.SourceUnavailable is errors.StoreUnavailable
+    assert sources.Reader is stores.Reader
+    e = Engine(
+        parse('[defaults]\nconfirm = false\nstores = ["x"]\n'
+              '[store.x]\ntype = "echo"\n'),
+        cache=MemoryCache(), prompter=None, requester=Requester((), ()),
+        sources={"x": Echo},
+    )  # fmt: skip
+    assert e.get("d").credential[1] == "pw-x"
+
+
+def test_old_entry_point_group(monkeypatch):
+    from importlib.metadata import EntryPoint
+
+    from sesscred import stores
+
+    groups = {
+        "sesscred.stores": [EntryPoint("new", f"{__name__}:Echo", "g")],
+        "sesscred.sources": [
+            EntryPoint("old", f"{__name__}:Legacy", "g"),
+            EntryPoint("new", "nowhere:Nothing", "g"),
+            # an outdated install of sesscred itself
+            EntryPoint("command", "sesscred.sources.command:X", "g"),
+        ],
+    }
+    monkeypatch.setattr(stores, "_registry", None)
+    monkeypatch.setattr(stores.metadata, "entry_points",
+                        lambda group: groups[group])  # fmt: skip
+    found = stores.registry()
+    assert found["old"].cls.__name__ == "Legacy" and not found["old"].error
+    assert found["new"].cls.__name__ == "Echo"
+    assert found["command"].cls is not None
+
+
+def test_old_configuration_names():
+    new = parse(TWO)
+    old = parse(TWO.replace("stores =", "sources =")
+                .replace("[store.", "[source."))  # fmt: skip
+    assert new.old_names == {} and len(old.old_names) == 2
+    assert old.store_types == new.store_types
+    assert old.store_tables == new.store_tables
+    a, b = (c.resolve("x.example.com") for c in (old, new))
+    assert (a.policy, a.lookups) == (b.policy, b.lookups)
+    text = "\n".join(describe_stores(old))
+    assert "sources is now called stores" in text
+    assert "[source.NAME] is now called [store.NAME]" in text
+    assert "now called" not in "\n".join(describe_stores(new))
+    # both kinds of tables, and a block with the old name
+    mixed = parse(
+        '[defaults]\nstores = ["a"]\n[store.a]\ntype = "echo"\n'
+        '[source.b]\ntype = "echo"\n'
+        '[[credential]]\ndomain = "d"\nsources = ["b"]\n'
+    )
+    assert set(mixed.store_types) == {"a", "b"}
+    assert mixed.resolve("d").policy.stores == ("b",)
+    assert mixed.resolve("e").policy.stores == ("a",)
+
+
+@pytest.mark.parametrize("text, message", [
+    ('[defaults]\nstores = []\nsources = []\n', "same setting"),
+    ('[[credential]]\ndomain = "d"\nstores = []\nsources = []\n', "#1"),
+    ('[store.a]\ntype = "echo"\n[source.a]\ntype = "echo"\n',
+     "same table"),
+    ("source = 3\n", "must be tables"),
+    ('[defaults]\nsources = ["nope"]\n', "no store named"),
+])  # fmt: skip
+def test_old_configuration_names_errors(text, message):
+    with pytest.raises(ConfigError, match=message):
+        parse(text)
+
+
 # Configuration -----------------------------------------------------------
 
 TWO = """
 [defaults]
-sources = ["a", "echo"]
-[source.a]
+stores = ["a", "echo"]
+[store.a]
 type = "echo"
 user = "alice"
 [[credential]]
@@ -138,10 +225,10 @@ echo = "for-echo"
 
 def test_instances_have_their_own_settings_and_lookups():
     cfg = parse(TWO)
-    assert cfg.source_type("a") == "echo" and cfg.source_type("echo") == "echo"
-    assert cfg.source_class("a") is Echo
-    assert cfg.source_settings("a") == {"user": "alice"}
-    assert cfg.source_settings("echo") == {"user": "nobody"}
+    assert cfg.store_type("a") == "echo" and cfg.store_type("echo") == "echo"
+    assert cfg.store_class("a") is Echo
+    assert cfg.store_settings("a") == {"user": "alice"}
+    assert cfg.store_settings("echo") == {"user": "nobody"}
     res = cfg.resolve("x.example.com")
     assert res.lookups == {"a": "for-a", "echo": "for-echo"}
     lines = explain(cfg, "x.example.com")
@@ -149,9 +236,9 @@ def test_instances_have_their_own_settings_and_lookups():
     assert '  echo: "for-echo"' in lines
 
 
-def test_describe_sources_lists_instances_and_types():
-    lines = describe_sources(parse(TWO))
-    assert lines[0] == "Sources:"
+def test_describe_stores_lists_instances_and_types():
+    lines = describe_stores(parse(TWO))
+    assert lines[0] == "Stores:"
     assert "  a: read  (type echo)" == lines[1]  # configured first
     assert "  echo: read" in lines and "  store: write" in lines
     assert "  legacy: read" in lines
@@ -161,14 +248,14 @@ def test_describe_sources_lists_instances_and_types():
 @pytest.mark.parametrize(
     "text, fragment",
     [
-        ('[source.a]\ntype = "nope"\n', 'no source type "nope"'),
-        ('[source.echo]\ntype = "store"\n', "give the instance another"),
-        ('[source.user]\ntype = "echo"\n', "reserved"),
-        ('[source."a b"]\ntype = "echo"\n', "expected a name"),
-        ('[source.a]\ntype = 3\n', "expected a name"),
-        ('[source.a]\ntype = "echo"\nusr = "x"\n', 'did you mean "user"'),
-        ('[defaults]\nsources = ["store"]\n', '"store" cannot read'),
-        ('[defaults]\nsources = ["b"]\n', 'no source named "b"'),
+        ('[store.a]\ntype = "nope"\n', 'no store type "nope"'),
+        ('[store.echo]\ntype = "store"\n', "give the instance another"),
+        ('[store.user]\ntype = "echo"\n', "reserved"),
+        ('[store."a b"]\ntype = "echo"\n', "expected a name"),
+        ('[store.a]\ntype = 3\n', "expected a name"),
+        ('[store.a]\ntype = "echo"\nusr = "x"\n', 'did you mean "user"'),
+        ('[defaults]\nstores = ["store"]\n', '"store" cannot read'),
+        ('[defaults]\nstores = ["b"]\n', 'no store named "b"'),
         ('[[credential]]\ndomain = "d"\nb = "x"\n', 'unknown key "b"'),
     ],
 )  # fmt: skip
@@ -179,7 +266,7 @@ def test_instance_problems(text, fragment):
 
 
 def test_broken_instance_is_reported_once():
-    text = '[source.a]\ntype = "nope"\n[defaults]\nsources = ["a"]\n'
+    text = '[store.a]\ntype = "nope"\n[defaults]\nstores = ["a"]\n'
     with pytest.raises(ConfigError) as e:
         parse(text)
     assert len(e.value.problems) == 1
@@ -188,7 +275,7 @@ def test_broken_instance_is_reported_once():
 def test_lookup_of_a_typed_instance_is_checked_by_its_type():
     with pytest.raises(ConfigError, match=r"#1\.a: expected a string"):
         parse(
-            '[source.a]\ntype = "echo"\n[[credential]]\ndomain = "d"\na = 1\n'
+            '[store.a]\ntype = "echo"\n[[credential]]\ndomain = "d"\na = 1\n'
         )
 
 
@@ -207,17 +294,15 @@ def test_engine_creates_each_instance_with_its_name_and_settings():
 
 
 def test_legacy_plugin_still_works_and_gets_its_name():
-    r = engine(
-        '[defaults]\nsources = ["old"]\n[source.old]\ntype = "legacy"\n'
-    )
+    r = engine('[defaults]\nstores = ["old"]\n[store.old]\ntype = "legacy"\n')
     result = r.get("host")
     assert result.ok and result.credential == ("old", "pw-old")
 
 
 def test_each_instance_has_its_own_state_directory():
-    e = engine('[source.a]\ntype = "echo"\n')
-    assert e._source("echo").context.state_dir() == state_dir()
-    a = e._source("a").context.state_dir()
+    e = engine('[store.a]\ntype = "echo"\n')
+    assert e._open_store("echo").context.state_dir() == state_dir()
+    a = e._open_store("a").context.state_dir()
     assert a == state_dir() / "source" / "a"
     assert a.stat().st_mode & 0o777 == 0o700
 
@@ -248,10 +333,10 @@ def test_two_keepassxc_instances(servers):
     ]
     text = f"""
 [defaults]
-sources = ["keepassxc", "work"]
-[source.keepassxc]
+stores = ["keepassxc", "work"]
+[store.keepassxc]
 socket = "{home.path}"
-[source.work]
+[store.work]
 type = "keepassxc"
 socket = "{work.path}"
 """

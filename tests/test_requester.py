@@ -2,7 +2,6 @@
 # Copyright (C) 2026 Juan D. Martin
 from fakeproc import sudo_mount_tree
 from sesscred.config import parse
-from sesscred.policy import Decision, decide
 from sesscred.process import process_chain, requester_chain
 from sesscred.requester import describe, matching
 
@@ -45,22 +44,3 @@ def test_describe(tmp_path):
     assert lines[1] == "  sudo -A mount /nas  (pid 40)"
     assert lines[2] == "  /home/u/bin/mount-nas.sh --all  (pid 30)"
     assert lines[-1] == "Terminal: /dev/pts/3"
-
-
-class P:
-    def __init__(self, **kw):
-        self.__dict__.update(
-            sources=(), cache=True, confirm=False, trusted=(), blocked=(),
-            input=True,
-        )  # fmt: skip
-        self.__dict__.update(kw)
-
-
-def test_policy():
-    assert decide(P(), set()) is Decision.ALLOW
-    assert decide(P(confirm=True), set()) is Decision.ASK
-    assert decide(P(confirm=True, trusted=("a",)), {"a"}) is Decision.ALLOW
-    assert decide(P(confirm=True), set(), typed=True) is Decision.ALLOW
-    blocked = P(blocked=("a",), trusted=("a",))
-    assert decide(blocked, {"a"}, typed=True) is Decision.DENY
-    assert decide(blocked, {"b"}) is Decision.ALLOW

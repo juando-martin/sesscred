@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
 import pytest
+from helpers import no_confirm
 
 from sesscred.cache.memory import MemoryCache
 from sesscred.config import parse
 from sesscred.engine import Engine, Status
-from sesscred.errors import SourceUnavailable
+from sesscred.errors import StoreUnavailable
 from sesscred.prompt import Answer, Prompter
 from sesscred.requester import Requester
-from sesscred.sources import Found, Source
+from sesscred.stores import Found, Store
 
 
 class FakePrompter(Prompter):
@@ -35,7 +36,7 @@ class FakePrompter(Prompter):
         return None
 
 
-class Table(Source):
+class Table(Store):
     data = {}
     calls = []
     fail = None
@@ -56,7 +57,7 @@ class Table(Source):
 
 @pytest.fixture(autouse=True)
 def reset_table():
-    from sesscred.sources import register, unregister
+    from sesscred.stores import register, unregister
 
     register("table", Table)
     Table.data = {}
@@ -67,7 +68,7 @@ def reset_table():
 
 
 def make(text="", answers=(), confirms=(), names=(), cache=None, **kw):
-    cfg = parse(text)
+    cfg = parse(no_confirm(text))
     prompter = FakePrompter(answers, confirms)
     defs = tuple(d for d in cfg.definitions if d.name in names)
     engine = Engine(
@@ -75,13 +76,13 @@ def make(text="", answers=(), confirms=(), names=(), cache=None, **kw):
         cache=cache or MemoryCache(),
         prompter=prompter,
         requester=Requester((), defs),
-        sources={"table": Table},
+        stores={"table": Table},
         **kw,
     )
     return engine, prompter
 
 
-TABLE = '[defaults]\nsources = ["table"]\n'
+TABLE = '[defaults]\nstores = ["table"]\n'
 REQS = '\n[requester.a]\nchain = ["a"]\n[requester.b]\nchain = ["b"]\n'
 
 
@@ -89,7 +90,7 @@ def test_typed_credential_is_cached():
     e, p = make(answers=[Answer("alice", "pw")])
     r = e.get("host")
     assert r.ok and r.credential == ("alice", "pw") and r.source == "prompt"
-    assert "User and password for host" in p.asked[0][1].message
+    assert "a user and password for host" in p.asked[0][1].message
     r = e.get("host")
     assert r.source == "cache" and len(p.asked) == 1
     assert e.get("host", "alice").credential.password == "pw"
@@ -107,7 +108,7 @@ def test_cancel():
     assert r.status is Status.CANCELLED and r.credential is None
 
 
-def test_source_wins_and_is_cached():
+def test_store_wins_and_is_cached():
     Table.data[("host", None)] = Found("alice", "s3", "Entry")
     e, p = make(TABLE)
     r = e.get("host")
@@ -127,7 +128,7 @@ def test_cache_false_and_ttl():
     assert ttl == 3600 and entry.expires - entry.stored == 3600
 
 
-def test_block_user_and_lookup_passed_to_source():
+def test_block_user_and_lookup_passed_to_store():
     text = TABLE + '[[credential]]\ndomain = "h"\nuser = "u"\n'
     Table.data[("h", "u")] = Found("u", "p")
     e, _ = make(text)
@@ -135,7 +136,7 @@ def test_block_user_and_lookup_passed_to_source():
     assert Table.calls == [("h", "u", None)]
 
 
-def test_confirm_from_source_and_cache():
+def test_confirm_from_store_and_cache():
     Table.data[("host", None)] = Found("alice", "s3")
     e, p = make(TABLE + "confirm = true\n", confirms=[True, False])
     assert e.get("host").ok
@@ -188,12 +189,12 @@ def test_no_dialog_fails_closed():
         cache=MemoryCache(),
         prompter=None,
         requester=Requester((), ()),
-        sources={"table": Table},
+        stores={"table": Table},
     )
     assert e.get("host").status is Status.DENIED
 
 
-def test_retry_skips_sources_and_reuses_user():
+def test_retry_skips_stores_and_reuses_user():
     Table.data[("host", None)] = Found("alice", "old")
     e, p = make(TABLE, answers=[Answer("alice", "new")])
     assert e.get("host").credential.password == "old"
@@ -204,14 +205,14 @@ def test_retry_skips_sources_and_reuses_user():
     assert e.cache.get("host").password == "new"
 
 
-def test_unavailable_source_falls_through(caplog):
-    Table.fail = SourceUnavailable("locked")
+def test_unavailable_store_falls_through(caplog):
+    Table.fail = StoreUnavailable("locked")
     e, p = make(TABLE, answers=[Answer("u", "p")])
     assert e.get("host").source == "prompt"
     assert "table: locked" in caplog.text
 
 
-def test_broken_source_does_not_leak_message(caplog):
+def test_broken_store_does_not_leak_message(caplog):
     Table.fail = RuntimeError("secret-ish detail")
     e, _ = make(TABLE, answers=[Answer("u", "p")])
     caplog.set_level("WARNING")
@@ -237,11 +238,11 @@ def test_credential_repr_hides_password():
     assert "hunter2" not in repr(e.get("h").credential)
 
 
-def test_source_without_a_user_string_is_skipped():
+def test_store_without_a_user_string_is_skipped():
     Table.data = {("h", None): Found(None, "pw")}
     e, p = make(TABLE, answers=[Answer("alice", "typed")])
     r = e.get("h")
-    assert r.ok and r.source == "prompt"  # not a TypeError from _store
+    assert r.ok and r.source == "prompt"  # not a TypeError from _put_entry
 
 
 def test_lock_works_when_cache_storage_cannot_be_created():
@@ -256,17 +257,17 @@ def test_lock_works_when_cache_storage_cannot_be_created():
     assert e.get("h").ok
 
 
-def test_lock_wait_covers_sources_and_two_dialogs():
-    e, _ = make('[prompt]\ntimeout = 60\n[defaults]\nsources = ["table"]\n'
-                '[[credential]]\ndomain = "x"\nsources = ["keepassxc"]\n'
-                "[source.keepassxc]\ntimeout = 600\n")  # fmt: skip
-    assert e.lock_wait() == 3 * 600 + 3 * 60 + 2 * 60 + 30
+def test_lock_wait_covers_stores_and_two_dialogs():
+    e, _ = make('[prompt]\ntimeout = 60\n[defaults]\nstores = ["table"]\n'
+                '[[credential]]\ndomain = "x"\nstores = ["keepassxc"]\n'
+                "[store.keepassxc]\ntimeout = 600\n")  # fmt: skip
+    assert e.lock_wait() == 3 * 600 + 3 * 60 + 2 * 60 + 15 + 30
 
 
-def test_injected_source_gets_its_defaults_and_name():
+def test_injected_store_gets_its_defaults_and_name():
     from sesscred.schema import Setting, nonempty_string
 
-    class Defaults(Source):
+    class Defaults(Store):
         SETTINGS = {"where": Setting(nonempty_string, "here", "Where.")}
         seen = None
 
@@ -274,21 +275,21 @@ def test_injected_source_gets_its_defaults_and_name():
             Defaults.seen = (self.settings, type(self).name)
             return None
 
-    class Installed(Source):
+    class Installed(Store):
         def find(self, domain, user, lookup):
             return None
 
-    from sesscred.sources import register, unregister
+    from sesscred.stores import register, unregister
 
     register("d", Installed)  # the configuration needs it installed
     try:
-        cfg = parse('[defaults]\nsources = ["d"]\ninput = false\n')
+        cfg = parse('[defaults]\nstores = ["d"]\ninput = false\n')
         e = Engine(
             cfg,
             cache=MemoryCache(),
             prompter=None,
             requester=Requester((), ()),
-            sources={"d": Defaults},
+            stores={"d": Defaults},
         )
         e.get("h")
     finally:

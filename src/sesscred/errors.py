@@ -51,11 +51,14 @@ class ConfigError(SesscredError):
     exit_status = 2
 
     def __init__(self, problems, path=None):
+        from .values import display  # which imports this module
+
         if isinstance(problems, str):
             problems = [problems]
-        self.problems = list(problems)
+        # They quote names and paths, which may hold escape sequences.
+        self.problems = [display(p, 2000) for p in problems]
         self.path = path
-        where = f"{path}: " if path else ""
+        where = f"{display(str(path), 1000)}: " if path else ""
         if len(self.problems) == 1:
             text = where + self.problems[0]
         else:
@@ -82,10 +85,14 @@ class BackendError(SesscredError):
     too large, or an unexpected kernel error."""
 
 
-class SourceUnavailable(SesscredError):
-    """A password source cannot be used right now.
+class StoreUnavailable(SesscredError):
+    """A password store cannot be used right now.
 
-    Raised by sources (KeePassXC not running, database locked,
+    Raised by stores (KeePassXC not running, database locked,
     connection not approved). The query logs it as a warning and goes
-    on with the next source; callers of the library never see it.
+    on with the next store; callers of the library never see it.
     """
+
+
+#: Old name of :class:`StoreUnavailable` (before 0.6).
+SourceUnavailable = StoreUnavailable

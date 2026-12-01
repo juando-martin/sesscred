@@ -3,11 +3,11 @@
 import pytest
 
 import sesscred
-from sesscred.sources import Source, register
+from sesscred.stores import Store, register
 
 
-def test_register_refuses_reserved_names_and_non_sources():
-    class S(Source):
+def test_register_refuses_reserved_names_and_non_stores():
+    class S(Store):
         def find(self, domain, user, lookup):
             return None
 

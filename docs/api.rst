@@ -24,7 +24,7 @@ provisional are announced in the release notes before release.
    * - Library functions, :class:`~sesscred.Credential`,
        :class:`~sesscred.EntryInfo` and the exceptions on this page
      - Provisional
-   * - Source plug-in interface: :mod:`sesscred.sources` and
+   * - Store plug-in interface: :mod:`sesscred.stores` and
        :mod:`sesscred.schema`
      - Provisional
    * - Everything documented in :doc:`internals` and :doc:`modules`;
@@ -59,15 +59,15 @@ Exceptions
 .. automodule:: sesscred.errors
    :members:
 
-Source plug-ins
+Store plug-ins
 ---------------
 
-.. automodule:: sesscred.sources
-   :members: Source, Reader, Writer, Found, Saved, Conflict, SourceContext,
+.. automodule:: sesscred.stores
+   :members: Store, Reader, Writer, Found, Saved, Conflict, StoreContext,
       capabilities, registry, register, unregister, Registered, GROUP,
       BUILTIN, RESERVED, TYPE_KEY
 
-``SourceUnavailable`` is :class:`sesscred.errors.SourceUnavailable`,
+``StoreUnavailable`` is :class:`sesscred.errors.StoreUnavailable`,
 re-exported here.
 
 Settings schema

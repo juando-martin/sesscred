@@ -12,7 +12,7 @@ its standard input as ``key=value`` lines (``protocol``, ``host``,
 
 ``get``
     Answer with ``username=`` and ``password=`` lines: sesscred's cache,
-    sources or dialog, for the domain ``host`` (with ``:port`` when git
+    stores or dialog, for the domain ``host`` (with ``:port`` when git
     gives one) and the user ``username``. Nothing printed means "none":
     git then asks in its own way.
 ``store``

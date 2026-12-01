@@ -31,7 +31,18 @@ import subprocess
 import threading
 
 from ..values import display
-from . import CHOICE, Answer, Prompter, as_argument, have_program, has_display
+from . import (
+    CHOICE,
+    EXTRA,
+    MORE,
+    NO,
+    YES,
+    Answer,
+    Prompter,
+    as_argument,
+    have_program,
+    has_display,
+)
 
 #: Form field separator, a control character users cannot type.
 SEP = "\x1f"
@@ -43,19 +54,44 @@ GRACE = 5
 UNSAFE_PREFIXES = ("ZENITY_", "DIALOG_")
 #: Environment variables removed for the tools.
 UNSAFE_VARIABLES = {"YAD_OPTIONS"}
+#: Most lines shown in large text by yad.
+YAD_LARGE_LINES = 20
 #: Seconds allowed to activate a dialog window once it is found.
 FOCUS_WAIT = 5
 
 
+#: Choices of a typing dialog that may allow the requester for the
+#: session, the default first; anything unclear means the first.
+ONCE, THIS_SESSION = "Once", "This session"
+
+
+def _answer(req, parts):
+    """Build the :class:`Answer` of a typing form from its values: the
+    user unless fixed, the password, and the choice if offered."""
+    parts = list(parts)
+    session = req.offer_session and parts.pop().strip() == THIS_SESSION
+    user = req.user if req.user is not None else parts.pop(0).strip()
+    return Answer(user, parts[0], session)
+
+
 def tool_environment(environ=None):
     """Return the environment for a dialog tool: ``environ`` (default
-    ``os.environ``) without the variables that change its answers."""
+    ``os.environ``) without the variables that change its answers, and
+    with UTF-8 text: in another locale zenity refuses labels such as
+    "More…", which would look like an answer."""
     environ = os.environ if environ is None else environ
-    return {
+    out = {
         k: v
         for k, v in environ.items()
         if k not in UNSAFE_VARIABLES and not k.startswith(UNSAFE_PREFIXES)
     }
+    names = ("LC_ALL", "LC_CTYPE", "LANG")
+    used = next((n for n in names if out.get(n)), "LC_CTYPE")
+    charset = out.get(used, "").partition(".")[2].partition("@")[0]
+    if charset.lower().replace("-", "") != "utf8":
+        # LC_ALL must give way if set; else only the text's encoding.
+        out["LC_ALL" if used == "LC_ALL" else "LC_CTYPE"] = "C.UTF-8"
+    return out
 
 
 def pango(text):
@@ -170,11 +206,14 @@ class _Tool(Prompter):
         """
         try:
             proc = subprocess.Popen(
-                [self.program, *args],
+                [
+                    self.program,
+                    *(a.encode("utf-8", "surrogateescape") for a in args),
+                ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                text=True,
+                encoding="utf-8",
                 errors="replace",
                 env=tool_environment(),
             )
@@ -219,34 +258,49 @@ class ZenityPrompter(_Tool):
     (``--default-cancel``), ``--entry`` and ``--info``."""
 
     name = program = "zenity"
+    has_more = True
 
     def _base(self, req):
         """Arguments common to every zenity dialog."""
         return [f"--title={req.title}", f"--timeout={req.timeout}"]
 
     def ask_credentials(self, req):
-        """A form with a User entry (unless fixed) and a password field."""
+        """A form with a User entry (unless fixed), a password field
+        and, if offered, a combo box: once or this session."""
         args = ["--forms", *self._base(req), f"--text={pango(req.text())}",
                 f"--separator={SEP}"]  # fmt: skip
         if req.user is None:
             args.append("--add-entry=User")
         args.append("--add-password=Password")
-        parts = self._form(args, req, 1 if req.user is not None else 2)
-        if parts is None:
-            return None
-        if req.user is not None:
-            return Answer(req.user, parts[0])
-        return Answer(parts[0].strip(), parts[1])
+        if req.offer_session:
+            args += ["--add-combo=Allow",
+                     f"--combo-values={ONCE}|{THIS_SESSION}"]  # fmt: skip
+        fields = 1 + (req.user is None) + req.offer_session
+        parts = self._form(args, req, fields)
+        return None if parts is None else _answer(req, parts)
 
     def confirm(self, req):
         """A question with Allow/Deny buttons, Deny focused."""
-        status, _ = self.run(
-            ["--question", *self._base(req), f"--text={pango(req.text())}",
-             "--default-cancel", f"--ok-label={req.accept}",
-             f"--cancel-label={req.reject}"],
-            req,
-        )  # fmt: skip
-        return status == 0
+        return self.choose(req) == YES
+
+    def choose(self, req, extra=None, more=None):
+        """A question, Deny focused; the extra button prints its label
+        (and exits 1, like Deny, which prints nothing)."""
+        # Its own width would be a few words per line.
+        args = ["--question", *self._base(req), f"--text={pango(req.text())}",
+                "--width=720",
+                "--default-cancel", f"--ok-label={req.accept}",
+                f"--cancel-label={req.reject}"]  # fmt: skip
+        for label in filter(None, (extra, more)):
+            args.append(f"--extra-button={label}")
+        status, out = self.run(args, req)
+        if status == 0:
+            return YES
+        if extra and status == 1 and out.strip() == extra:
+            return EXTRA
+        if more and status == 1 and out.strip() == more:
+            return MORE
+        return NO
 
     def show_form(self, req, fields):
         """``--forms``. zenity cannot pre-fill entries, so each label
@@ -291,47 +345,81 @@ class YadPrompter(_Tool):
     Allow/Deny buttons."""
 
     name = program = "yad"
+    has_more = True
 
     def _base(self, req):
         """Arguments common to every yad dialog."""
         return [f"--title={req.title}", f"--timeout={req.timeout}",
-                "--center", "--on-top"]  # fmt: skip
+                "--center", "--on-top", "--borders=16",
+                # With long text a window that is not "fixed" is several
+                # times too tall, its buttons off the screen.
+                "--fixed", f"--width={self._width(req)}"]  # fmt: skip
+
+    def _width(self, req):
+        """A window width, in pixels, for the longest line; a line that
+        needs more is wrapped."""
+        longest = max(map(len, req.text().split("\n")))
+        return max(400, min(9 * longest + 80, 840))
+
+    def _text(self, req):
+        """The ``--text`` argument, larger than yad's small default
+        unless there is much. The text is escaped, so it cannot end the
+        markup around it."""
+        text = pango(req.text())
+        if text.count("\n") < YAD_LARGE_LINES:
+            text = f'<span size="large">{text}</span>'
+        return f"--text={text}\n"  # some space above what follows
 
     def ask_credentials(self, req):
-        """A form with a User field (unless fixed) and a hidden one."""
+        """A form with a User field (unless fixed), a hidden one and,
+        if offered, a combo box: once or this session."""
         args = [
             "--form",
             *self._base(req),
-            f"--text={pango(req.text())}",
+            self._text(req),
             f"--separator={SEP}",
             "--button=Cancel:1",
             "--button=OK:0",
         ]
+        fields = 1 + (req.user is None) + req.offer_session
         if req.user is None:
             args.append("--field=User")
         args.append("--field=Password:H")
-        parts = self._form(args, req, 1 if req.user is not None else 2)
-        if parts is None:
-            return None
-        if req.user is not None:
-            return Answer(req.user, parts[0])
-        return Answer(parts[0].strip(), parts[1])
+        if req.offer_session:
+            args += [f"--item-separator={ITEM_SEP}", "--field=Allow:CB"]
+            args += [""] * (fields - 1)
+            args.append(f"^{ONCE}{ITEM_SEP}{THIS_SESSION}")
+        parts = self._form(args, req, fields)
+        return None if parts is None else _answer(req, parts)
 
     def confirm(self, req):
         """A question with Deny/Allow buttons."""
-        status, _ = self.run(
-            [*self._base(req), "--image=dialog-question",
-             f"--text={pango(req.text())}",
-             f"--button={_button(req.reject)}:1",
-             f"--button={_button(req.accept)}:0"],
-            req,
-        )  # fmt: skip
-        return status == 0
+        return self.choose(req) == YES
+
+    def choose(self, req, extra=None, more=None):
+        """Buttons Deny (1), the extra ones (2, 3) and Allow (0); Escape
+        and closing give other codes, which mean Deny."""
+        args = [*self._base(req), "--image=dialog-question",
+                self._text(req),
+                f"--button={_button(req.reject)}:1"]  # fmt: skip
+        if extra:
+            args.append(f"--button={_button(extra)}:2")
+        if more:
+            args.append(f"--button={_button(more)}:3")
+        args.append(f"--button={_button(req.accept)}:0")
+        status, _ = self.run(args, req)
+        if status == 0:
+            return YES
+        if extra and status == 2:
+            return EXTRA
+        if more and status == 3:
+            return MORE
+        return NO
 
     def show_form(self, req, fields):
         """``--form`` with pre-filled text fields and editable combo
         boxes (``CBE``); the values follow as extra arguments."""
-        args = ["--form", *self._base(req), f"--text={pango(req.text())}",
+        args = ["--form", *self._base(req), self._text(req),
                 f"--separator={SEP}", f"--item-separator={ITEM_SEP}",
                 f"--button={_button(req.reject)}:1",
                 f"--button={_button(req.accept)}:0"]  # fmt: skip
@@ -353,7 +441,7 @@ class YadPrompter(_Tool):
 
     def ask_text(self, req, secret=True):
         """A one-field form, hidden when ``secret``."""
-        args = ["--form", *self._base(req), f"--text={pango(req.text())}",
+        args = ["--form", *self._base(req), self._text(req),
                 f"--separator={SEP}", "--button=Cancel:1", "--button=OK:0",
                 "--field=:H" if secret else "--field="]  # fmt: skip
         parts = self._form(args, req, 1)
@@ -361,7 +449,7 @@ class YadPrompter(_Tool):
 
     def notify(self, req):
         """A message with an OK button; returns when closed."""
-        self.run([*self._base(req), f"--text={pango(req.text())}",
+        self.run([*self._base(req), self._text(req),
                   "--button=OK:0"], req)  # fmt: skip
 
 
@@ -402,12 +490,27 @@ class KdialogPrompter(_Tool):
 
     def confirm(self, req):
         """A warning question with Allow/Deny buttons."""
+        return self.choose(req) == YES
+
+    def choose(self, req, extra=None, more=None):
+        """``--warningyesno``, or with an extra button
+        ``--warningyesnocancel``: Allow is "yes" (0), the extra button
+        "no" (1) and Deny "cancel" (2), which closing the window also
+        gives. There is no room for ``more``."""
+        if not extra:
+            status, _ = self.run(
+                [*self._base(req), "--warningyesno", qt(req.text()),
+                 "--yes-label", req.accept, "--no-label", req.reject],
+                req,
+            )  # fmt: skip
+            return YES if status == 0 else NO
         status, _ = self.run(
-            [*self._base(req), "--warningyesno", qt(req.text()),
-             "--yes-label", req.accept, "--no-label", req.reject],
+            [*self._base(req), "--warningyesnocancel", qt(req.text()),
+             "--yes-label", req.accept, "--no-label", extra,
+             "--cancel-label", req.reject],
             req,
         )  # fmt: skip
-        return status == 0
+        return {0: YES, 1: EXTRA}.get(status, NO)
 
     def show_form(self, req, fields):
         """kdialog has no forms: one ``--inputbox`` (pre-filled) or

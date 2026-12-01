@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
-"""Secret Service password source, ``secretservice`` (DESIGN §12.8a).
+"""Secret Service password store, ``secretservice`` (DESIGN §12.8a).
 
 Reads and stores items in the desktop keyring through the
 freedesktop.org Secret Service D-Bus API: gnome-keyring, KeePassXC with
@@ -16,7 +16,7 @@ python-keyring's ``service``/``username`` items, then network passwords
 others). A ``[[credential]]`` block can name the item instead:
 ``secretservice = "SERVICE"`` or ``secretservice = { ATTR = "VALUE" }``.
 
-Settings (``[source.secretservice]``): ``unlock``, ``timeout``,
+Settings (``[store.secretservice]``): ``unlock``, ``timeout``,
 ``search``, ``collection``.
 
 Items sesscred stores (only after the user said yes in its save form)
@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from typing import Dict, Optional
 
 from .. import schema as S
-from ..errors import SourceUnavailable
+from ..errors import StoreUnavailable
 from ..schema import Setting
 from ..values import display
 from . import CHOICE, INFO, Conflict, Field, Found, Reader, Saved, Writer
@@ -166,7 +166,7 @@ def run_prompt(conn, path, timeout):
         (for an unlock, the unlocked object paths).
 
     Raises:
-        SourceUnavailable: Nobody answered in time.
+        StoreUnavailable: Nobody answered in time.
     """
     from jeepney import DBusAddress, MatchRule, MessageType, new_method_call
     from jeepney.bus_messages import message_bus
@@ -187,7 +187,7 @@ def run_prompt(conn, path, timeout):
             try:
                 message = conn.recv_until_filtered(signals, timeout=timeout)
             except TimeoutError:
-                raise SourceUnavailable(
+                raise StoreUnavailable(
                     "the keyring's dialog was not answered in time"
                 ) from None
     finally:
@@ -209,7 +209,7 @@ class Bus:
         timeout: Seconds to wait for the service's dialogs.
 
     Raises:
-        SourceUnavailable: secretstorage is missing, there is no
+        StoreUnavailable: secretstorage is missing, there is no
             session bus, or no Secret Service on it.
     """
 
@@ -220,7 +220,7 @@ class Bus:
         try:
             import secretstorage
         except ImportError:
-            raise SourceUnavailable(
+            raise StoreUnavailable(
                 "secretstorage is not installed; install "
                 "sesscred[secretservice]"
             ) from None
@@ -230,14 +230,14 @@ class Bus:
         try:
             self.conn = secretstorage.dbus_init()
         except Exception as e:
-            raise SourceUnavailable(f"no session bus: {e}") from None
+            raise StoreUnavailable(f"no session bus: {e}") from None
         try:
             available = secretstorage.check_service_availability(self.conn)
         except Exception:
             available = False
         if not available:
             self.close()
-            raise SourceUnavailable("no Secret Service on the session bus")
+            raise StoreUnavailable("no Secret Service on the session bus")
 
     def _call(
         self, path, interface, method, signature=None, *args, timeout=None
@@ -253,11 +253,11 @@ class Bus:
             )
             return unwrap_msg(reply)
         except TimeoutError:
-            raise SourceUnavailable(
+            raise StoreUnavailable(
                 "the Secret Service does not answer"
             ) from None
         except DBusErrorResponse as e:
-            raise SourceUnavailable(
+            raise StoreUnavailable(
                 f"the Secret Service refused: {e.name}"
             ) from None
 
@@ -291,7 +291,7 @@ class Bus:
             list: The paths unlocked (empty if the user dismissed it).
 
         Raises:
-            SourceUnavailable: The dialog was not answered in time.
+            StoreUnavailable: The dialog was not answered in time.
         """
         unlocked, prompt = self._call(
             SERVICE_PATH, SERVICE_IFACE, "Unlock", "ao", paths
@@ -355,7 +355,7 @@ class Bus:
         """Create an item (never replacing one); return its path.
 
         Raises:
-            SourceUnavailable: The service refused, or its dialog was
+            StoreUnavailable: The service refused, or its dialog was
                 dismissed or not answered in time.
         """
         properties = {
@@ -369,7 +369,7 @@ class Bus:
         if prompt != NO_PROMPT:
             dismissed, path = run_prompt(self.conn, prompt, self.timeout)
             if dismissed:
-                raise SourceUnavailable("the keyring's dialog was dismissed")
+                raise StoreUnavailable("the keyring's dialog was dismissed")
         return str(path)
 
     def set_secret(self, path, password):
@@ -391,15 +391,15 @@ class Bus:
             self.conn = None
 
 
-# The source --------------------------------------------------------------
+# The store --------------------------------------------------------------
 
 
-class SecretServiceSource(Reader, Writer):
+class SecretServiceStore(Reader, Writer):
     """Credentials from, and to, the Secret Service (the desktop keyring).
 
     Args:
-        settings: Checked ``[source.secretservice]`` settings.
-        context: A :class:`~sesscred.sources.SourceContext`.
+        settings: Checked ``[store.secretservice]`` settings.
+        context: A :class:`~sesscred.stores.StoreContext`.
     """
 
     type = "secretservice"
@@ -520,7 +520,7 @@ class SecretServiceSource(Reader, Writer):
         May show the keyring's unlock dialog (``unlock = true``).
 
         Raises:
-            SourceUnavailable: No service, secretstorage missing, or the
+            StoreUnavailable: No service, secretstorage missing, or the
                 only matching items are locked and stay locked.
         """
         queries = self._queries(domain, lookup)
@@ -555,7 +555,7 @@ class SecretServiceSource(Reader, Writer):
                 ref=item.path,
             )
         if stayed_locked:
-            raise SourceUnavailable("the keyring is locked")
+            raise StoreUnavailable("the keyring is locked")
         return None
 
     # Writing ---------------------------------------------------------------
@@ -593,16 +593,16 @@ class SecretServiceSource(Reader, Writer):
         for path, name in bus.collections():
             if name == label:
                 return path
-        raise SourceUnavailable(f'the keyring has no collection "{label}"')
+        raise StoreUnavailable(f'the keyring has no collection "{label}"')
 
     def _unlocked(self, bus, path, item=False):
         """Make sure the collection (or item) at ``path`` is unlocked."""
         if not bus.locked(path, item):
             return
         if not self.settings.get("unlock", True):
-            raise SourceUnavailable("the keyring is locked")
+            raise StoreUnavailable("the keyring is locked")
         if path not in bus.unlock([path]):
-            raise SourceUnavailable("the keyring stayed locked")
+            raise StoreUnavailable("the keyring stayed locked")
 
     def save_fields(self, domain, user, lookup):
         """Label, user (shown) and collection."""
@@ -666,7 +666,7 @@ class SecretServiceSource(Reader, Writer):
         bus = self._connect()
         try:
             item = bus.item(ref)
-        except SourceUnavailable:
+        except StoreUnavailable:
             raise Conflict("the item no longer exists") from None
         for query in self._queries(domain, lookup):
             matches = all(

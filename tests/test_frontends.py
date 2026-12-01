@@ -26,7 +26,10 @@ HELPER = BIN / "git-credential-sesscred"
 def config(write_config, isolated_env, monkeypatch):
     """A configuration with no dialogs and a cache of this test's own."""
     name = "t" + isolated_env.name[-40:].replace("_", "-")
-    path = write_config(f'[prompt]\nui = []\n[session]\nname = "{name}"\n')
+    path = write_config(
+        "[defaults]\nconfirm = false\n[prompt]\nui = []\n"
+        f'[session]\nname = "{name}"\n'
+    )
     monkeypatch.setenv("SESSCRED_CONFIG", str(path))
     return path
 
@@ -306,8 +309,8 @@ def test_clone_success_writes_the_pending_save(
     from sesscred.process import read_process
 
     name = load().name
-    text = (f'[prompt]\nui = []\n[session]\nname = "{name}"\n'
-            '[defaults]\nsave = ["secretservice"]\n')  # fmt: skip
+    text = ('[defaults]\nconfirm = false\nsave = ["secretservice"]\n'
+            f'[prompt]\nui = []\n[session]\nname = "{name}"\n')  # fmt: skip
     monkeypatch.setenv("SESSCRED_CONFIG", str(write_config(text, "s.toml")))
     me = read_process(os.getpid())
     entry = dataclasses.replace(

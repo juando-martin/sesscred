@@ -1,0 +1,405 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Juan D. Martin
+""" "Allow for this session": requester fingerprints, the three-way
+question and the engine (DESIGN §7.1, §8.5)."""
+
+import os
+
+import pytest
+
+from sesscred.cache import make_entry
+from sesscred.cache.memory import MemoryCache
+from sesscred.config import parse
+from sesscred.engine import Engine, Status
+from sesscred.errors import ConfigError
+from sesscred.process import Process, requester_chain
+from sesscred.prompt import EXTRA, NO, YES, Answer, Prompter, Request
+from sesscred.requester import Requester, fingerprint, request_scope
+from sesscred.stores import Found, Reader, register, unregister
+
+TTY = 34816  # /dev/pts/0
+
+
+def proc(pid, path, args="", tty=TTY, kind="program", exe="", argv=None):
+    exe = path if exe == "" else exe
+    argv = tuple(argv or (os.path.basename(path), *args.split()))
+    return Process(pid=pid, ppid=pid - 1, start=pid * 10, comm=argv[0][:15],
+                   exe=exe, argv=argv, cwd="/", tty_nr=tty, path=path,
+                   args=args, kind=kind)  # fmt: skip
+
+
+def terminal_chain(base=100, script_args="--all", term="xterm", tty=TTY):
+    """sudo <- mount-nas.sh <- bash (interactive) <- terminal <- session."""
+    return [
+        proc(base + 5, "sudo", exe=None, argv=("sudo", "mount"), tty=tty),
+        proc(base + 4, "/home/alice/bin/mount-nas.sh", script_args,
+             kind="script", exe="/usr/bin/bash", tty=tty,
+             argv=("bash", "/home/alice/bin/mount-nas.sh",
+                   *script_args.split())),
+        proc(base + 3, "/usr/bin/bash", kind="interpreter", tty=tty,
+             argv=("bash",)),
+        proc(base + 2, f"/usr/bin/{term}", tty=0),
+        proc(base + 1, "/usr/bin/xfce4-session", tty=0),
+    ]  # fmt: skip
+
+
+def fp(raw):
+    return fingerprint(tuple(requester_chain(raw)), tuple(raw))
+
+
+# Fingerprints ------------------------------------------------------------
+
+
+def test_scope_with_a_terminal_stops_at_the_terminal_emulator():
+    raw = terminal_chain()
+    assert [p.path for p in request_scope(raw)] == [
+        "sudo", "/home/alice/bin/mount-nas.sh", "/usr/bin/bash",
+    ]  # fmt: skip
+
+
+def test_scope_without_a_terminal_stops_at_the_session_manager():
+    raw = [
+        proc(50, "/usr/bin/backup-tool", tty=0),
+        proc(49, "/usr/bin/xfce4-panel", tty=0),
+        proc(48, "/usr/bin/xfce4-session", tty=0),
+        proc(47, "/usr/lib/systemd/systemd", tty=0,
+             argv=("systemd", "--user")),
+    ]  # fmt: skip
+    assert [p.path for p in request_scope(raw)] == [
+        "/usr/bin/backup-tool", "/usr/bin/xfce4-panel",
+    ]  # fmt: skip
+    service = [proc(60, "/usr/bin/sync-job", tty=0),
+               proc(59, "/usr/lib/systemd/systemd", tty=0,
+                    argv=("systemd", "--user"))]  # fmt: skip
+    assert len(request_scope(service)) == 1
+    assert len(request_scope(service[:1])) == 1  # neither: whole chain
+
+
+def test_scope_limits():
+    from sesscred.values import Pattern
+
+    raw = [proc(50, "/usr/bin/tool", tty=0),
+           proc(49, "/usr/bin/gnome-session-binary", tty=0),
+           proc(48, "/usr/bin/other", tty=0)]  # fmt: skip
+    assert len(request_scope(raw)) == 1  # *-session-binary
+    raw[1] = proc(49, "/usr/bin/my-desktop-session", tty=0)
+    assert len(request_scope(raw)) == 1  # *-session
+    raw[1] = proc(49, "/usr/bin/openbox", tty=0)
+    assert len(request_scope(raw)) == 1
+    raw[1] = proc(49, "/opt/wm/mywm", tty=0)
+    assert len(request_scope(raw)) == 3
+    for text in ("mywm", "/opt/wm/mywm", "/opt/*wm"):
+        assert len(request_scope(raw, (Pattern(text),))) == 1
+    # A script can be a limit too, and the built-in ones still apply.
+    raw[1] = proc(49, "/usr/bin/pywm", tty=0, kind="script",
+                  exe="/usr/bin/python3")  # fmt: skip
+    assert len(request_scope(raw, (Pattern("/usr/bin/pywm"),))) == 1
+    raw[1] = proc(49, "/usr/bin/xfce4-session", tty=0)
+    assert len(request_scope(raw, (Pattern("mywm"),))) == 1
+    cfg = parse('scope_limits = ["mywm", "/usr/bin/*-session"]\n')
+    assert [p.text for p in cfg.scope_limits] == [
+        "mywm", "/usr/bin/*-session",
+    ]  # fmt: skip
+    with pytest.raises(ConfigError, match="scope_limits"):
+        parse("scope_limits = [3]\n")
+
+
+def test_scope_limits_are_not_taken_from_user_scripts_or_claims():
+    # sudo <- a script of the user's named like a session manager
+    raw = terminal_chain()
+    raw[1] = proc(104, "/home/alice/bin/backup-session", kind="script",
+                  exe="/usr/bin/bash")  # fmt: skip
+    assert len(request_scope(raw)) == 3
+    # a path that could not be verified
+    raw[1] = proc(104, "/usr/bin/x-session", exe=None)
+    assert len(request_scope(raw)) == 3
+
+
+def test_scope_limits_apply_with_a_terminal():
+    # startx: the window manager has the same terminal
+    raw = [proc(9, "/usr/bin/tool"), proc(8, "/usr/bin/openbox"),
+           proc(7, "/usr/bin/bash", kind="interpreter")]  # fmt: skip
+    assert len(request_scope(raw)) == 1
+    # asked by the window manager itself: nobody to identify
+    assert request_scope(raw[1:]) == () and fp(raw[1:]) is None
+    r = Requester(tuple(requester_chain(raw)), (), tuple(raw))
+    assert [p.path for p in r.scoped] == ["/usr/bin/tool"]
+
+
+def test_fingerprint_is_stable_and_specific():
+    same = fp(terminal_chain())
+    assert same == fp(terminal_chain(base=900))  # other PIDs
+    assert same == fp(terminal_chain(term="gnome-terminal"))  # outside
+    assert same == fp(terminal_chain(tty=34817))  # another terminal
+    assert same != fp(terminal_chain(script_args="--one"))
+    verified = terminal_chain()
+    verified[0] = proc(105, "/usr/bin/sudo", argv=("sudo", "mount"))
+    assert same != fp(verified)
+    # The same script started without a terminal is another requester.
+    launched = [proc(200, "/home/alice/bin/mount-nas.sh", "--all", tty=0,
+                     kind="script", exe="/usr/bin/bash"),
+                proc(199, "/usr/bin/xfce4-session", tty=0)]  # fmt: skip
+    assert fp(launched) != fp(terminal_chain()[1:])
+    assert fingerprint((), ()) is None
+    assert len(same) == 64
+
+
+# The three-way question -----------------------------------------------------
+
+REQ = Request("sesscred", "Allow it?", timeout=30)
+
+
+@pytest.fixture
+def fake_run(monkeypatch):
+    from sesscred.prompt import gui
+
+    calls = []
+
+    def install(*replies):
+        replies = list(replies)
+        calls.clear()
+
+        def run(self, args, req):
+            calls.append(args)
+            return replies.pop(0)
+
+        monkeypatch.setattr(gui._Tool, "run", run)
+        return calls
+
+    return install
+
+
+def test_zenity_extra_button(fake_run):
+    from sesscred.prompt import gui
+
+    z = gui.ZenityPrompter()
+    calls = fake_run((0, ""), (1, "Allow for this session\n"), (1, ""),
+                     (5, ""), (1, "something else\n"))  # fmt: skip
+    answers = [z.choose(REQ, "Allow for this session") for _ in range(5)]
+    assert answers == [YES, EXTRA, NO, NO, NO]
+    assert "--extra-button=Allow for this session" in calls[0]
+    assert "--default-cancel" in calls[0]
+
+
+def test_yad_and_kdialog_codes(fake_run):
+    from sesscred.prompt import gui
+
+    calls = fake_run((0, ""), (2, ""), (1, ""), (252, ""))
+    y = gui.YadPrompter()
+    assert [y.choose(REQ, "Session") for _ in range(4)] == [YES, EXTRA, NO, NO]
+    assert "--button=Session:2" in calls[0]
+    calls = fake_run((0, ""), (1, ""), (2, ""), (None, ""))
+    k = gui.KdialogPrompter()
+    assert [k.choose(REQ, "Session") for _ in range(4)] == [YES, EXTRA, NO, NO]
+    assert "--warningyesnocancel" in calls[0]
+    assert calls[0][calls[0].index("--cancel-label") + 1] == "Deny"
+    # Without an extra button: the plain question, as before.
+    fake_run((1, ""))
+    assert gui.ZenityPrompter().choose(REQ) == NO
+
+
+def test_tty_s_means_session(monkeypatch):
+    import select
+
+    from sesscred.prompt import tty
+
+    master, slave = os.openpty()
+    monkeypatch.setattr(tty, "TTY", os.ttyname(slave))
+    try:
+        answers = []
+        for typed in (b"s\n", b"y\n", b"\n", b"s\n"):
+            os.write(master, typed)
+            extra = None if len(answers) == 3 else "Allow for this session"
+            # flush_input() would drop what was typed before the prompt;
+            # skip it so the scripted answer is read.
+            monkeypatch.setattr(
+                tty._Terminal, "flush_input", lambda self: None
+            )
+            answers.append(tty.TtyPrompter().choose(REQ, extra))
+            while select.select([master], [], [], 0.05)[0]:
+                os.read(master, 4096)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert answers == [EXTRA, YES, NO, NO]  # "s" without the choice: no
+
+
+# Engine ----------------------------------------------------------------------
+
+
+class Asker(Prompter):
+    """Answers confirmations from a list; records the extra labels."""
+
+    name = "asker"
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.extras = []
+
+    @classmethod
+    def usable(cls):
+        return True
+
+    def ask_credentials(self, req):
+        return Answer("alice", "typed")
+
+    def confirm(self, req):
+        return False
+
+    def choose(self, req, extra=None, more=None):
+        self.extras.append(extra)
+        self.more = more
+        return self.answers.pop(0) if self.answers else NO
+
+    def ask_text(self, req, secret=True):
+        return None
+
+
+class Vault(Reader):
+    def find(self, domain, user, lookup):
+        return Found("alice", "from-vault", "NAS")
+
+
+@pytest.fixture(autouse=True)
+def vault():
+    register("vault", Vault)
+    yield
+    unregister("vault")
+
+
+CONFIRM = '[defaults]\nconfirm = true\nstores = ["vault"]\n'
+
+
+def engine(cache, answers=(), text=CONFIRM, raw=None, blocked=()):
+    raw = tuple(raw or terminal_chain())
+    cfg = parse(text)
+    defs = tuple(cfg.requesters[n] for n in blocked)
+    prompter = Asker(*answers)
+    requester = Requester(tuple(requester_chain(raw)), defs, raw)
+    e = Engine(cfg, cache=cache, prompter=prompter, requester=requester)
+    return e, prompter
+
+
+def test_session_allow_from_a_store_then_no_question():
+    cache = MemoryCache()
+    e, p = engine(cache, [EXTRA])
+    r = e.get("nas")
+    assert r.ok and r.source == "vault"
+    assert p.extras == ["Allow for this session"]
+    assert cache.get("nas").allowed == (fp(terminal_chain()),)
+    # The same requester again (another run: other PIDs): no question.
+    e, p = engine(cache, [], raw=terminal_chain(base=500))
+    assert e.get("nas").credential == ("alice", "from-vault")
+    assert p.extras == []
+    # Another requester (other arguments) is asked.
+    e, p = engine(cache, [NO], raw=terminal_chain(script_args="--one"))
+    assert e.get("nas").status is Status.DENIED and p.extras
+
+
+def test_session_allow_on_a_cache_hit():
+    cache = MemoryCache()
+    cache.put(make_entry("nas", "alice", "pw", "prompt"))
+    e, p = engine(cache, [EXTRA])
+    assert e.get("nas").ok
+    assert cache.get("nas").allowed == (fp(terminal_chain()),)
+    assert cache.entries()[0].allowed == 1
+    e, p = engine(cache, [])
+    assert e.get("nas").ok and p.extras == []
+
+
+def test_plain_allow_is_not_remembered():
+    cache = MemoryCache()
+    e, _ = engine(cache, [YES])
+    assert e.get("nas").ok and cache.get("nas").allowed == ()
+    e, p = engine(cache, [NO])
+    assert e.get("nas").status is Status.DENIED
+
+
+def test_no_session_choice_when_disabled_or_not_cached():
+    for extra in ("allow_session = false\n", "cache = false\n"):
+        e, p = engine(MemoryCache(), [EXTRA], text=CONFIRM + extra)
+        r = e.get("nas")
+        assert p.extras == [None]
+        assert r.status is Status.DENIED  # EXTRA without the choice: no
+
+
+def test_blocked_and_retry_still_win():
+    text = CONFIRM + 'blocked = ["evil"]\n[requester.evil]\nchain = ["sudo"]\n'
+    cache = MemoryCache()
+    e, _ = engine(cache, [EXTRA], text=CONFIRM)
+    e.get("nas")
+    e, p = engine(cache, [], text=text, blocked=["evil"])
+    assert e.get("nas").status is Status.DENIED and p.extras == []
+    e, _ = engine(cache, [], text=CONFIRM)
+    e.get("nas", retry=True)  # forgets the entry, and its allows
+    assert cache.get("nas").allowed == ()
+
+
+def test_keyring_payload_keeps_allowed():
+    import dataclasses
+    import uuid
+
+    import linux_keyctl as K
+
+    from sesscred.cache.keyring import KeyringCache, _allowed
+
+    c = KeyringCache("allow-" + uuid.uuid4().hex[:8])
+    try:
+        digest = "ab" * 32
+        c.put(dataclasses.replace(make_entry("d", "u", "p", "prompt"),
+                                  allowed=(digest,)))  # fmt: skip
+        assert c.get("d", "u").allowed == (digest,)
+    finally:
+        K.invalidate(c._keyring(create=False))
+    # Only digests survive reading a payload, at most 16 of them.
+    assert _allowed(["not-hex", 3, digest, "AB" * 32]) == (digest,)
+    assert len(_allowed([f"{i:064x}" for i in range(40)])) == 16
+    assert _allowed("x") == ()
+
+
+# Readable descriptions -------------------------------------------------------
+
+
+def words(raw):
+    from sesscred.requester import summary
+
+    return summary(tuple(requester_chain(raw)), tuple(raw))
+
+
+def test_summary(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/alice")
+    script = "the script ~/bin/mount-nas.sh"
+    raw = terminal_chain()
+    assert words(raw) == f"{script}, through sudo (run from a terminal)"
+    assert words(raw[1:]) == f"{script} (run from a terminal)"
+    assert words(raw[2:]) == "a shell in a terminal"
+    git = proc(9, "/usr/bin/git")
+    assert words([git]) == "git (run from a terminal)"
+    sudo = proc(8, "sudo", exe=None)
+    assert words([sudo]) == "sudo (run from a terminal)"
+    fake = proc(7, "tool", exe=None)
+    assert words([fake]) == "tool (unverified) (run from a terminal)"
+    assert words([]) == ""
+
+
+def test_summary_without_a_terminal():
+    tool = proc(50, "/usr/bin/tool", tty=0)
+    desktop = proc(49, "/usr/bin/xfce4-session", tty=0)
+    service = proc(48, "/usr/lib/systemd/systemd", tty=0,
+                   argv=("systemd", "--user"))  # fmt: skip
+    assert words([tool, desktop]) == "tool (run from the desktop)"
+    assert words([tool, service]) == "tool (run from a service)"
+    assert words([tool]) == "tool"
+
+
+def test_summary_in_dialogs_unless_a_definition_matches():
+    raw = tuple(terminal_chain())
+    chain = tuple(requester_chain(raw))
+    first = Requester(chain, (), raw).describe()[0]
+    assert first.startswith("Requested by: the script ")
+    text = '[requester.nas]\nlabel = "NAS mount"\nchain = ["sudo"]\n'
+    definition = parse(text).requesters["nas"]
+    lines = Requester(chain, (definition,), raw).describe()
+    assert lines[0] == "Requested by: NAS mount"
+    evil = proc(5, "/tmp/e\x1b[2J‮", kind="script")
+    assert "\x1b" not in words([evil]) and "‮" not in words([evil])

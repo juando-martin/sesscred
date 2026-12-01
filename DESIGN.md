@@ -9,7 +9,7 @@ used for the command, the Python package and the PyPI distribution.
 
 sesscred hands a username and password for a named *domain* to scripts
 and programs, asking the user at most once per session. On the first
-request the credential comes from a password source (a password manager
+request the credential comes from a password store (a password manager
 such as KeePassXC) or from a dialog; later requests are served from a
 session cache that disappears by itself when the session ends.
 
@@ -43,8 +43,8 @@ boundary**.
   credential going to an unexpected program, a forgotten automation.
 - What sesscred does guarantee: secrets never reach other users, never
   outlive the session in the cache, are never written to a terminal,
-  log or command line by sesscred, and a credential the configuration
-  says to confirm is never released without an explicit "yes".
+  log or command line by sesscred, and a credential whose permission is
+  "ask" (§7) is never released without an explicit "yes" (or typing it).
   sesscred writes to a persistent store only after the user said yes
   in its dialog (§7a).
 
@@ -61,7 +61,7 @@ proof of identity.
 | Credential | (domain, user, password). A domain may have several users. |
 | Session | The lifetime of the cache: see §4. |
 | Cache | Where credentials are kept during the session. One *backend* implements it; `name` selects one of several independent caches. |
-| Source | Something that can produce a credential without asking the user: KeePassXC, or a plug-in. |
+| Store | Something that can produce a credential without asking the user: KeePassXC, or a plug-in. |
 | Prompt | The dialog (GUI or terminal) that asks the user to type a credential or to approve a release. |
 | Requester | The chain of processes that asked sesscred for the credential (§8). |
 | Requester definition | A named pattern over that chain, defined in the configuration, used by the policy and shown in prompts. |
@@ -114,7 +114,7 @@ Known limits, which the documentation must state:
  take session lock, look in cache again             │
    │ (hit: as above)                                │
    ▼                                                │
- sources, in order ──found──► CONFIRM ──refused──► DENY
+ stores, in order ──found──► CONFIRM ──refused──► DENY
    │ nothing                     │ approved         │
    │                             ▼                  │
    │                     store if allowed ─► RETURN │
@@ -127,7 +127,7 @@ Known limits, which the documentation must state:
 
  CONFIRM: only when the policy requires it for this requester (§7);
           otherwise "approved" without asking.
-OFFER WRITE: only with `save` sources (§7a): after a retry, "update
+OFFER WRITE: only with `save` stores (§7a): after a retry, "update
           the item it came from?"; otherwise the save form.
 ```
 
@@ -135,41 +135,44 @@ OFFER WRITE: only with `save` sources (§7a): after a retry, "update
    resolve the policy for (domain, user) (§10.4). If the caller gave no
    user and the matching `[[credential]]` block names one, that user is
    used from here on.
-2. Identify the requester (§8). If it matches a requester listed in
-   `blocked`, deny without asking.
+2. Identify the requester (§8) and decide (§7). On deny, stop without
+   asking, unless the user is unknown and knowing it could lift the deny.
 3. With `--retry` (§9), forget the cached entry and go straight to
-   step 7: the previous credential was wrong, so the sources, which
+   step 7: the previous credential was wrong, so the stores, which
    would return the same one, are skipped.
-4. Look the credential up in the cache. On a hit, apply the
-   confirmation rule (§7). Approved or not needed: return it. Refused:
+4. Look the credential up in the cache. On a hit (looked up again under
+   the session lock if a dialog is needed, so there is one at a time and
+   a session allow just given counts), apply the
+   permission for its user (§7). Approved or not needed: return it. Refused:
    deny.
 5. On a miss, take the session lock (§12.5) and look in the cache
    again, in case another process just stored it while we waited.
-6. Ask each source of the policy's `sources`, in order. The first one
-   that returns a credential wins. Apply the confirmation rule; a
-   refusal ends the query (it does **not** fall through to the next
-   source or to the prompt). Store it in the cache if `cache` allows,
+6. Ask each store of the policy's `stores`, in order. The first one
+   that returns a credential wins. Apply the permission for its user;
+   a refusal ends the query (it does **not** fall through to the next
+   store or to the prompt). Store it in the cache if `cache` allows,
    and return it.
 7. If typing is allowed (`input = true` in the policy and the caller
    did not ask for `--no-input`), show the password dialog, which names
-   the requester. A credential the user types is approved by typing it:
-   no separate confirmation. If the policy has `save` sources, offer
+   the requester. Typing is a store like any other: the permission for
+   the user typed applies before anything is released or stored; the
+   dialog itself is the confirmation of an "ask". If the policy has `save` stores, offer
    to store it there (§7a). Store it in the cache if `cache` allows and
    return it.
 8. Otherwise, or if the user cancels, return nothing.
 
 Every query first settles the pending saves whose evidence has arrived
-(§7a.3), when the configuration has `save` sources.
+(§7a.3), when the configuration has `save` stores.
 
-A source's or dialog's failure is reported on stderr (without secrets)
+A store's or dialog's failure is reported on stderr (without secrets)
 and treated as "nothing found" for that step; failure to *store* in the
 cache is a warning and the credential is still returned.
 
 ## 6. Session cache requirements
 
 - One entry per (domain, user); storing again replaces the entry.
-- Each entry keeps: domain, user, password, the source it came from
-  (`keepassxc`, `prompt`, …), the source's entry label if any, the time
+- Each entry keeps: domain, user, password, the store it came from
+  (`keepassxc`, `prompt`, …), the store's entry label if any, the time
   it was stored, and its expiry time if any.
 - Lookup by (domain, user), or by domain alone, which returns the most
   recently stored user for that domain.
@@ -189,31 +192,119 @@ For each request the policy (§10.4) gives:
 | Setting | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `cache` | `true`, `false`, or a duration such as `"8h"` | `true` | Keep the credential for the session, never keep it, or keep it at most that long. |
-| `confirm` | `true` / `false` | `false` | Ask the user before releasing a credential they did not just type (from a source *or from the cache*). |
-| `trusted` | list of requester names | `[]` | Requesters released to without confirmation even when `confirm = true`. |
+| `otherwise` | `"ask"`, `"allow"`, `"deny"` | `"ask"` | Permission when no requester definition decides. |
+| `trusted` | list of requester names | `[]` | Requesters released to without confirmation. |
 | `blocked` | list of requester names | `[]` | Requesters always refused, without asking. |
 | `input` | `true` / `false` | `true` | Whether the user may be asked to type this credential. |
-| `sources` | list of source names | `[]` | Sources to ask, in order. |
-| `save` | list of source names | `[]` | Sources that may store what the user types, always after asking (§7a). |
+| `stores` | list of store names | `[]` | Stores to ask, in order. |
+| `save` | list of store names | `[]` | Stores that may save what the user types, always after asking (§7a). |
+| `allow_session` | `true` / `false` | `true` | Offer "Allow for this session" in confirmations (§7.1). |
 
-Decision for releasing a credential to the current requester:
+There are three permissions: **deny**, **ask** and **allow**. A requester
+definition (§8.4) has a *verdict* on a (domain, user): the strictest of
+its `deny`, `ask` and `allow` lists that mentions it, or none. An item
+naming a user does not match while the user is unknown. Decision for
+releasing a credential, from any store, the cache or typing:
 
-1. The requester matches a name in `blocked` → **deny**.
-2. The user just typed the credential in the dialog → **allow** (the
-   dialog showed the requester).
-3. `confirm = true` and the requester matches no name in `trusted` →
-   **ask** with a yes/no dialog. Only an explicit "yes" allows. "No",
-   closing the dialog, a timeout, or having no dialog available at all
-   (no display and no terminal) all **deny**.
-4. Otherwise → **allow**.
+1. A matching requester is in `blocked`, or is `final` with verdict deny
+   → **deny**.
+2. A matching requester is in `trusted` → **allow**. So `trusted` beats
+   every deny that is not `final`, whatever its priority.
+3. Some matching requesters have a verdict → that of the highest
+   `priority` (0–100, default 50); on a tie, the strictest.
+4. Otherwise → `otherwise`.
+
+The order of definitions never matters, and a definition without lists
+(a label) changes nothing. **Ask** shows a yes/no dialog: only an
+explicit "yes" allows; "no", closing it, a timeout, or having no dialog
+available (no display and no terminal) deny. The typing dialog is the
+confirmation when the user types the credential.
+
+A deny that names a user may appear only when the user becomes known (a
+cache entry, a store's answer, what was typed), so every release decides
+again, and before forgetting an entry on a retry. Conversely a deny with
+the user unknown is provisional when deciding for one of the users that
+matching definitions name gives another permission: the query goes on,
+and the decision with the user is final.
+
+`confirm = true` / `false` is the old name of `otherwise = "ask"` /
+`"allow"`; both in one table is an error. `put` and `save` refuse on
+deny only.
 
 A denial ends the query: exit status 1, message on stderr.
 
-The confirmation dialog shows the domain, the user, where the
-credential comes from (cache / KeePassXC entry title), the requester
-(§8.4) and the controlling terminal. Its default button is "No".
+The confirmation dialog is short (§7.2). Its default button is "No".
 
-## 7a. Writing to sources
+### 7.1 Allow for this session
+
+The confirmation has a third answer, **Allow for this session**, when
+`allow_session` is true, the credential is (or will be) cached, and the
+requester can be identified. It releases the credential and adds the
+requester's fingerprint (§8.5) to the cache entry's `allowed` list (at
+most 16, hex SHA-256 digests, no command lines). A later request for
+the same (domain, user) from a requester with that fingerprint is
+released without asking. The allowance ends with the entry: logout
+(the session keyring), `sesscred forget`, a retry (§9: the entry is
+forgotten) or the entry's `cache` lifetime. It never overrides
+a deny, only an ask, and never applies to writes (§7a). Deny stays
+the default: closing the dialog, a timeout, or an unknown answer deny.
+`sesscred list` shows how many requesters an entry is allowed for.
+
+With an ask, the typing dialog offers the same choice (`offer_session`):
+a combo box in zenity and yad, a question after the password in the
+terminal; once is the default and the meaning of anything unclear.
+kdialog has no forms and always means once.
+
+### 7.2 What dialogs show
+
+Confirmations and typing dialogs show at most three lines:
+
+```
+NAS mount script wants the password of alice for myhost[sudo]
+to run: mount /mnt/nas
+started by: the script ~/bin/nightly.sh
+```
+
+- **Who**: the label (or name) of the matching definition with the
+  highest priority; on a tie the one that decided, then by name; with
+  none, the description (§8.6).
+- **What for**, from the definition's `show`: `"command of NAME"` (what
+  the process NAME of its chain does; NAME must be in it literally),
+  `"label"` (nothing), or, if not set, what the nearest process does: an
+  agent's command, else its command line.
+- **Started by**: the next process in the scope that the match does not
+  cover (an outermost `"..."` covers none). `show` never hides it: any
+  script could run another one under its label.
+
+Nor does `show` hide the user, the domain, "(name not verified)", or that
+text was cut (at 100 characters, saying how much; paths keep their end,
+with the name; the user a command runs as is never cut). Graphical
+dialogs get lines of at most 90 characters: forms do not wrap, and would
+hide the domain off the screen.
+
+A name is verified if it is the executable's, or that of a script run by
+a real interpreter. `argv[0]` is not: programs choose it. The mark is
+shown when a process the match names (not one under `"..."`) has no
+verified name; agents, set-uid, are not marked. This concerns what is
+shown; matching (§8.4) is unchanged.
+
+The command of an agent (`sudo`, `doas`, `pkexec`, `su`, `ssh`: a program
+that cannot be read, or a verified one under `/usr`, `/bin` or `/sbin`,
+never a script) is read from its arguments with a table of its options.
+An unknown or ambiguous option, an odd `VAR=value`, or an option that
+changes where or what it runs (`sudo -h`, `-D`, `ssh -J`, `-o` ...), shows
+all the arguments instead: where the command starts is never guessed.
+
+**More…** asks the same question with the rest: where the credential
+comes from, the processes (§8.4) with nearly whole arguments (800
+characters of the nearest, 200 of the others), all matching definitions, the ruling
+and what it overrode. Both dialogs share one deadline; with under 5 s
+left the answer is Deny, with a warning. A dialog without room for the button (kdialog,
+a plug-in without `has_more`), `[prompt] details = true`, or a timeout
+under 15 s, shows it all
+at once. Typing dialogs have no More…, but `details` applies.
+
+## 7a. Writing to stores
 
 sesscred stores credentials in persistent stores (the desktop keyring,
 later KeePassXC) only in these cases, all inside the session lock and
@@ -221,14 +312,14 @@ all after the user said yes in a sesscred dialog:
 
 | Flow | When | Dialog |
 | --- | --- | --- |
-| F2 save | the user typed a credential and the policy has `save` sources | with several usable ones, "Save to" (the first pre-selected); then that source's save form |
-| F3 update | a retry (§9) forgot an entry that came from a `save` source and names its item (`ref`), and the user typed a new password for the same user | "Update the password of USER for DOMAIN in SOURCE (ENTRY)?", Update / Keep, default Keep |
-| F4 explicit | `sesscred save DOMAIN [USER] [--to SOURCE]`, `save_credential()` | as F2, with the policy's `save` sources, else every source that can write (a pending save is committed without a dialog) |
+| F2 save | the user typed a credential and the policy has `save` stores | with several usable ones, "Save to" (the first pre-selected); then that store's save form |
+| F3 update | a retry (§9) forgot an entry that came from a `save` store and names its item (`ref`), and the user typed a new password for the same user | "Update the password of USER for DOMAIN in STORE (ENTRY)?", Update / Keep, default Keep |
+| F4 explicit | `sesscred save DOMAIN [USER] [--to STORE]`, `save_credential()` | as F2, with the policy's `save` stores, else every store that can write (a pending save is committed without a dialog) |
 
-Never in the background, never from a source's lookup, never because
+Never in the background, never from a store's lookup, never because
 of a cache hit alone. Nothing is ever deleted from a store.
 
-`save = ["*"]` stands for every source instance that can write, in the
+`save = ["*"]` stands for every store instance that can write, in the
 order of `config check`. "Save to" accepts only the names it offers.
 
 ### 7a.1 The save form
@@ -354,7 +445,8 @@ chain = ["mount-nas.sh", "sudo"]
 - `"..."` in the list stands for any number of processes (including
   none): `["backup.sh", "..."]` means "backup.sh, at any distance".
 - Each element is a pattern string, or a table
-  `{ path = "PATTERN", args = "PATTERN" }` to match the arguments too.
+  `{ path = "PATTERN", args = "PATTERN" }` to match the arguments too
+  (`args = ""`: no arguments).
 - Patterns use one wildcard, `*`, matching any run of characters;
   everything else, including `[`, `]` and `?`, is literal. A pattern
   containing `/` is matched against the full path; otherwise against
@@ -380,15 +472,131 @@ Terminal: /dev/pts/3
 The first line is present only when a definition matches. The chain is
 cut after four processes.
 
+Besides `chain` and `label`, a definition may set `priority`, `deny`,
+`ask`, `allow` (lists of domain patterns or `{ domain, user }`, the user
+literal) and `final` (needs a `deny`): see §7; and `show` (§7.2).
+
+`sesscred requester show DOMAIN [USER]` adds the permission for DOMAIN,
+why, and what it overrode.
+
 `sesscred requester` prints the chain as sesscred sees it from where
-it is run, and which definitions match; it is meant for writing
-definitions.
+it is run, where the scope (§8.5) ends, and which definitions match; it
+is meant for writing definitions.
+
+### 8.5 Requester fingerprint
+
+What "the same requester" means for §7.1. The **scope** is the part of
+the raw process chain (§8.1) that belongs to the request:
+
+- with a controlling terminal (that of the nearest process): the
+  processes attached to that terminal, up to the interactive shell; the
+  terminal emulator and everything above it are outside;
+- in both cases, only the processes below the first *limit*, a
+  process whose executable or script matches `SCOPE_LIMITS` (session and
+  window managers under `/usr`: `/usr/*-session`, `/usr/*/openbox`, ...)
+  or the top-level `scope_limits` setting, which adds to them, or the
+  user's `systemd --user`. A window manager started with `startx` shares
+  its terminal, so limits apply in a terminal too;
+- with neither: the whole chain.
+
+Built-in limits are full paths and so match only verified executables:
+by name, a script called `backup-session` would cut its own scope and
+hide from the fingerprint who ran `sudo`.
+
+The fingerprint is the SHA-256 of a canonical JSON of: whether there
+was a terminal, and the meaningful processes (§8.3) inside the scope,
+each as (path, arguments, verified). No PIDs, no terminal device. So
+the same script with the same arguments matches from any terminal
+window; other arguments, a verified path instead of an unverified one,
+or the same command started without a terminal (a launcher) do not.
+
+### 8.6 Readable description
+
+When no definition matches, the "Requested by:" line of every dialog
+says in words who asks, from the meaningful processes in the request's
+scope (§8.5), in English: *the script ~/bin/mount-nas.sh, through sudo
+(run from a terminal)*.
+
+- `sudo`, `su`, `doas`, `pkexec` and `ssh` nearest to the request are
+  "through NAME" when something else started them.
+- A script is named by its path (home as `~`), a program by its name,
+  with "(unverified)" when its executable could not be read.
+- The context is "run from a terminal", "run from the desktop" (below a
+  session manager) or "run from a service" (below `systemd --user`).
+- Nothing left in a terminal (a shell, `bash -c`) is "a shell in a
+  terminal": sesscred cannot tell that the user typed it.
+
+The process list stays below it. Like the rest of §8 it is advisory, and
+all text is sanitised (§12.9). A matching definition's label replaces
+the sentence.
+
+### 8.7 Saved requests and `sesscred requester define`
+
+A record of a request says: time, domain, user (of a typing dialog, the
+*requested* one), the requester chain inside the scope (§8.5; nothing is
+recorded if that is empty), the description (§8.6), how the dialog ended
+and, if the user saved it, so and an id. Never what was typed. Records
+are in `requests.json` in the runtime directory (0600).
+
+| `remember_requests` | Records |
+| --- | --- |
+| `"saved"` (default) | only requests the user saves |
+| `"all"` (= `true`) | also every query that shows a confirmation or typing dialog |
+| `"none"` (= `false`) | nothing |
+
+Command lines may hold secrets of other programs, so by default only what
+the user saves is recorded, and nothing is unless `$XDG_RUNTIME_DIR` is in
+use and is a tmpfs (by its device in `/proc/self/mountinfo`; unknown
+counts as no). Programs running as the user can read the file, and tmpfs
+may be swapped out. At most 20 not saved, ignored after 24 hours and
+erased when a dialog is shown or `requester recent` or `define` runs; at
+most 50 saved, until logout: when full, saving is refused rather than
+dropping the oldest; saving the same request (credential and processes)
+again replaces it. A dialog, `requester recent` or `define` with `"saved"`
+erases those not saved, with `"none"` all, as does `requester clear`. A chain with a text over
+1000 characters is not recorded: cut, it would give a wrong definition.
+
+**Save request**, in a confirmation's More… (§7.2), records the request
+and shows the dialog again without the button, saying so or why it could
+not be saved. It releases nothing and changes no answer: the final one is
+added to the record. The dialog shown again has at least 15 s, even if
+little of the shared timeout was left (counted in the wait for the lock).
+It is offered unless `"none"`, when a record can be made and the timeout
+is at least 15 s. kdialog has no room for it.
+
+`sesscred requester mark [DOMAIN [USER]]`, run in a script, saves the
+chain that runs it: for kdialog and requests that show no confirmation.
+That chain is the script's: `sudo` or `ssh`, run by it, would come nearer,
+so `define` asks for that program and adds it. It writes to standard
+error only: the script's output may be data.
+
+`sesscred requester recent` lists the records (`*`: saved); `sesscred requester define`, in
+a terminal, makes a definition from one:
+
+- The user marks the processes that count and, for each, exact
+  arguments (the default), any, or a pattern. Gaps become `"..."`;
+  verified paths are full paths, others names. `args = ""` in an element
+  means "no arguments". A path containing `*` is refused, since it could
+  not be matched literally.
+- It shows which recent requests and which of the user's running
+  processes the definition matches, and what makes it broad (only
+  sudo-like programs, no verified path, any arguments, gaps).
+- The definition may get an `allow`: the request's domain (with its
+  user, if it had one) or `"*"`; never `trusted`, which would beat denies
+  (§7). It shows what the request's permission would then be, and the
+  definitions that may match outside the record.
+- The file is edited with `tomlkit` (extra `edit`), keeping comments.
+  The result must parse to the old data plus exactly the intended
+  change, and be a valid configuration; otherwise nothing is written and
+  the TOML to paste is shown. The diff is shown and only "y" writes,
+  atomically, keeping the mode and following a symlink, and only if the
+  file is still the one that was read.
 
 ## 9. Wrong passwords: retry
 
-A password from the cache or from a source may be wrong (changed, or
+A password from the cache or from a store may be wrong (changed, or
 mistyped earlier). Callers say so by asking again with `--retry`
-(library: `retry=True`): the cached entry is forgotten, sources are
+(library: `retry=True`): the cached entry is forgotten, stores are
 skipped, and the user is asked to type it. Typical script:
 
 ```sh
@@ -406,7 +614,8 @@ done
 ### 10.1 Goals
 
 The configuration must be easy to read and to write by hand, and later
-by a helper command. Hence: one file, few concepts, every setting
+by a helper command. Hence: one file (and optional requester files,
+§10.6), few concepts, every setting
 optional with a sensible default, no version numbers to keep in step,
 strict checking with helpful messages, and commands that explain what
 the file means for a given domain.
@@ -417,7 +626,8 @@ the file means for a given domain.
 - Location: `$SESSCRED_CONFIG`, else
   `$XDG_CONFIG_HOME/sesscred/config.toml` (normally
   `~/.config/sesscred/config.toml`). `-c FILE` overrides both.
-- No file at the default location means all defaults: no sources, the
+- No file at the default location means all defaults (besides the
+  requester files, §10.6): no stores, the
   dialog only, everything cached for the session. A file named by `-c`
   or `$SESSCRED_CONFIG` that does not exist is an error.
 - The file must be owned by the user and not writable by group or
@@ -442,9 +652,9 @@ ui = ["zenity", "kdialog", "yad", "tty"]   # first usable one is used
 timeout = 120                               # seconds; then "cancel"
 
 [defaults]              # applies to every domain...
-sources = ["keepassxc"]
+stores = ["keepassxc"]
 cache = true
-confirm = true
+otherwise = "ask"
 trusted = ["typer"]
 
 [[credential]]          # ...unless the first matching block says otherwise
@@ -465,8 +675,9 @@ chain = ["typer"]
 [requester.mount-nas]
 label = "NAS mount script"
 chain = ["mount-nas.sh", "sudo"]
+allow = ["nas"]
 
-[source.keepassxc]
+[store.keepassxc]
 unlock = true          # ask KeePassXC to show its unlock dialog
 ```
 
@@ -476,12 +687,13 @@ Top-level keys and tables:
 | --- | --- | --- |
 | `version` | integer | Optional; only `1` is valid. |
 | `wrappers` | list of patterns | Extra processes to look through (§8.3). |
+| `requester_dir` | path | Directory of requester files (§10.6). |
 | `[session]` | table | `backend` (string, default `"keyring"`), `name` (string, default `"default"`, `[A-Za-z0-9._-]{1,64}`). |
 | `[prompt]` | table | `ui` (list, default as above), `timeout` (seconds, default 120, 5–3600). |
 | `[defaults]` | table | Any policy setting of §7. |
-| `[[credential]]` | array of tables | `domain` (pattern or list of patterns, required), `user` (string), any policy setting of §7, and one lookup key per source (`keepassxc = …`). |
+| `[[credential]]` | array of tables | `domain` (pattern or list of patterns, required), `user` (string), any policy setting of §7, and one lookup key per store (`keepassxc = …`). |
 | `[requester.NAME]` | table | `chain` (required), `label` (§8.4). |
-| `[source.NAME]` | table | Settings of that source (§12.8 for KeePassXC). |
+| `[store.NAME]` | table | Settings of that store (§12.8 for KeePassXC). |
 
 Domain patterns use the same single wildcard as requester patterns:
 `*`; `myhost[sudo]` is literal.
@@ -497,15 +709,15 @@ Durations are an integer number of seconds or a string with a unit:
 2. Each policy setting comes from that block if it sets it, else from
    `[defaults]`, else from the built-in default. Lists are replaced,
    not merged.
-3. Source lookups (`keepassxc = …`) come only from the block. A source
+3. Store lookups (`keepassxc = …`) come only from the block. A store
    with no lookup in the block uses its default lookup (§12.8).
 
 ### 10.5 Checking
 
 Unknown keys (with a "did you mean" suggestion), wrong types, bad
 patterns or durations, requester names in `trusted`/`blocked` that are
-not defined, sources that are not installed, and lookup keys for
-sources that do not exist are all **errors**: sesscred refuses to run
+not defined, stores that are not installed, and lookup keys for
+stores that do not exist are all **errors**: sesscred refuses to run
 with that file (exit 2) and says where the problem is. There are no
 warnings that let a mistake pass silently.
 
@@ -514,7 +726,7 @@ Commands:
 - `sesscred config check [FILE]` — validate and report all problems.
 - `sesscred config explain DOMAIN [USER]` — show which block matches,
   the resulting policy with the origin of each value
-  (block / defaults / built-in), and the source lookups.
+  (block / defaults / built-in), and the store lookups.
 - `sesscred config path` — print the file in use.
 - `sesscred config example` — print a commented example file.
 
@@ -523,6 +735,33 @@ configuration module keeps a single declarative schema (key, type,
 default, help text) so that checking, `explain`, `example` and the
 future editor share it, and edits go through `tomlkit` to keep the
 user's comments and layout.
+
+### 10.6 Requester files
+
+`requesters.d/*.toml` hold **only `[requester.NAME]` tables**, whose order
+has no meaning. `[[credential]]` (first match wins) and `[defaults]` stay
+in the main file.
+
+- The default configuration, whether its file exists or not, uses the
+  `requesters.d` beside it, if it exists. Any other file (`-c`,
+  `$SESSCRED_CONFIG`) has none, unless it sets the top-level
+  `requester_dir` (relative to it, `~` allowed), which also replaces the
+  default: a test file in `/tmp` must not pick up `/tmp/requesters.d`.
+  Which file it is decides, not how it was named: `-c` with the default
+  file keeps its directory, or its denies would silently be lost. When
+  that cannot be told (the default location cannot be examined) and no
+  absolute `requester_dir` is set, it is an error.
+- A broken link on the way to the default file (`~/.config` on a volume
+  not mounted) is an error too, not "no file".
+- Files are `*.toml` not starting with `.` (swap and backup files are
+  skipped), no subdirectories, at most 256 of 64 KiB. Directory and files
+  are checked, once open, like the main file: the user's, not writable by
+  group or others, regular after following symlinks.
+- Anything but `requester`, a name defined twice in any files, a broken
+  link, or a directory that exists but cannot be read is an error naming
+  the file, and sesscred stops: skipping a file could lose a `deny`.
+- `config check` lists the files and their definitions; `sesscred
+  requester` says which file a matching one comes from.
 
 ## 11. Command-line interface
 
@@ -536,7 +775,7 @@ Global options, accepted before or after the command:
 | --- | --- |
 | `-c FILE`, `--config FILE` | Configuration file. |
 | `-n NAME`, `--name NAME` | Cache name (overrides `session.name`). |
-| `-v`, `--verbose` | Explain on stderr what happens: matching block, cache hit or miss, sources tried and why skipped, policy decisions. Never secrets. |
+| `-v`, `--verbose` | Explain on stderr what happens: matching block, cache hit or miss, stores tried and why skipped, policy decisions. Never secrets. |
 | `-V`, `--version` | Print the version. |
 
 Commands:
@@ -544,9 +783,9 @@ Commands:
 | Command | Meaning |
 | --- | --- |
 | `get DOMAIN [USER] [--retry] [--no-input] [--format F]` | Obtain a credential (§5). |
-| `list [DOMAIN [USER]]` | Show cached entries: domain, user, source, stored, expires. The source says when a save waits for evidence, and marks *(updatable)* entries whose stored item a wrong password would offer to update (the entry knows the item, and its source is in the domain's `save`). |
+| `list [DOMAIN [USER]]` | Show cached entries: domain, user, source, stored, expires. The source (a store, or `prompt` if typed) says when a save waits for evidence, and marks *(updatable)* entries whose stored item a wrong password would offer to update (the entry knows the item, and its store is in the domain's `save`). |
 | `forget DOMAIN [USER]` / `forget --all` | Remove entries. |
-| `save DOMAIN [USER] [--to SOURCE]` | Store the cached credential in a source after its save form, or commit its pending save (§7a). Exit 0 saved, 1 not cached or cancelled, 3 the store failed. |
+| `save DOMAIN [USER] [--to STORE]` | Save the cached credential in a store after its save form, or commit its pending save (§7a). Exit 0 saved, 1 not cached or cancelled, 3 the store failed. |
 | `run [--] COMMAND [ARG...]` | Run COMMAND with a private cache for it and its descendants (§4). |
 | `askpass PROMPT` | Same as `sesscred-askpass PROMPT` (§13). |
 | `requester` | Show the requester chain and matching definitions (§8.4). |
@@ -597,7 +836,7 @@ bash as usual, except `[` and `]` when no file in the current directory
 matches the name as a pattern: `myhost[sudo]` is shown and inserted as
 typed (bash passes an unmatched pattern unchanged unless `failglob` or
 `nullglob` is set). They read the configuration and the *names* of cache entries
-(key descriptions) only: never a password, a source or a dialog. Any
+(key descriptions) only: never a password, a store or a dialog. Any
 problem yields no suggestions and no output.
 
 ## 12. Implementation
@@ -606,8 +845,8 @@ problem yields no suggestions and no output.
 
 - Linux, Python ≥ 3.11 (`tomllib` in the standard library; also
   required by `linux-keyctl`).
-- Required: `linux-keyctl ≥ 1.1` (kernel keyring backend); 1.2 adds
-  `get_keyring_id`, used when present (§12.4).
+- Required: `linux-keyctl ≥ 1.2` (kernel keyring backend; 1.2 added
+  `get_keyring_id`, §12.4).
 - Extra `keepassxc`: `PyNaCl ≥ 1.5`. sesscred includes its own client
   for the KeePassXC browser protocol (§12.8) instead of
   `keepassxc-proxy-client`: that package's last release (0.1.7, 2023)
@@ -615,7 +854,7 @@ problem yields no suggestions and no output.
   not check reply nonces, has no timeouts and cannot wait for the
   database-unlocked signal.
 - Extra `secretservice`: `secretstorage ≥ 3.3` (with `jeepney` and
-  `cryptography`), for the Secret Service source (§12.8a). Not
+  `cryptography`), for the Secret Service store (§12.8a). Not
   python-keyring, which hides attributes, collections and prompts; not
   libsecret through GObject introspection, which does not install into
   a virtual environment.
@@ -623,7 +862,8 @@ problem yields no suggestions and no output.
   (§12.11); only keyring imports that module.
 - Required: `argcomplete ≥ 3.0` (Bash completion, §11.2).
 - Extra `docs`: `sphinx ≥ 8, < 10` (§15.1).
-- Extra `edit` (later): `tomlkit`.
+- Extra `edit`: `tomlkit ≥ 0.12`, for `sesscred requester define`
+  (§8.7).
 - Dialogs use whichever of `zenity`, `kdialog`, `yad` is installed;
   the terminal dialog needs nothing.
 - License GPL-3.0-or-later. Author "Juan D. Martin".
@@ -636,17 +876,21 @@ src/sesscred/
   errors.py        exception hierarchy
   values.py        domain/user checks, patterns, durations, display escaping
   config.py        schema, loading, checking, resolution, explain, example
+  reqfiles.py      requester files (requesters.d)
   process.py       /proc reading and the requester chain
   requester.py     requester definitions, matching, description
   policy.py        release decision
+  wording.py       short text of dialogs, commands of sudo, ssh...
   runtime.py       private runtime directory, locks, askpass state
   cache/__init__.py  backend interface, Entry, open_cache()
   cache/keyring.py   kernel keyring backend
   cache/memory.py    in-process backend for tests
-  sources/__init__.py  Source, Reader, Writer, Found, plug-in registry
-  sources/keepassxc.py  KeePassXC source
-  sources/kpxc.py       KeePassXC browser-protocol client
-  sources/secretservice.py  Secret Service (desktop keyring) source
+  stores/__init__.py  Store, Reader, Writer, Found, plug-in registry
+  stores/keepassxc.py  KeePassXC store
+  stores/kpxc.py       KeePassXC browser-protocol client
+  stores/secretservice.py  Secret Service (desktop keyring) store
+  stores/command.py    command store: password-manager tools (§12.8b)
+  recent.py, define.py  recent requests, `requester define` (§8.7)
   pykeyring.py          python-keyring backend (§12.11)
   gitcred.py            git credential helper (§13a)
   prompt/__init__.py  Prompter interface, request, selection
@@ -683,10 +927,10 @@ save_credential(domain, user=None, *, to=None, config=None,
 
 - `Credential` is a named tuple `(user, password)` of `str`.
   `EntryInfo` is `(domain, user, source, entry, stored, expires,
-  pending, linked)`: `pending` names the source a pending save waits
+  pending, linked)`: `pending` names the store a pending save waits
   for, `linked` says the entry knows its stored item (never the handle
   itself).
-- `save_credential()` is F4 (§7a): it returns the source written to,
+- `save_credential()` is F4 (§7a): it returns the store written to,
   or `None`.
 - `domain` and `user` may be `str` or UTF-8 `bytes`.
 - `interactive=False` is `--no-input`. `config` is a path; `name` a
@@ -701,12 +945,11 @@ save_credential(domain, user=None, *, to=None, config=None,
 
 ### 12.4 Kernel keyring backend (`keyring`)
 
-- **Session check.** With `linux-keyctl` ≥ 1.2, the serials of the
-  session keyring and of the user-session keyring are compared
+- **Session check.** The serials of the session keyring and of the user-session keyring are compared
   (`get_keyring_id`); equal means the process has no session keyring of
   its own (§4): raise `SessionError`. A session keyring description
-  starting with `_uid_ses.` means the same (the only test with 1.1; with
-  1.2 it catches user namespaces, where the user-session keyring is the
+  starting with `_uid_ses.` means the same (it catches user namespaces,
+  where the user-session keyring is the
   namespace's own while the inherited one is still the session keyring).
 - **Cache keyring.** One keyring per cache name, described
   `sesscred:NAME`, linked directly into the session keyring. It is
@@ -747,13 +990,12 @@ save_credential(domain, user=None, *, to=None, config=None,
 - Creation lock `create.lock`: `flock` held only while finding or
   creating a cache keyring.
 - Cache lock `cache-keyring-SESSION-NAME.lock` (SESSION: the session
-  keyring's serial; with linux-keyctl 1.1, `cache-keyring-SERIAL.lock`
-  with the cache keyring's serial, which creates it): held for steps
+  keyring's serial): held for steps
   5–7 of §5. If the cache storage cannot be created, the lock is named
   after the backend and cache name instead, so queries that do not
   store still run. Waiting gives up, with "timed out waiting for the
   lock held by another sesscred dialog", after the longest time a
-  holder may take: 3 × the `timeout` of every source the configuration
+  holder may take: 3 × the `timeout` of every store the configuration
   names (KeePassXC's unlock, approval and access dialogs), plus two
   prompt timeouts, plus 30 seconds.
 - Directory, lock and state-file errors are `SessionError` (exit 3).
@@ -767,22 +1009,31 @@ start time is field 22 of `stat`, parsed after the last `)` because
 the command name may contain spaces and parentheses; the terminal is
 `tty_nr` from `stat`, mapped to `/dev/pts/N` or `/dev/ttyN`.
 
-### 12.7 Sources and plug-ins
+### 12.7 Stores and plug-ins
+
+Before 0.6, stores were called *sources*. The old names still work: the
+setting `sources`, `[source.NAME]` tables (`config check` notes them;
+using an old and a new name for the same thing is an error), the
+entry-point group and module `sesscred.sources` (the plug-in interface
+only, not its built-in submodules), `SourceUnavailable` and
+`Engine(sources=...)`. `source` remains the name of where a cached entry
+came from (a store, or `prompt`), in the cache, `EntryInfo` and `list`,
+and of the state subdirectory, so that nothing needs migrating.
 
 ```python
-class Source(abc.ABC):                  # what every source has
+class Store(abc.ABC):                  # what every store has
     type: ClassVar[str]                 # registered type name
     name: str                           # instance name
-    SETTINGS: ClassVar[Schema]          # keys of [source.NAME]
+    SETTINGS: ClassVar[Schema]          # keys of [store.NAME]
     @classmethod
     def check_lookup(cls, value): ...   # value of `NAME = ...` in blocks
     def __init__(self, settings, context): ...
     def close(self): ...
 
-class Reader(Source):                   # can look credentials up
+class Reader(Store):                   # can look credentials up
     def find(self, domain, user, lookup) -> Found | None: ...
 
-class Writer(Source):                   # can store them (§7a)
+class Writer(Store):                   # can store them (§7a)
     def save_fields(self, domain, user, lookup) -> list[Field]: ...
     def save(self, domain, user, password, lookup, values) -> Saved: ...
     def update(self, ref, domain, user, password, lookup) -> Saved: ...
@@ -795,23 +1046,23 @@ class Found:
     ref: str | None        # opaque handle of the item, for update()
 ```
 
-- A source *type* is a class discovered through the entry-point group
-  `sesscred.sources`; KeePassXC is registered there like any plug-in.
+- A store *type* is a class discovered through the entry-point group
+  `sesscred.stores`; KeePassXC is registered there like any plug-in.
   A type implements `Reader`, `Writer` or both; a class without either
-  is refused. A class written for 0.1 (`Source` with `find`) is
+  is refused. A class written for 0.1 (`Store` with `find`) is
   accepted as a reader, with a note in `config check`.
-- The configuration uses source *instances*. Every installed type is
-  an instance of the same name; `[source.NAME]` with `type = "T"` adds
-  another instance of type `T` with its own settings. `sources`, the
+- The configuration uses store *instances*. Every installed type is
+  an instance of the same name; `[store.NAME]` with `type = "T"` adds
+  another instance of type `T` with its own settings. `stores`, the
   per-block lookups and (from 0.3) `save` name instances. An instance
   may not take a reserved name or the name of another installed type.
   Each instance gets its own state directory: the state directory
   itself for the instance named like its type (as in 0.1), else
   `state/source/NAME/`.
-- A source is created only when a request needs it. `find()` returns
-  `None` for "nothing here" and raises `SourceUnavailable(reason)`
+- A store is created only when a request needs it. `find()` returns
+  `None` for "nothing here" and raises `StoreUnavailable(reason)`
   when it cannot be used now (not running, locked and not unlocked);
-  either way the next source is tried.
+  either way the next store is tried.
 - `Writer` methods are only called after the user said yes in a
   sesscred dialog (§7a); a writer never overwrites an item it did not
   create (`Conflict`), except the item `update()` is asked to fix.
@@ -821,9 +1072,9 @@ class Found:
   `config check` also lists each instance with its type and
   capabilities (`read`, `write`).
 
-### 12.8 KeePassXC source
+### 12.8 KeePassXC store
 
-Settings (`[source.keepassxc]`): `socket` (path; default: the first
+Settings (`[store.keepassxc]`): `socket` (path; default: the first
 socket owned by the user among
 `$XDG_RUNTIME_DIR/app/org.keepassxc.KeePassXC/…BrowserServer`,
 `$XDG_RUNTIME_DIR/org.keepassxc.KeePassXC.BrowserServer`,
@@ -894,14 +1145,14 @@ Protocol client (`kpxc.py`), following KeePassXC's
   (`"success"` or `"error"`). Nothing is saved to disk by the protocol:
   KeePassXC does when it autosaves or the user saves.
 
-### 12.8a Secret Service source
+### 12.8a Secret Service store
 
 `secretservice` reads items over the session bus from whatever owns
 `org.freedesktop.secrets` (gnome-keyring, KeePassXC's Secret Service,
 KWallet 6).
 
 - Transport: jeepney through secretstorage. Every D-Bus call made by
-  the source has a time limit; secrets are read in secretstorage's
+  the store has a time limit; secrets are read in secretstorage's
   encrypted (DH) session.
 - Queries: a lookup is an exact attribute match (`"SERVICE"` is short
   for `{service = SERVICE}`). Without one, the `search` conventions in
@@ -918,7 +1169,7 @@ KWallet 6).
   the item's object path.
 - Locked items are considered only when no unlocked item fits: with
   `unlock = true` the service's `Unlock` prompt runs, waited for up to
-  `timeout`. A dismissed prompt, or `unlock = false`, makes the source
+  `timeout`. A dismissed prompt, or `unlock = false`, makes the store
   unavailable (after trying the remaining conventions). On timeout
   sesscred stops waiting but does **not** call the prompt's `Dismiss`:
   gnome-keyring 48 aborts when a pending unlock prompt is dismissed,
@@ -946,6 +1197,45 @@ KWallet 6).
   be activated) for the D-Bus layer. The fixture refuses to run on the
   outer session bus.
 
+### 12.8b Command store
+
+`type = "command"` instances run a password manager's tool. Settings:
+`get` (required), `save`, `format` (`lines`/`json`), `json_password`,
+`json_user`, `save_input`, `not_found`, `timeout`. A lookup is the entry
+name (a string). `not_found` is exit codes (`[1]`) or `{ exit, message
+}`: "no such entry" needs the exit code and, with a message, that text
+(case-insensitive) in the tool's error output; every other failure is
+`StoreUnavailable`. An instance with `save` must give the message
+(`check_settings`), because the save's overwrite check rests on it and
+many tools exit 1 for "locked" too. Measured for `pass` (2026-11-30):
+missing entry exit 1 with "is not in the password store", decryption
+failure exit 2, and `pass insert -m` overwrites an existing entry when
+stdin is not a terminal even without `-f`.
+
+- Templates: argument lists, no shell. `{domain}`, `{user}`, `{lookup}`
+  (default: the domain) are replaced inside arguments; other
+  placeholders and unbalanced braces are configuration errors; an
+  argument that is exactly `{user}` is dropped without a user; a value
+  that would make an argument start with `-` is refused (no option
+  injection through a domain or an entry name).
+- Running: standard input closed (`get`) or the secret (`save`);
+  standard error read only for `not_found`'s message, never logged; at
+  most 64 KiB of each; exit 0 found, `not_found` nothing, others and
+  timeouts `StoreUnavailable`.
+- Output: `lines` (first line the password; `login:`/`user:`/
+  `username:` gives the user; an entry for another user than the one
+  asked is "nothing") or `json` (dotted paths). `Found.ref` is the
+  entry name.
+- Writing (only with `save`; `writable()` is false otherwise, so the
+  instance is read-only for `config check`, `save` and `*`): the save
+  form asks for the entry name; `save` reads the entry first (same
+  password: done; another: `Conflict`), then writes the password, and
+  with `save_input = "password-and-login"` a `login:` line, to the
+  command's standard input. `update(ref)` checks that the entry still
+  exists for that user, then writes.
+- The type needs a table (`NEEDS_TABLE`): there is no implicit
+  `command` instance, and `stores = ["command"]` is an error.
+
 ### 12.9 Prompts
 
 ```python
@@ -955,6 +1245,7 @@ class Prompter(abc.ABC):
     def ask_text(self, req, secret) -> str | None   # askpass, other prompts
     def notify(self, req)                       # askpass, no answer
     def ask_form(self, req, fields) -> dict | None  # save forms (§7a.1)
+    def choose(self, req, extra) -> "yes" | "extra" | "no"   # §7.1
 ```
 
 `req` carries a title, the message, the domain, a fixed user if known,
@@ -980,6 +1271,13 @@ the requester description and the terminal.
   `--question`-style buttons. Timeouts are also enforced by killing the
   child. Button labels come from the request (Allow/Deny, Save/Don't
   save, Update/Keep).
+- Three-way questions (`choose`, §7.1), Deny the default: zenity
+  `--question --default-cancel --extra-button=LABEL` (the extra button
+  prints its label and exits 1 like Deny, which prints nothing); yad
+  buttons Deny:1, extra:2, Allow:0 (Escape and closing give other
+  codes; a second extra button is 3); kdialog `--warningyesnocancel` with Allow as "yes" (0), the
+  extra as "no" (1) and Deny as "cancel" (2, also closing the window);
+  tty `[y/s/d/N]`.
 - Forms (`ask_form`): yad `--form` with pre-filled fields (values as
   extra arguments) and editable combos (`CBE`, items separated by an
   unprintable character); zenity `--forms`, which cannot pre-fill, with
@@ -1130,7 +1428,7 @@ requester is git (the helper's parent).
 
 - Unit tests (pytest): values, configuration checking and resolution,
   chain building from a fake `/proc`, requester matching, policy,
-  engine with the memory backend and fake sources/prompts, askpass
+  engine with the memory backend and fake stores/prompts, askpass
   prompt parsing and retry state, the KeePassXC client against a fake
   server using PyNaCl.
 - Kernel tests: the test process joins a fresh anonymous session
@@ -1179,5 +1477,6 @@ Google-style docstrings, viewcode), following the setup of kp-sync's
 
 - Backend tied to the logind graphical session, for desktops whose
   terminals run outside the login session (§4).
-- `sesscred config add/edit` commands (with `tomlkit`).
-- More sources as plug-ins: `pass`, Bitwarden CLI.
+- `sesscred config add/edit` commands.
+- Further store plug-ins where a command line is not enough (a native
+  KWallet 5 client, say).

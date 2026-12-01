@@ -4,7 +4,7 @@
 
 Programs that use the ``keyring`` library (twine, poetry, pip with a
 private index, your own scripts) get their credentials through
-sesscred's policy, cache, sources and dialogs when this backend is
+sesscred's policy, cache, stores and dialogs when this backend is
 selected:
 
 - per user, in ``~/.config/python_keyring/keyringrc.cfg``::
@@ -66,7 +66,7 @@ class SesscredKeyring(KeyringBackend):
 
     def get_credential(self, service, username):
         """Return a credential; ``username`` may be None (sesscred, its
-        sources or the user then choose it)."""
+        stores or the user then choose it)."""
         cred = self._get(service, username)
         if cred is None:
             return None
@@ -76,7 +76,7 @@ class SesscredKeyring(KeyringBackend):
         """Cache the credential and offer to save it (DESIGN §7a).
 
         Raises:
-            keyring.errors.PasswordSetError: The requester is blocked or
+            keyring.errors.PasswordSetError: The requester is denied or
                 the value is invalid.
         """
         try:

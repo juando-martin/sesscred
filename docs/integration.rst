@@ -50,7 +50,7 @@ Wrong passwords and retries
 
 A cached or stored password can be wrong. When the service rejects it,
 ask again with ``--retry`` (``retry=True`` in the library): the cached
-entry is forgotten, the sources are skipped (they would give the same
+entry is forgotten, the stores are skipped (they would give the same
 answer) and the user is asked to type it::
 
    # user = "USER:PASSWORD" for curl -K -, through a pipe only
@@ -72,10 +72,11 @@ Unattended use
 
 ``--no-input`` (``interactive=False``) never asks the user to type a
 credential; the command fails with status 1 when it is not cached and
-no source has it. Confirmations the configuration requires are still
+no store has it. Confirmations the configuration requires are still
 asked, because the configuration demands them; with no display and no
 terminal they are refused. To let a job run unattended, list its
-requester in ``trusted`` or set ``confirm = false`` for its domains.
+requester in ``trusted``, give it an ``allow``, or set ``otherwise =
+"allow"`` for its domains. Without any of these sesscred asks.
 
 Cron jobs and ``systemd --user`` services do not share the login's
 cache (see :doc:`getting-started`).
@@ -117,7 +118,7 @@ answers; enabling sesscred per host avoids that. After a successful
 login git tells *every* helper; sesscred ignores credentials it did not
 give.
 
-git then gets HTTPS credentials from sesscred: the cache, your sources
+git then gets HTTPS credentials from sesscred: the cache, your stores
 and, failing those, sesscred's dialog, for the domain ``HOST`` (or
 ``HOST:PORT``) and the user in the URL. git tells sesscred what
 happened, which makes saving reliable: when the server accepted the
@@ -161,15 +162,17 @@ or, from Python, :func:`sesscred.save_credential`. Both show the save
 form (nothing is written without *Save*), or commit the save already
 approved with *when it works*.
 
-Password-source plug-ins
+Password-store plug-ins
 ------------------------
 
-A new password source (a secrets service, another password manager) is
-a Python class registered under the ``sesscred.sources`` entry point
-group; see :mod:`sesscred.sources` for the contract and an example.
+A new password store (a secrets service, another password manager) is
+a Python class registered under the ``sesscred.stores`` entry point
+group; see :mod:`sesscred.stores` for the contract and an example.
+Plug-ins written for ``sesscred.sources``, its name before 0.6, still
+work.
 Its settings and lookups are checked by ``sesscred config check``
-through the schema it declares (:mod:`sesscred.schema`). A source that
-can store credentials also derives from :class:`sesscred.sources.Writer`
+through the schema it declares (:mod:`sesscred.schema`). A store that
+can store credentials also derives from :class:`sesscred.stores.Writer`
 and describes its save form with ``save_fields()``.
 
 What not to depend on

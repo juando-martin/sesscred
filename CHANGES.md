@@ -1,5 +1,80 @@
 # Changes
 
+## 0.6.0 (unreleased)
+
+- **Changed default: sesscred now asks before releasing any credential**
+  that no requester definition decides on, cached ones included. Scripts
+  without a display or terminal are refused then. To get the old
+  behaviour, set `otherwise = "allow"` in `[defaults]`. A configuration
+  that sets `confirm` there is not affected, except that with `true`
+  typing dialogs offer "this session": `confirm = true` / `false` is now
+  the old name of `otherwise = "ask"` / `"allow"`.
+- Requester definitions have permissions: lists `deny`, `ask` and
+  `allow` of domains (or `{ domain, user }`), a `priority` (the highest
+  of the matching ones decides, on a tie the strictest) and `final`.
+  `trusted` still wins over all but `blocked` and a `final` deny.
+  `sesscred requester show DOMAIN [USER]` and `sesscred config explain`
+  show the result.
+- Requester definitions can be in separate files,
+  `~/.config/sesscred/requesters.d/*.toml`, or the directory named by the
+  top-level `requester_dir`. A bad file stops sesscred.
+- Shorter dialogs: who wants the password, what for (the command sudo
+  will run, where ssh connects) and who started it; **More…** shows the
+  rest, as does `[prompt] details = true` at once. A requester's `show`
+  chooses the second line. The terminal's key for it is `m`.
+  yad's text is larger, with a margin.
+- Typing a password is a store like any other: a deny for the user typed
+  refuses it, and the dialog offers once or this session.
+- `sesscred.policy.decide()` has new arguments and returns a `Ruling`;
+  `Policy.otherwise` replaces `Policy.confirm`; `Request.offer_session`
+  and `Answer.session` are new.
+- Password *sources* are now called **stores**: the setting `stores`
+  (was `sources`), `[store.NAME]` tables, the module and entry-point
+  group `sesscred.stores`, `Store`, `StoreContext`, `StoreUnavailable`.
+  The old names still work in the configuration (`sesscred config
+  check` points them out), in plug-ins and in the library. Importing
+  a built-in store's own module (`sesscred.sources.keepassxc`) does not.
+  Cached entries and KeePassXC associations are unaffected.
+- Confirmations offer **Allow for this session**: the same requester
+  (the processes in its terminal, or below the desktop session, with
+  their arguments) then gets that credential without asking until it
+  leaves the cache. Policy setting `allow_session` (default true);
+  `sesscred list` shows how many requesters an entry is allowed for.
+  The scope stops below session and window managers; the top-level
+  setting `scope_limits` adds programs to the built-in list, and
+  `sesscred requester` shows where it ends.
+- Dialogs say in words who asks ("the script ~/bin/mount-nas.sh,
+  through sudo (run from a terminal)") when no requester definition
+  matches.
+- **Save request**, under a confirmation's More…, records the request and
+  asks again; `sesscred requester mark`, in a script, records the script.
+  `sesscred requester recent` lists the records, and `sesscred requester
+  define` makes a requester definition from one and adds it to the
+  configuration (extra `sesscred[edit]`), optionally with an `allow`,
+  after showing what it matches, the resulting permission and the exact
+  change. The `[prompt]` setting `remember_requests` is `"saved"` by
+  default; `"all"` records every dialog, `"none"` nothing. Records hold
+  command lines, which may hold secrets: they are only kept in memory
+  (tmpfs), until logout or `sesscred requester clear`. In a chain,
+  `args = ""` means no arguments.
+- Requires linux-keyctl 1.2.
+- Prompters: `Prompter.has_more`; `Prompter.choose()` for three-way questions (zenity extra
+  button, yad, kdialog yes/no/cancel, terminal `[y/s/N]`).
+
+## 0.5.0 (unreleased)
+
+- New store type `command`: credentials from a password manager's
+  command-line tool (`pass`, `gopass`, `rbw`, `op`, ...), configured as
+  `[store.NAME]` with `type = "command"`, a `get` command and
+  optionally a `save` command (then it can store what you type, like
+  the keyring and KeePassXC). No shell; passwords only through the
+  tool's standard input and output; `lines` or `json` output.
+  `not_found` matches "no such entry" by exit code and the tool's
+  message; a store that can save requires the message, so a locked
+  store is never mistaken for a missing entry.
+- Plug-in interface: `Store.NEEDS_TABLE`, `check_settings()` and
+  `writable()`; `capabilities()` takes an instance's settings.
+
 ## 0.4.0
 
 The first release since 0.1.1: it also contains the changes listed

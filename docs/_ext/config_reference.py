@@ -2,10 +2,10 @@
 # Copyright (C) 2026 Juan D. Martin
 """Render the configuration reference from sesscred's settings schema.
 
-The tables come from :mod:`sesscred.config` (and the KeePassXC source's
+The tables come from :mod:`sesscred.config` (and the KeePassXC store's
 ``SETTINGS``), the same schema ``sesscred config check`` uses, so the
 reference cannot drift from the checker. Nothing is loaded: no
-configuration file, no session, no source.
+configuration file, no session, no store.
 """
 
 from docutils import nodes
@@ -55,16 +55,18 @@ def _table(rows, header):
 def _schemas():
     """Return the documented schemas by directive argument."""
     from sesscred import config
-    from sesscred.sources.keepassxc import KeePassXCSource
-    from sesscred.sources.secretservice import SecretServiceSource
+    from sesscred.stores.command import CommandStore
+    from sesscred.stores.keepassxc import KeePassXCStore
+    from sesscred.stores.secretservice import SecretServiceStore
 
     return {
         "policy": config.POLICY,
         "session": config.SESSION,
         "prompt": config.PROMPT,
         "requester": config.REQUESTER,
-        "keepassxc": KeePassXCSource.SETTINGS,
-        "secretservice": SecretServiceSource.SETTINGS,
+        "keepassxc": KeePassXCStore.SETTINGS,
+        "secretservice": SecretServiceStore.SETTINGS,
+        "command": CommandStore.SETTINGS,
     }
 
 

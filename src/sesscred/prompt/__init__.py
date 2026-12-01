@@ -18,6 +18,7 @@ import abc
 import dataclasses
 import os
 import shutil
+import textwrap
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -25,6 +26,10 @@ from ..values import _has_control, display
 
 #: Most lines of a message shown (ssh's host-key question has several).
 MESSAGE_LINES = 20
+#: Characters per line in the dialogs that do not wrap.
+WIDTH = 90
+#: Most leading spaces kept in their lines.
+MAX_INDENT = 8
 #: Times a form is shown again when a value is missing or invalid.
 FORM_TRIES = 3
 #: Longest value accepted in a form field, in characters.
@@ -56,6 +61,10 @@ class Request:
     accept: str = "Allow"
     #: Label of the button that says no (the default).
     reject: str = "Deny"
+    #: In typing dialogs, let the user choose whether the requester is
+    #: allowed once or for this session (:attr:`Answer.session`). A
+    #: dialog that cannot means once.
+    offer_session: bool = False
 
     def lines(self):
         """Return the message and details as sanitised display lines.
@@ -65,15 +74,25 @@ class Request:
         and at most :data:`MESSAGE_LINES` are shown.
         """
         message = self.message.replace("\r\n", "\n").split("\n")
-        out = [display(line, 300) for line in message[:MESSAGE_LINES]]
+        out = [display(line, 600) for line in message[:MESSAGE_LINES]]
         if len(message) > MESSAGE_LINES:
             out.append("…")
-        out.extend(display(d, 300) for d in self.details)
+        out.extend(display(d, 1600) for d in self.details)
         return out
 
     def text(self):
-        """Return :meth:`lines` joined with newlines."""
-        return "\n".join(self.lines())
+        """Return :meth:`lines` joined with newlines, the long ones
+        wrapped: zenity's and yad's forms do not wrap, and would hide the
+        end of a line outside the screen."""
+        out = []
+        for line in self.lines():
+            body = line.lstrip()
+            indent = line[: min(len(line) - len(body), MAX_INDENT)]
+            out += textwrap.wrap(
+                indent + body, WIDTH, subsequent_indent=indent + "    ",
+                drop_whitespace=True, break_on_hyphens=False,
+            ) or [""]  # fmt: skip
+        return "\n".join(out)
 
 
 @dataclass(frozen=True)
@@ -84,7 +103,14 @@ class Answer:
     user: str
     #: The password, exactly as typed.
     password: str = field(repr=False)
+    #: The user chose "this session" (:attr:`Request.offer_session`).
+    session: bool = False
 
+
+#: Answers of :meth:`Prompter.choose`: the accept button, the extra
+#: button, no (the default, also for anything unclear), and the second
+#: extra button, which grants nothing.
+YES, EXTRA, NO, MORE = "yes", "extra", "no", "more"
 
 #: The kinds of a :class:`Field`, in order: free text; a value picked
 #: from ``choices`` (or typed, where the dialog allows); text shown but
@@ -159,6 +185,9 @@ class Prompter(abc.ABC):
     """
 
     name = ""
+    #: True if :meth:`choose` can show the ``more`` button; otherwise
+    #: confirmations show everything at once.
+    has_more = False
 
     @classmethod
     @abc.abstractmethod
@@ -191,6 +220,24 @@ class Prompter(abc.ABC):
         Returns:
             bool: True only for an explicit "yes".
         """
+
+    def choose(self, req, extra=None, more=None):
+        """Ask a question with an optional third answer between no and
+        yes (an "Allow for this session", say). No is the default:
+        closing the dialog, a timeout or any error answer no.
+
+        Args:
+            req: The :class:`Request`; ``accept`` and ``reject`` label
+                the yes and no buttons.
+            extra: The third button's label, or None for a plain yes/no.
+            more: The label of a further button, or None. A dialog with
+                no room for it leaves it out.
+
+        Returns:
+            str: :data:`YES`, :data:`EXTRA`, :data:`MORE` or
+            :data:`NO`. The default implementation asks yes or no.
+        """
+        return YES if self.confirm(req) else NO
 
     @abc.abstractmethod
     def ask_text(self, req, secret=True) -> Optional[str]:

@@ -19,7 +19,7 @@ ui = ["tty"]
 timeout = 30
 
 [defaults]
-sources = ["keepassxc"]
+stores = ["keepassxc"]
 confirm = true
 trusted = ["typer"]
 
@@ -42,7 +42,7 @@ chain = ["typer"]
 label = "Mount script"
 chain = ["mount-nas.sh", "...", { path = "sudo", args = "-A *" }]
 
-[source.keepassxc]
+[store.keepassxc]
 unlock = false
 """
 
@@ -52,17 +52,17 @@ def test_good_config():
     assert cfg.name == "work" and cfg.ui == ("tty",) and cfg.timeout == 30
     assert [w.text for w in cfg.wrappers] == ["chronic"]
     assert set(cfg.requesters) == {"typer", "mount"}
-    assert cfg.source_settings("keepassxc")["unlock"] is False
+    assert cfg.store_settings("keepassxc")["unlock"] is False
 
     r = cfg.resolve("myhost[sudo]")
     assert r.user == "alice" and r.user_origin == "block"
-    assert r.policy.confirm is True
-    assert r.policy.origins["confirm"] == "[defaults]"
+    assert r.policy.otherwise == "ask"
+    assert r.policy.origins["otherwise"] == "[defaults]"
     assert r.policy.trusted == ("typer", "mount")
     assert r.lookups["keepassxc"]["title"] == "My laptop"
 
     r = cfg.resolve("api.example.com", "bob")
-    assert r.policy.ttl == 8 * 3600 and r.policy.confirm is False
+    assert r.policy.ttl == 8 * 3600 and r.policy.otherwise == "allow"
     assert r.lookups["keepassxc"] == {"url": "https://example.com"}
 
     r = cfg.resolve("other")
@@ -79,18 +79,19 @@ def test_block_user_must_match_when_given():
 def test_empty_config_is_defaults():
     cfg = parse("")
     p = cfg.resolve("x").policy
-    assert (p.cache, p.confirm, p.input, p.sources) == (True, False, True, ())
+    assert (p.cache, p.otherwise, p.input) == (True, "ask", True)
+    assert p.stores == () and p.origins["otherwise"] == "built-in"
 
 
 @pytest.mark.parametrize(
     "text,fragment",
     [
         ("[defualts]\n", 'did you mean "defaults"'),
-        ("[defaults]\nconfirmm = true\n", 'did you mean "confirm"'),
+        ("[defaults]\notherwize = \"ask\"\n", 'did you mean "otherwise"'),
         ("[defaults]\nconfirm = 1\n", "expected true or false"),
         ("[defaults]\ncache = \"8 hours\"\n", "invalid duration"),
         ("[defaults]\ntrusted = [\"nobody\"]\n", "no [requester.nobody]"),
-        ("[defaults]\nsources = [\"keepasxc\"]\n", "is installed"),
+        ("[defaults]\nstores = [\"keepasxc\"]\n", "is installed"),
         ("[credential]\ndomain = \"x\"\n", "double brackets"),
         ("[[credential]]\nuser = \"x\"\n", 'missing required key "domain"'),
         ("[[credential]]\ndomain = \"x\"\nkeepassxc = 3\n", "expected"),
@@ -105,7 +106,7 @@ def test_empty_config_is_defaults():
         ("[prompt]\ntimeout = 1\n", "between 5 and 3600"),
         ("[session]\nbackend = \"memory\"\n", "expected one of"),
         ("version = 2\n", "only version = 1"),
-        ("[source.nope]\n", "no source named"),
+        ("[store.nope]\n", "no store named"),
         ("x = [\n", "invalid TOML"),
     ],
 )  # fmt: skip

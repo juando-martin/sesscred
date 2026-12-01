@@ -6,11 +6,13 @@ import os
 import pytest
 
 from fakekpxc import FakeKeePassXC
-from sesscred.errors import SourceUnavailable
+from helpers import no_confirm
+
+from sesscred.errors import StoreUnavailable
 from sesscred.runtime import runtime_dir, state_dir
-from sesscred.sources import SourceContext
-from sesscred.sources.keepassxc import KeePassXCSource
-from sesscred.sources.kpxc import increment
+from sesscred.stores import StoreContext
+from sesscred.stores.keepassxc import KeePassXCStore
+from sesscred.stores.kpxc import increment
 
 NAS = {"login": "admin", "name": "NAS", "password": "nas-pw", "uuid": "1"}
 OTHER = {"login": "guest", "name": "Guest", "password": "g", "uuid": "2"}
@@ -23,17 +25,15 @@ def server(tmp_path):
     s.close()
 
 
-def source(server, **settings):
+def store(server, **settings):
     base = {"socket": server.path, "unlock": True, "timeout": 5}
     base.update(settings)
-    ctx = SourceContext(
-        timeout=5, state_dir=state_dir, runtime_dir=runtime_dir
-    )
-    return KeePassXCSource(base, ctx)
+    ctx = StoreContext(timeout=5, state_dir=state_dir, runtime_dir=runtime_dir)
+    return KeePassXCStore(base, ctx)
 
 
 def find(server, domain, user=None, lookup=None, **settings):
-    src = source(server, **settings)
+    src = store(server, **settings)
     try:
         return src.find(domain, user, lookup)
     finally:
@@ -73,7 +73,7 @@ def test_forgotten_association_is_renewed(server):
 
 def test_refused_association(server):
     server.approve = False
-    with pytest.raises(SourceUnavailable, match="not approved"):
+    with pytest.raises(StoreUnavailable, match="not approved"):
         find(server, "nas.home")
 
 
@@ -85,14 +85,14 @@ def test_locked_database_is_unlocked(server):
 
 def test_locked_without_unlock(server):
     server.locked = True
-    with pytest.raises(SourceUnavailable, match="locked"):
+    with pytest.raises(StoreUnavailable, match="locked"):
         find(server, "nas.home", unlock=False)
 
 
 def test_stays_locked(server):
     server.locked = True
     server.unlock_delay = 30
-    with pytest.raises(SourceUnavailable, match="stayed locked"):
+    with pytest.raises(StoreUnavailable, match="stayed locked"):
         find(server, "nas.home", timeout=1)
 
 
@@ -105,7 +105,7 @@ def test_fragmented_replies_and_signals(server):
 
 def test_wrong_reply_nonce_is_rejected(server):
     server.bad_nonce = True
-    with pytest.raises(SourceUnavailable, match="nonce"):
+    with pytest.raises(StoreUnavailable, match="nonce"):
         find(server, "nas.home")
 
 
@@ -140,11 +140,9 @@ def test_non_host_domain_without_lookup_is_not_searched(server):
 
 
 def test_no_socket(tmp_path):
-    ctx = SourceContext(
-        timeout=5, state_dir=state_dir, runtime_dir=runtime_dir
-    )
-    src = KeePassXCSource({"socket": str(tmp_path / "none")}, ctx)
-    with pytest.raises(SourceUnavailable, match="cannot connect"):
+    ctx = StoreContext(timeout=5, state_dir=state_dir, runtime_dir=runtime_dir)
+    src = KeePassXCStore({"socket": str(tmp_path / "none")}, ctx)
+    with pytest.raises(StoreUnavailable, match="cannot connect"):
         src.find("nas.home", None, None)
 
 
@@ -161,22 +159,22 @@ def test_no_socket(tmp_path):
 )
 def test_check_lookup(value, ok):
     if ok:
-        KeePassXCSource.check_lookup(value)
+        KeePassXCStore.check_lookup(value)
     else:
         with pytest.raises(ValueError):
-            KeePassXCSource.check_lookup(value)
+            KeePassXCStore.check_lookup(value)
 
 
 def test_exact_login_wins_over_a_login_less_entry():
     token = {"login": "", "name": "API token", "password": "tok"}
     alice = {"login": "alice", "name": "Alice", "password": "pw"}
-    assert KeePassXCSource.select([token, alice], None, "alice") is alice
-    assert KeePassXCSource.select([token, alice], None, "bob") is token
-    assert KeePassXCSource.select([token], {"login": "bob"}, None) is None
+    assert KeePassXCStore.select([token, alice], None, "alice") is alice
+    assert KeePassXCStore.select([token, alice], None, "bob") is token
+    assert KeePassXCStore.select([token], {"login": "bob"}, None) is None
 
 
 def test_only_own_sockets_are_used(server, tmp_path, monkeypatch):
-    from sesscred.sources import kpxc
+    from sesscred.stores import kpxc
 
     planted = tmp_path / "planted"
     planted.write_text("")
@@ -185,7 +183,7 @@ def test_only_own_sockets_are_used(server, tmp_path, monkeypatch):
     )
     assert kpxc.find_socket() == server.path
     monkeypatch.setattr(kpxc, "peer_uid", lambda sock: os.getuid() + 1)
-    with pytest.raises(SourceUnavailable, match="another user"):
+    with pytest.raises(StoreUnavailable, match="another user"):
         find(server, "nas.home")
 
 
@@ -193,18 +191,18 @@ def test_state_file_not_private_is_reported(server):
     find(server, "nas.home")  # associates and saves the state
     path = state_dir() / "keepassxc.json"
     path.chmod(0o644)
-    with pytest.raises(SourceUnavailable, match="keepassxc.json"):
+    with pytest.raises(StoreUnavailable, match="keepassxc.json"):
         find(server, "nas.home")
 
 
 # Writing (set-login) --------------------------------------------------------
 
-from sesscred.sources import Conflict  # noqa: E402
-from sesscred.sources.keepassxc import DEFAULT_GROUP  # noqa: E402
+from sesscred.stores import Conflict  # noqa: E402
+from sesscred.stores.keepassxc import DEFAULT_GROUP  # noqa: E402
 
 
-def with_source(server, call, **settings):
-    src = source(server, **settings)
+def with_store(server, call, **settings):
+    src = store(server, **settings)
     try:
         return call(src)
     finally:
@@ -217,7 +215,7 @@ def test_found_entries_carry_their_uuid(server):
 
 
 def test_save_fields(server):
-    fields = with_source(
+    fields = with_store(
         server, lambda s: s.save_fields("nas.example.com", "alice", None)
     )
     by_key = {f.key: f for f in fields}
@@ -229,24 +227,22 @@ def test_save_fields(server):
     assert group.choices == ("Root", "Internet", "Internet/Shops",
                              DEFAULT_GROUP)  # fmt: skip
     assert by_key["title"].default == "nas.example.com"
-    fields = with_source(server, lambda s: s.save_fields("myhost[sudo]", "a",
-                                                         None),
-                         group="Internet")  # fmt: skip
+    fields = with_store(server, lambda s: s.save_fields("myhost[sudo]", "a",
+                                                        None),
+                        group="Internet")  # fmt: skip
     by_key = {f.key: f for f in fields}
     assert (
         by_key["url"].default == "" and by_key["group"].default == "Internet"
     )
     lookup = {"url": "https://intranet.example.com:8443/login"}
-    fields = with_source(server, lambda s: s.save_fields("x", "a", lookup))
+    fields = with_store(server, lambda s: s.save_fields("x", "a", lookup))
     assert {f.key: f for f in fields}["title"].default == (
         "intranet.example.com:8443"
     )
 
 
 def save(server, values, domain="nas.example.com", user="alice", pw="pw"):
-    return with_source(
-        server, lambda s: s.save(domain, user, pw, None, values)
-    )
+    return with_store(server, lambda s: s.save(domain, user, pw, None, values))
 
 
 def test_save_adds_an_entry_in_the_chosen_group(server):
@@ -271,7 +267,7 @@ def test_save_creates_a_new_group_when_allowed(server):
     assert server.set_logins[0]["groupUuid"].startswith("g")
     assert "create-new-group" in server.log
     server.allow_group = False
-    with pytest.raises(SourceUnavailable, match="KeePassXC"):
+    with pytest.raises(StoreUnavailable, match="KeePassXC"):
         save(server, {"url": "https://b.example.com", "group": "Other"})
 
 
@@ -284,9 +280,9 @@ def test_save_never_overwrites_and_checks_the_result(server):
     same = save(server, {"url": "https://nas.example.com"}, pw="old")
     assert same.ref == "7" and server.set_logins == []
     server.store = False
-    with pytest.raises(SourceUnavailable, match="did not store"):
+    with pytest.raises(StoreUnavailable, match="did not store"):
         save(server, {"url": "https://other.example.com"})
-    with pytest.raises(SourceUnavailable, match="not a URL"):
+    with pytest.raises(StoreUnavailable, match="not a URL"):
         save(server, {"url": "https://"})
 
 
@@ -297,7 +293,7 @@ def test_update(server):
     ]
 
     def update(ref, user="alice", domain="nas.example.com"):
-        return with_source(
+        return with_store(
             server, lambda s: s.update(ref, domain, user, "new", None)
         )
 
@@ -314,7 +310,7 @@ def test_update(server):
     with pytest.raises(Conflict, match="no URL"):
         update("7", domain="myhost[sudo]")
     server.allow_update = False
-    with pytest.raises(SourceUnavailable, match="refused in KeePassXC"):
+    with pytest.raises(StoreUnavailable, match="refused in KeePassXC"):
         update("7")
 
 
@@ -345,12 +341,12 @@ def test_engine_saves_then_updates_in_keepassxc(server):
         def show_form(self, req, fields):
             return ["now" if f.key == "when" else "" for f in fields]
 
-    text = (f'[defaults]\nsources = ["keepassxc"]\nsave = ["keepassxc"]\n'
-            f'[source.keepassxc]\nsocket = "{server.path}"\n')  # fmt: skip
+    text = (f'[defaults]\nstores = ["keepassxc"]\nsave = ["keepassxc"]\n'
+            f'[store.keepassxc]\nsocket = "{server.path}"\n')  # fmt: skip
     cache = MemoryCache()
 
     def engine():
-        return Engine(parse(text), cache=cache, prompter=User(),
+        return Engine(parse(no_confirm(text)), cache=cache, prompter=User(),
                       requester=Requester((), ()))  # fmt: skip
 
     assert engine().get("nas.example.com").credential == ("alice", "first")

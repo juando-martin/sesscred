@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
-"""KeePassXC password source, ``keepassxc`` (DESIGN §12.8).
+"""KeePassXC password store, ``keepassxc`` (DESIGN §12.8).
 
 Talks to a running KeePassXC through its browser-integration socket
 (*Settings → Browser Integration* must be enabled), with sesscred's own
-protocol client (:mod:`sesscred.sources.kpxc`). Requires the
+protocol client (:mod:`sesscred.stores.kpxc`). Requires the
 ``keepassxc`` extra (PyNaCl).
 
 On first use KeePassXC asks the user to approve the connection; the
 association key is kept in ``$XDG_STATE_HOME/sesscred/keepassxc.json``
 (mode 0600), one per database. Another instance of this type
-(``[source.NAME]`` with ``type = "keepassxc"``) keeps its own file in
-``$XDG_STATE_HOME/sesscred/source/NAME/``. That file lets any process
+(``[store.NAME]`` with ``type = "keepassxc"``) keeps its own file in
+``$XDG_STATE_HOME/sesscred/store/NAME/``. That file lets any process
 running as the user query KeePassXC, like a browser extension's key
 would.
 
@@ -21,7 +21,7 @@ the password, in the chosen group; KeePassXC names it after the URL's
 host. After a wrong password, the entry it came from can be updated
 (KeePassXC asks to confirm, unless its settings allow updates).
 
-Settings (``[source.keepassxc]``): ``socket``, ``unlock``, ``timeout``,
+Settings (``[store.keepassxc]``): ``socket``, ``unlock``, ``timeout``,
 ``group``.
 Lookup (``keepassxc = ...`` in a ``[[credential]]`` block): ``"URL"``
 or ``{ url, title, login }``.
@@ -32,7 +32,7 @@ import logging
 import re
 
 from .. import schema as S
-from ..errors import SessionError, SourceUnavailable
+from ..errors import SessionError, StoreUnavailable
 from ..runtime import FileLock, read_private, write_private
 from ..schema import Setting, suggestion
 from ..values import display
@@ -57,15 +57,15 @@ def _timeout(value):
     return S.integer(5, 3600)(value)
 
 
-class KeePassXCSource(Reader, Writer):
+class KeePassXCStore(Reader, Writer):
     """Credentials from KeePassXC.
 
     One object makes one connection, reused for every URL tried in a
     query, and associates (or checks the association) once.
 
     Args:
-        settings: Checked ``[source.keepassxc]`` settings.
-        context: A :class:`~sesscred.sources.SourceContext`.
+        settings: Checked ``[store.keepassxc]`` settings.
+        context: A :class:`~sesscred.stores.StoreContext`.
 
     Attributes:
         timeout (int): Seconds to wait for KeePassXC: an answer, the
@@ -145,7 +145,7 @@ class KeePassXCSource(Reader, Writer):
         """Return the connected client, connecting on first use.
 
         Raises:
-            sesscred.errors.SourceUnavailable: PyNaCl missing, no
+            sesscred.errors.StoreUnavailable: PyNaCl missing, no
                 socket, or the connection or key exchange failed.
         """
         if self._client is not None:
@@ -153,31 +153,31 @@ class KeePassXCSource(Reader, Writer):
         try:
             from .kpxc import Client, find_socket
         except ImportError:
-            raise SourceUnavailable(
+            raise StoreUnavailable(
                 "PyNaCl is not installed; install sesscred[keepassxc]"
             ) from None
         path = self.settings.get("socket") or find_socket()
         if not path:
-            raise SourceUnavailable(
+            raise StoreUnavailable(
                 "KeePassXC is not running, or its browser integration is "
                 "off (no socket found)"
             )
         try:
             client = Client(path, self.timeout)
         except ImportError:
-            raise SourceUnavailable(
+            raise StoreUnavailable(
                 "PyNaCl is not installed; install sesscred[keepassxc]"
             ) from None
         try:
             client.connect()
         except OSError as e:
             client.close()
-            raise SourceUnavailable(
+            raise StoreUnavailable(
                 f"cannot connect to KeePassXC: {e.strerror or e}"
             ) from None
         except Exception as e:
             client.close()
-            raise SourceUnavailable(
+            raise StoreUnavailable(
                 f"KeePassXC handshake failed: {e}"
             ) from None
         self._client = client
@@ -188,7 +188,7 @@ class KeePassXCSource(Reader, Writer):
         the database is locked and ``unlock`` is set.
 
         Raises:
-            sesscred.errors.SourceUnavailable: Locked and not unlocked.
+            sesscred.errors.StoreUnavailable: Locked and not unlocked.
         """
         from .kpxc import ERR_DATABASE_NOT_OPENED, KpxcError
 
@@ -199,10 +199,10 @@ class KeePassXCSource(Reader, Writer):
             if e.code != ERR_DATABASE_NOT_OPENED:
                 raise
         if not unlock:
-            raise SourceUnavailable("the KeePassXC database is locked")
+            raise StoreUnavailable("the KeePassXC database is locked")
         log.debug("keepassxc: waiting for the database to be unlocked")
         if not client.wait_signal("database-unlocked", self.timeout):
-            raise SourceUnavailable("the KeePassXC database stayed locked")
+            raise StoreUnavailable("the KeePassXC database stayed locked")
         return client.database_hash()
 
     def _state_path(self):
@@ -213,14 +213,14 @@ class KeePassXCSource(Reader, Writer):
         """Read the association file; an empty state if absent or bad.
 
         Raises:
-            sesscred.errors.SourceUnavailable: The file or the state
+            sesscred.errors.StoreUnavailable: The file or the state
                 directory is not private.
         """
         try:
             raw = read_private(self._state_path())
             data = json.loads(raw) if raw else {}
         except SessionError as e:
-            raise SourceUnavailable(str(e)) from None
+            raise StoreUnavailable(str(e)) from None
         except (ValueError, OSError):
             data = {}
         if not isinstance(data, dict) or not isinstance(
@@ -238,7 +238,7 @@ class KeePassXCSource(Reader, Writer):
         database never causes re-association.
 
         Raises:
-            sesscred.errors.SourceUnavailable: The user did not approve.
+            sesscred.errors.StoreUnavailable: The user did not approve.
         """
         from .kpxc import ERR_ACTION_CANCELLED_OR_DENIED, KpxcError
 
@@ -264,7 +264,7 @@ class KeePassXCSource(Reader, Writer):
                 ident, key = client.associate()
             except KpxcError as e:
                 if e.code == ERR_ACTION_CANCELLED_OR_DENIED:
-                    raise SourceUnavailable(
+                    raise StoreUnavailable(
                         "connection to KeePassXC was not approved"
                     ) from None
                 raise
@@ -287,7 +287,7 @@ class KeePassXCSource(Reader, Writer):
         """Connect and associate once; return ``(client, association)``.
 
         Raises:
-            sesscred.errors.SourceUnavailable: On any failure.
+            sesscred.errors.StoreUnavailable: On any failure.
         """
         from .kpxc import KpxcError, ProtocolError
 
@@ -297,7 +297,7 @@ class KeePassXCSource(Reader, Writer):
                 db_hash = self._database_hash(client)
                 self._assoc = self._associate(client, db_hash)
             except (KpxcError, ProtocolError, TimeoutError, OSError) as e:
-                raise SourceUnavailable(f"KeePassXC: {e}") from None
+                raise StoreUnavailable(f"KeePassXC: {e}") from None
         return client, self._assoc
 
     # Lookup -----------------------------------------------------------------
@@ -379,7 +379,7 @@ class KeePassXCSource(Reader, Writer):
             refused access in KeePassXC.
 
         Raises:
-            sesscred.errors.SourceUnavailable: KeePassXC cannot be used.
+            sesscred.errors.StoreUnavailable: KeePassXC cannot be used.
         """
         from .kpxc import (
             ERR_ACTION_CANCELLED_OR_DENIED,
@@ -400,9 +400,9 @@ class KeePassXCSource(Reader, Writer):
                 if e.code == ERR_ACTION_CANCELLED_OR_DENIED:
                     log.debug("keepassxc: access refused in KeePassXC")
                     return None
-                raise SourceUnavailable(f"KeePassXC: {e}") from None
+                raise StoreUnavailable(f"KeePassXC: {e}") from None
             except (ProtocolError, TimeoutError, OSError) as e:
-                raise SourceUnavailable(f"KeePassXC: {e}") from None
+                raise StoreUnavailable(f"KeePassXC: {e}") from None
             entry = self.select(entries, lookup, user)
             if entry is not None:
                 login = entry.get("login") or ""
@@ -421,7 +421,7 @@ class KeePassXCSource(Reader, Writer):
     def suggested_url(domain, lookup):
         """The URL offered in the save form: the lookup's, else
         ``https://DOMAIN`` for a host-like domain, else empty."""
-        urls = KeePassXCSource.urls(domain, lookup)
+        urls = KeePassXCStore.urls(domain, lookup)
         return urls[0] if urls else ""
 
     @staticmethod
@@ -439,14 +439,14 @@ class KeePassXCSource(Reader, Writer):
 
     def _call(self, action, *args, **kw):
         """Run a client request, turning failures into
-        :class:`~sesscred.errors.SourceUnavailable`."""
+        :class:`~sesscred.errors.StoreUnavailable`."""
         from .kpxc import KpxcError, ProtocolError
 
         client, _ = self._ready()
         try:
             return getattr(client, action)(*args, **kw)
         except (KpxcError, ProtocolError, TimeoutError, OSError) as e:
-            raise SourceUnavailable(f"KeePassXC: {e}") from None
+            raise StoreUnavailable(f"KeePassXC: {e}") from None
 
     def _logins(self, url):
         """Entries KeePassXC returns for ``url`` (may ask the user)."""
@@ -480,7 +480,7 @@ class KeePassXCSource(Reader, Writer):
             return None, None  # KeePassXC creates it on its own
         name, uuid = self._call("create_group", path, timeout=self.timeout)
         if not uuid:
-            raise SourceUnavailable(f'KeePassXC did not create "{path}"')
+            raise StoreUnavailable(f'KeePassXC did not create "{path}"')
         return uuid, name
 
     def save(self, domain, user, password, lookup, values):
@@ -495,7 +495,7 @@ class KeePassXCSource(Reader, Writer):
         if url and "://" not in url:
             url = f"https://{url}"
         if not self.title_of(url):
-            raise SourceUnavailable(f"not a URL with a host: {url!r}")
+            raise StoreUnavailable(f"not a URL with a host: {url!r}")
         for entry in self._logins(url):
             if (entry.get("login") or "") == user:
                 if entry.get("password") == password:
@@ -513,7 +513,7 @@ class KeePassXCSource(Reader, Writer):
                 entry.get("password") == password
             ):
                 return Saved(entry.get("uuid"), entry.get("name"))
-        raise SourceUnavailable(
+        raise StoreUnavailable(
             "KeePassXC did not store the entry (is a database open?)"
         )
 
@@ -531,7 +531,7 @@ class KeePassXCSource(Reader, Writer):
         _, assoc = self._ready()
         if not self._call("set_login", url, user, password, assoc["id"],
                           uuid=ref, timeout=self.timeout):  # fmt: skip
-            raise SourceUnavailable("the update was refused in KeePassXC")
+            raise StoreUnavailable("the update was refused in KeePassXC")
         return Saved(ref, current[0].get("name"))
 
     def close(self):

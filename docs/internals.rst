@@ -26,6 +26,9 @@ Query flow and policy
 .. automodule:: sesscred.config
    :members:
 
+.. automodule:: sesscred.reqfiles
+   :members:
+
 Requesters
 ----------
 
@@ -33,6 +36,9 @@ Requesters
    :members:
 
 .. automodule:: sesscred.requester
+   :members:
+
+.. automodule:: sesscred.wording
    :members:
 
 Cache
@@ -45,13 +51,16 @@ Cache
 .. automodule:: sesscred.cache.keyring
    :members:
 
-Sources and dialogs
+Stores and dialogs
 -------------------
 
-.. automodule:: sesscred.sources.keepassxc
+.. automodule:: sesscred.stores.keepassxc
    :members:
 
-.. automodule:: sesscred.sources.secretservice
+.. automodule:: sesscred.stores.secretservice
+   :members:
+
+.. automodule:: sesscred.stores.command
    :members:
 
 .. automodule:: sesscred.prompt

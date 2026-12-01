@@ -19,7 +19,7 @@ are fresh, nitpicky, and treat warnings as errors. They need no network
 once the dependencies are installed, and never load a configuration
 file, open a keyring, show a dialog or contact KeePassXC. Keep it so:
 do not add autodoc extensions or directives that create engines,
-caches, sources or dialogs, or that run examples.
+caches, stores or dialogs, or that run examples.
 
 Authoring
 ---------

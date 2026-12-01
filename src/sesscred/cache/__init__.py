@@ -18,6 +18,9 @@ import time
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
+#: Most requesters one entry remembers as allowed for the session.
+MAX_ALLOWED = 16
+
 
 @dataclass(frozen=True)
 class Entry:
@@ -33,22 +36,25 @@ class Entry:
     user: str
     #: The secret.
     password: str = field(repr=False)
-    #: Where it came from (a source name, or ``"prompt"`` if typed).
+    #: Where it came from (a store name, or ``"prompt"`` if typed).
     source: str = "prompt"
-    #: The source's label for it (a KeePassXC entry title), or None.
+    #: The store's label for it (a KeePassXC entry title), or None.
     entry: Optional[str] = None
     #: When it was stored, in seconds since the epoch.
     stored: float = 0.0
     #: When it expires, in seconds since the epoch, or None (session).
     expires: Optional[float] = None
-    #: The source's handle of the item (see
-    #: :attr:`sesscred.sources.Found.ref`), so a wrong password can be
+    #: The store's handle of the item (see
+    #: :attr:`sesscred.stores.Found.ref`), so a wrong password can be
     #: corrected in the same item; or None.
     ref: Optional[str] = None
     #: A save the user approved, waiting for evidence that the password
     #: works (DESIGN §7a): a JSON-compatible ``dict`` with no secrets,
     #: or None.
     pending: Optional[dict] = None
+    #: Requester fingerprints allowed "for this session" (DESIGN §7.1):
+    #: hex digests, no command lines; at most :data:`MAX_ALLOWED`.
+    allowed: tuple = ()
 
     def info(self):
         """Return the entry without its password, as :class:`EntryInfo`."""
@@ -61,6 +67,7 @@ class Entry:
             self.expires,
             (self.pending or {}).get("to"),
             self.ref is not None,
+            len(self.allowed),
         )
 
 
@@ -75,19 +82,21 @@ class EntryInfo(NamedTuple):
     domain: str
     #: The user.
     user: str
-    #: Source name, or ``"prompt"``.
+    #: Store name, or ``"prompt"``.
     source: str
-    #: Source's entry label, or None.
+    #: Store's entry label, or None.
     entry: Optional[str]
     #: Storage time (seconds since the epoch).
     stored: float
     #: Expiry time (seconds since the epoch), or None.
     expires: Optional[float]
-    #: The source a pending save will store it in, or None.
+    #: The store a pending save will store it in, or None.
     pending: Optional[str] = None
-    #: True if the entry knows its item in the source, so a wrong
+    #: True if the entry knows its item in the store, so a wrong
     #: password can be corrected in that same item.
     linked: bool = False
+    #: How many requesters are allowed it for this session.
+    allowed: int = 0
 
 
 class Cache(abc.ABC):
@@ -180,10 +189,10 @@ def make_entry(domain, user, password, source, entry=None, ttl=None, ref=None):
         domain: The domain.
         user: The user.
         password: The secret.
-        source: Source name, or ``"prompt"``.
-        entry: Source's label for it, or None.
+        source: Store name, or ``"prompt"``.
+        entry: Store's label for it, or None.
         ttl: Seconds until it expires, or None for the session.
-        ref: The source's handle of the item, or None.
+        ref: The store's handle of the item, or None.
 
     Returns:
         Entry: With ``stored`` set to now and ``expires`` computed.

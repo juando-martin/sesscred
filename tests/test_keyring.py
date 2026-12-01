@@ -76,11 +76,7 @@ def test_names_are_independent(cache):
     cache.put(make_entry("d", "a", "1", "prompt"))
     assert other.get("d") is None
     assert other.lock_id() != cache.lock_id()
-    serial = other._keyring(create=False)
-    if hasattr(K, "get_keyring_id"):
-        assert serial is None  # naming the lock creates nothing
-    elif serial is not None:  # linux-keyctl 1.1: created by lock_id()
-        K.invalidate(serial)
+    assert other._keyring(create=False) is None  # naming it creates nothing
 
 
 def test_clear(cache):
@@ -96,16 +92,8 @@ def test_too_large(cache):
         cache.put(make_entry("d", "a", "x" * 40000, "prompt"))
 
 
-def test_user_session_keyring_is_refused_old_keyctl(monkeypatch):
-    fake = K.KeyInfo(b"keyring", 1000, 1000, 0, b"_uid_ses.1000")
-    monkeypatch.delattr(kr.K, "get_keyring_id", raising=False)
-    monkeypatch.setattr(kr.K, "key_info", lambda serial: fake)
-    with pytest.raises(SessionError, match="sesscred run"):
-        kr.check_session()
-
-
 def test_user_session_keyring_is_refused(monkeypatch):
-    monkeypatch.setattr(kr.K, "get_keyring_id", lambda spec: 42, raising=False)
+    monkeypatch.setattr(kr.K, "get_keyring_id", lambda spec: 42)
     with pytest.raises(SessionError, match="sesscred run"):
         kr.check_session()
 
@@ -115,8 +103,7 @@ def test_user_namespace_session_keyring_is_refused(monkeypatch):
     # the process still has the inherited _uid_ses.UID one.
     fake = K.KeyInfo(b"keyring", 1000, 1000, 0, b"_uid_ses.1000")
     ids = {K.KEY_SPEC_SESSION_KEYRING: 1, K.KEY_SPEC_USER_SESSION_KEYRING: 2}
-    monkeypatch.setattr(kr.K, "get_keyring_id", lambda spec: ids[spec],
-                        raising=False)  # fmt: skip
+    monkeypatch.setattr(kr.K, "get_keyring_id", lambda spec: ids[spec])
     monkeypatch.setattr(kr.K, "key_info", lambda serial: fake)
     with pytest.raises(SessionError, match="sesscred run"):
         kr.check_session()

@@ -9,7 +9,7 @@ on demand.
 
 The completers suggest domains, users and cache names. They read the
 configuration and the *names* of cached entries only: never a password,
-never a password source, never a dialog. Any problem (no session
+never a password store, never a dialog. Any problem (no session
 keyring, an invalid configuration) just means no suggestions.
 """
 
@@ -264,22 +264,23 @@ def name_completer(prefix, parsed_args, **_):
 
 
 def writer_completer(prefix, parsed_args, **_):
-    """Suggest the source instances that can store credentials.
+    """Suggest the store instances that can store credentials.
 
     Args:
         prefix: What has been typed so far.
         parsed_args: The arguments parsed so far (for ``-c``).
 
     Returns:
-        list: Matching source names, sorted.
+        list: Matching store names, sorted.
     """
-    from .sources import capabilities
+    from .stores import capabilities
 
     def names():
+        cfg = _config(parsed_args)
         return [
             n
-            for n, _, cls in _config(parsed_args).source_instances()
-            if "write" in capabilities(cls)
+            for n, _, cls in cfg.store_instances()
+            if "write" in capabilities(cls, cfg.store_settings(n, cls))
         ]
 
     return sorted(n for n in _quietly(names) if n.startswith(prefix))

@@ -22,7 +22,7 @@ Importing the package has no side effects beyond defining names.
 
 import logging
 
-__version__ = "0.4.0"
+__version__ = "0.6.0.dev0"
 
 from .cache import EntryInfo  # noqa: E402
 from .engine import Credential  # noqa: E402
@@ -71,17 +71,17 @@ def get_credentials(
 ):
     """Obtain a credential, asking the user at most once per session.
 
-    Looks in the session cache, then the configured password sources,
+    Looks in the session cache, then the configured password stores,
     then asks the user, applying the configured policy (confirmation,
     trusted and blocked requesters, caching).
 
     Args:
         domain: What the credential is for (``str`` or UTF-8 ``bytes``),
             e.g. ``"example.com"`` or ``"myhost[sudo]"``.
-        user: The user, or None to let the configuration, the source or
+        user: The user, or None to let the configuration, the store or
             the user choose.
         retry: The credential returned last time was wrong: forget it,
-            skip the sources and ask the user to type it.
+            skip the stores and ask the user to type it.
         interactive: False never asks the user to type it. Confirmations
             the configuration requires are still asked; with no way to
             show one, the answer is no.
@@ -155,23 +155,23 @@ def forget_credentials(
 
 
 def save_credential(domain, user=None, *, to=None, config=None, name=None):
-    """Store a cached credential in a password source, after asking.
+    """Save a cached credential in a password store, after asking.
 
-    Shows the source's save form (sesscred's own dialog); nothing is
+    Shows the store's save form (sesscred's own dialog); nothing is
     written unless the user chooses *Save*. Use it once a credential is
     known to work, for example after a successful login.
 
     Args:
         domain: The domain of the cached credential.
         user: The user, or None for the domain's cached entry.
-        to: The source to store it in, e.g. ``"secretservice"``;
-            default the first ``save`` source of the domain's policy.
+        to: The store to save it in, e.g. ``"secretservice"``;
+            default the first ``save`` store of the domain's policy.
         config: Configuration file, as for :func:`get_credentials`.
         name: Cache name instead of ``session.name``.
 
     Returns:
-        str or None: The source it was stored in, or None: not cached,
-        cancelled, no source can store it, or the store refused (the
+        str or None: The store it was stored in, or None: not cached,
+        cancelled, no store can save it, or the store refused (the
         reason is logged).
 
     Raises:

@@ -1,44 +1,44 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
-"""Password sources and their plug-in registry (DESIGN §12.7).
+"""Password stores and their plug-in registry (DESIGN §12.7).
 
-A *source* is a backend holding credentials: a password manager, a
-secrets service. sesscred asks the sources listed in the policy's
-``sources`` setting, in order, on a cache miss. A source may be able to
+A *store* is a backend holding credentials: a password manager, a
+secrets service. sesscred asks the stores listed in the policy's
+``stores`` setting, in order, on a cache miss. A store may be able to
 read credentials (:class:`Reader`), store them (:class:`Writer`), or
 both.
 
 Types and instances
 -------------------
 
-A plug-in package installs a source *type*: a class registered under
-the entry point group ``sesscred.sources``. The configuration uses
-source *instances*: ``[source.NAME]`` creates the instance ``NAME`` of
+A plug-in package installs a store *type*: a class registered under
+the entry point group ``sesscred.stores``. The configuration uses
+store *instances*: ``[store.NAME]`` creates the instance ``NAME`` of
 the type given by its ``type`` key, or of the type ``NAME`` when it has
 no ``type``. Every installed type is also an instance of the same name,
-with its default settings, so ``sources = ["keepassxc"]`` needs no
+with its default settings, so ``stores = ["keepassxc"]`` needs no
 table. Two instances of one type have their own settings and their own
-state directory (:attr:`SourceContext.state_dir`).
+state directory (:attr:`StoreContext.state_dir`).
 
-Writing a source plug-in
+Writing a store plug-in
 ------------------------
 
 Derive from :class:`Reader` (and/or :class:`Writer`), and register the
 class in the plug-in's ``pyproject.toml``::
 
-    [project.entry-points."sesscred.sources"]
-    vault = "sesscred_vault:VaultSource"
+    [project.entry-points."sesscred.stores"]
+    vault = "sesscred_vault:VaultStore"
 
-The entry-point name (``vault``) is the type name. ``[source.vault]``
+The entry-point name (``vault``) is the type name. ``[store.vault]``
 holds the settings of the instance ``vault``, checked against
-:attr:`Source.SETTINGS`, and ``vault = ...`` in a ``[[credential]]``
-block holds a per-domain lookup, checked by :meth:`Source.check_lookup`.
+:attr:`Store.SETTINGS`, and ``vault = ...`` in a ``[[credential]]``
+block holds a per-domain lookup, checked by :meth:`Store.check_lookup`.
 For example::
 
     from sesscred.schema import Setting, nonempty_string
-    from sesscred.sources import Found, Reader, SourceUnavailable
+    from sesscred.stores import Found, Reader, StoreUnavailable
 
-    class VaultSource(Reader):
+    class VaultStore(Reader):
         SETTINGS = {"address": Setting(nonempty_string, None, "Server.")}
 
         @classmethod
@@ -53,17 +53,17 @@ For example::
 
 Contract for :meth:`Reader.find`:
 
-- return ``None`` when the source has nothing for the request;
-- raise :class:`~sesscred.errors.SourceUnavailable` when it cannot
+- return ``None`` when the store has nothing for the request;
+- raise :class:`~sesscred.errors.StoreUnavailable` when it cannot
   be used now (not running, locked); sesscred logs the message and
-  asks the next source;
+  asks the next store;
 - never print, never ask on the terminal, never log secrets;
-- a source may show its *own* dialogs (KeePassXC's approval, say), and
+- a store may show its *own* dialogs (KeePassXC's approval, say), and
   should give up after ``context.timeout`` seconds.
 
 Any other exception is treated as unavailability and logged without its
 message, in case it contains secrets. A class written for sesscred 0.1
-(derived from :class:`Source` with a ``find`` method) is still accepted
+(derived from :class:`Store` with a ``find`` method) is still accepted
 as a reader. Status of this interface: provisional during 0.x.
 """
 
@@ -74,7 +74,7 @@ from dataclasses import dataclass, field
 from importlib import metadata
 from typing import Any, Callable, ClassVar, Dict, Optional, Tuple
 
-from ..errors import SourceUnavailable
+from ..errors import StoreUnavailable
 from ..prompt import CHOICE, INFO, TEXT, Field
 from ..schema import Setting
 
@@ -86,9 +86,9 @@ __all__ = [
     "INFO",
     "Reader",
     "Saved",
-    "Source",
-    "SourceContext",
-    "SourceUnavailable",
+    "Store",
+    "StoreContext",
+    "StoreUnavailable",
     "TEXT",
     "Writer",
     "capabilities",
@@ -97,22 +97,25 @@ __all__ = [
     "unregister",
 ]
 
-#: Entry-point group of source plug-ins.
-GROUP = "sesscred.sources"
-#: Built-in sources, used even when the entry points are not installed
+#: Entry-point group of store plug-ins.
+GROUP = "sesscred.stores"
+#: Its old name (before 0.6), still read.
+OLD_GROUP = "sesscred.sources"
+#: Built-in stores, used even when the entry points are not installed
 #: (running from a source tree).
 BUILTIN = {
-    "keepassxc": "sesscred.sources.keepassxc:KeePassXCSource",
-    "secretservice": "sesscred.sources.secretservice:SecretServiceSource",
+    "keepassxc": "sesscred.stores.keepassxc:KeePassXCStore",
+    "secretservice": "sesscred.stores.secretservice:SecretServiceStore",
+    "command": "sesscred.stores.command:CommandStore",
 }
 
-#: Names a source may not take, since they are keys of ``[[credential]]``.
+#: Names a store may not take, since they are keys of ``[[credential]]``.
 RESERVED = {
     "domain", "user", "cache", "confirm", "trusted", "blocked", "input",
-    "sources", "save",
+    "stores", "sources", "save",
 }  # fmt: skip
 
-#: Key of ``[source.NAME]`` naming the instance's type; no source type
+#: Key of ``[store.NAME]`` naming the instance's type; no store type
 #: may use it as a setting.
 TYPE_KEY = "type"
 
@@ -121,7 +124,7 @@ log = logging.getLogger("sesscred")
 
 @dataclass(frozen=True)
 class Found:
-    """A credential found by a source.
+    """A credential found by a store.
 
     The password is left out of ``repr()``.
     """
@@ -130,7 +133,7 @@ class Found:
     user: str
     #: The secret.
     password: str = field(repr=False)
-    #: A label for the source's entry (shown in dialogs and ``list``),
+    #: A label for the store's entry (shown in dialogs and ``list``),
     #: or None. Must not contain secrets.
     entry: Optional[str] = None
     #: An opaque, non-secret handle of the item (a D-Bus object path, a
@@ -149,16 +152,16 @@ class Saved:
     entry: Optional[str] = None
 
 
-class Conflict(SourceUnavailable):
+class Conflict(StoreUnavailable):
     """The store already has a different item, not created by sesscred,
     for the credential; a :class:`Writer` never overwrites it."""
 
 
 @dataclass
-class SourceContext:
-    """What sesscred gives a source when creating it."""
+class StoreContext:
+    """What sesscred gives a store when creating it."""
 
-    #: Seconds the source may wait for its own user interface.
+    #: Seconds the store may wait for its own user interface.
     timeout: int
     #: Returns a private persistent directory (``pathlib.Path``), for
     #: data such as pairing keys. Created on first call. Each instance
@@ -167,24 +170,24 @@ class SourceContext:
     state_dir: Callable[[], Any]
     #: Returns the private runtime directory, for lock files.
     runtime_dir: Callable[[], Any]
-    #: The instance name (the ``NAME`` of ``[source.NAME]``).
+    #: The instance name (the ``NAME`` of ``[store.NAME]``).
     name: str = ""
 
 
-class Source(abc.ABC):
-    """Base class of password sources: what every source has.
+class Store(abc.ABC):
+    """Base class of password stores: what every store has.
 
-    A usable source also derives from :class:`Reader`, :class:`Writer`
-    or both. sesscred creates a source only when a request needs it,
+    A usable store also derives from :class:`Reader`, :class:`Writer`
+    or both. sesscred creates a store only when a request needs it,
     uses it for at most one query, then calls :meth:`close`.
 
     Args:
-        settings: The checked ``[source.NAME]`` table, with defaults.
-        context: A :class:`SourceContext`.
+        settings: The checked ``[store.NAME]`` table, with defaults.
+        context: A :class:`StoreContext`.
 
     Attributes:
         settings (dict): The ``settings`` argument.
-        context (SourceContext): The ``context`` argument.
+        context (StoreContext): The ``context`` argument.
     """
 
     #: Type name; set from the entry-point name.
@@ -193,9 +196,29 @@ class Source(abc.ABC):
     #: (set by sesscred also when a subclass does not call this
     #: ``__init__``).
     name: ClassVar[str] = ""
-    #: Schema of the ``[source.NAME]`` table
+    #: Schema of the ``[store.NAME]`` table
     #: (key to :class:`~sesscred.schema.Setting`).
     SETTINGS: ClassVar[Dict[str, Setting]] = {}
+    #: True for a type that works only as a configured instance (it has
+    #: required settings): no instance of its own name exists without a
+    #: ``[store.NAME]`` table.
+    NEEDS_TABLE: ClassVar[bool] = False
+
+    @classmethod
+    def check_settings(cls, settings):
+        """Check the settings of an instance as a whole, after each was
+        checked by :attr:`SETTINGS`. The default accepts anything.
+
+        Raises:
+            ValueError: With a message for the user.
+        """
+
+    @classmethod
+    def writable(cls, settings):
+        """True if an instance with these settings can store credentials
+        (for a :class:`~sesscred.stores.Writer` whose writing needs a
+        setting)."""
+        return True
 
     @classmethod
     def check_lookup(cls, value):
@@ -213,7 +236,7 @@ class Source(abc.ABC):
         Raises:
             ValueError: With a message for the user.
         """
-        raise ValueError(f"the {cls.type or cls.name} source takes no lookup")
+        raise ValueError(f"the {cls.type or cls.name} store takes no lookup")
 
     def __init__(self, settings, context):
         self.settings = settings
@@ -225,8 +248,8 @@ class Source(abc.ABC):
         """Release connections. Called once after the query."""
 
 
-class Reader(Source):
-    """A source that can look credentials up."""
+class Reader(Store):
+    """A store that can look credentials up."""
 
     @abc.abstractmethod
     def find(self, domain, user, lookup) -> Optional[Found]:
@@ -236,20 +259,20 @@ class Reader(Source):
             domain: The requested domain.
             user: The requested user (or the block's ``user``), or None
                 when the caller did not name one.
-            lookup: The value returned by :meth:`~Source.check_lookup`
+            lookup: The value returned by :meth:`~Store.check_lookup`
                 for the matching block, or None.
 
         Returns:
-            Found or None: The credential, or None if this source has
+            Found or None: The credential, or None if this store has
             none for the request.
 
         Raises:
-            SourceUnavailable: The source cannot be used now.
+            StoreUnavailable: The store cannot be used now.
         """
 
 
-class Writer(Source):
-    """A source that can store credentials.
+class Writer(Store):
+    """A store that can save credentials.
 
     sesscred calls these methods only after the user said yes, in a
     sesscred dialog of the same query, to storing the credential here:
@@ -263,13 +286,13 @@ class Writer(Source):
         Everything that matters for the new item (a label, a group),
         as :class:`~sesscred.prompt.Field` objects; the password is
         never one of them. May contact the store (to list its groups)
-        and raise :class:`~sesscred.errors.SourceUnavailable`. The
+        and raise :class:`~sesscred.errors.StoreUnavailable`. The
         default asks nothing.
 
         Args:
             domain: The requested domain.
             user: The user just typed (may be empty).
-            lookup: The block's lookup for this source, or None.
+            lookup: The block's lookup for this store, or None.
 
         Returns:
             list: Fields; their values reach :meth:`save` as ``values``.
@@ -287,13 +310,13 @@ class Writer(Source):
             domain: The requested domain.
             user: The user (may be empty).
             password: The secret.
-            lookup: The block's lookup for this source, or None.
+            lookup: The block's lookup for this store, or None.
             values: The save form's answers, by field key.
 
         Raises:
             Conflict: A different item, not created by sesscred, holds
                 the credential; it is left alone.
-            SourceUnavailable: The source cannot be used now.
+            StoreUnavailable: The store cannot be used now.
         """
 
     @abc.abstractmethod
@@ -305,52 +328,60 @@ class Writer(Source):
             domain: The requested domain.
             user: The user.
             password: The new secret.
-            lookup: The block's lookup for this source, or None.
+            lookup: The block's lookup for this store, or None.
 
         Raises:
             Conflict: The item no longer describes (``domain``, ``user``).
-            SourceUnavailable: The source cannot be used now.
+            StoreUnavailable: The store cannot be used now.
         """
 
     def delete(self, ref) -> bool:
         """Delete an item sesscred created. By default: not supported.
 
         Raises:
-            SourceUnavailable: Always, unless overridden.
+            StoreUnavailable: Always, unless overridden.
         """
-        raise SourceUnavailable(f"{self.name} cannot delete")
+        raise StoreUnavailable(f"{self.name} cannot delete")
 
 
 def _legacy_reader(cls):
-    """True for a sesscred 0.1 source: a :class:`Source` with ``find``
+    """True for a sesscred 0.1 store: a :class:`Store` with ``find``
     that does not derive from :class:`Reader`."""
     return not issubclass(cls, Reader) and callable(getattr(cls, "find", None))
 
 
-def capabilities(cls) -> Tuple[str, ...]:
-    """Return what a source class can do: ``"read"`` and/or ``"write"``."""
+def capabilities(cls, settings=None) -> Tuple[str, ...]:
+    """Return what a store class can do: ``"read"`` and/or ``"write"``.
+
+    Args:
+        cls: The store class.
+        settings: An instance's settings; with them, ``"write"`` also
+            needs :meth:`Store.writable`.
+    """
     caps = []
     if issubclass(cls, Reader) or _legacy_reader(cls):
         caps.append("read")
-    if issubclass(cls, Writer):
+    if issubclass(cls, Writer) and (
+        settings is None or cls.writable(settings)
+    ):
         caps.append("write")
     return tuple(caps)
 
 
 def notes(cls) -> Tuple[str, ...]:
-    """Return remarks about a usable source class, for ``config check``."""
+    """Return remarks about a usable store class, for ``config check``."""
     if _legacy_reader(cls):
         return (
-            "derives from Source with find(): accepted as a reader; "
-            "derive from sesscred.sources.Reader instead",
+            "derives from Store with find(): accepted as a reader; "
+            "derive from sesscred.stores.Reader instead",
         )
     return ()
 
 
 def _check_class(cls, target):
-    """Raise TypeError unless ``cls`` is a usable source class."""
-    if not (isinstance(cls, type) and issubclass(cls, Source)):
-        raise TypeError(f"{target} is not a Source subclass")
+    """Raise TypeError unless ``cls`` is a usable store class."""
+    if not (isinstance(cls, type) and issubclass(cls, Store)):
+        raise TypeError(f"{target} is not a Store subclass")
     if not capabilities(cls):
         raise TypeError(f"{target} can neither read nor write")
     if TYPE_KEY in cls.SETTINGS:
@@ -359,7 +390,7 @@ def _check_class(cls, target):
 
 @dataclass
 class Registered:
-    """A registry entry: an installed source type or why it cannot load."""
+    """A registry entry: an installed store type or why it cannot load."""
 
     #: Type name.
     name: str
@@ -388,12 +419,13 @@ _registry: Optional[Dict[str, Registered]] = None
 
 
 def registry(reload=False):
-    """Return the installed source types.
+    """Return the installed store types.
 
-    On first use, reads the ``sesscred.sources`` entry points, adds
-    :data:`BUILTIN`, and imports each class. A plug-in that fails to
-    import, is not a usable source, or uses a :data:`RESERVED` name is
-    kept with an ``error`` so ``config check`` can explain it.
+    On first use, reads the ``sesscred.stores`` entry points (and those
+    of the old group, ``sesscred.sources``), adds :data:`BUILTIN`, and
+    imports each class. A plug-in that fails to import, is not a usable
+    store, or uses a :data:`RESERVED` name is kept with an ``error`` so
+    ``config check`` can explain it.
 
     Args:
         reload: Read the entry points again.
@@ -405,13 +437,18 @@ def registry(reload=False):
     if _registry is not None and not reload:
         return _registry
     found = {}
-    try:
-        for ep in metadata.entry_points(group=GROUP):
-            found.setdefault(ep.name, Registered(ep.name, ep.value))
-    except Exception as e:  # broken metadata must not stop sesscred
-        log.debug("cannot read entry points: %s", e)
+
+    def add(group):
+        try:
+            for ep in metadata.entry_points(group=group):
+                found.setdefault(ep.name, Registered(ep.name, ep.value))
+        except Exception as e:  # broken metadata must not stop sesscred
+            log.debug("cannot read entry points: %s", e)
+
+    add(GROUP)
     for name, target in BUILTIN.items():
         found.setdefault(name, Registered(name, target))
+    add(OLD_GROUP)
     for reg in found.values():
         if reg.name in RESERVED:
             reg.error = f'"{reg.name}" is a reserved name'
@@ -428,7 +465,7 @@ def registry(reload=False):
 
 
 def register(name, cls):
-    """Register a source type without an entry point.
+    """Register a store type without an entry point.
 
     For tests and for programs embedding sesscred. Replaces a type of
     the same name.
@@ -436,12 +473,12 @@ def register(name, cls):
     Args:
         name: Type name in the configuration.
         cls: A :class:`Reader` and/or :class:`Writer` subclass; its
-            :attr:`Source.type` is set.
+            :attr:`Store.type` is set.
 
     Raises:
         ValueError: ``name`` is :data:`RESERVED` (a key of
             ``[[credential]]`` blocks).
-        TypeError: ``cls`` is not a usable source class.
+        TypeError: ``cls`` is not a usable store class.
     """
     if name in RESERVED:
         raise ValueError(f'"{name}" is a reserved name')

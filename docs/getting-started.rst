@@ -120,7 +120,7 @@ Troubleshooting
 ---------------
 
 ``-v`` explains each step on standard error: which block matched,
-whether the cache had it, which sources were tried and why they were
+whether the cache had it, which stores were tried and why they were
 skipped, and every policy decision. Secrets are never shown. For the
 askpass helper, set ``SESSCRED_VERBOSE=1``.
 

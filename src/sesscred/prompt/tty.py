@@ -14,7 +14,7 @@ import select
 import termios
 import time
 
-from . import CHOICE, Answer, Prompter
+from . import CHOICE, EXTRA, MORE, NO, YES, Answer, Prompter
 from ..values import display
 
 #: The controlling terminal device.
@@ -120,6 +120,7 @@ class TtyPrompter(Prompter):
     """
 
     name = "tty"
+    has_more = True
 
     @classmethod
     def usable(cls):
@@ -137,7 +138,8 @@ class TtyPrompter(Prompter):
         term.write("\n" + "\n".join([f"[{req.title}]"] + req.lines()) + "\n")
 
     def ask_credentials(self, req):
-        """Ask ``User:`` (unless fixed) and ``Password:`` (no echo)."""
+        """Ask ``User:`` (unless fixed) and ``Password:`` (no echo);
+        then, if offered, whether to allow it for this session."""
         term = _open(req)
         if term is None:
             return None
@@ -149,7 +151,17 @@ class TtyPrompter(Prompter):
                 user = term.readline(echo=True).strip()
             term.write("Password: ")
             password = term.readline(echo=False)
-            return Answer(user, password)
+            session = False
+            if req.offer_session:
+                term.flush_input()  # a pasted line must not answer
+                term.write("Allow this requester for the session? [y/N] ")
+                try:
+                    reply = term.readline(echo=True).strip().lower()
+                except Cancelled:  # unanswered: once; Ctrl-C cancels
+                    term.say("\n")
+                    reply = ""
+                session = reply in ("y", "yes")
+            return Answer(user, password, session)
         except _FAILED:
             term.say("\nCancelled.\n")
             return None
@@ -158,18 +170,35 @@ class TtyPrompter(Prompter):
 
     def confirm(self, req):
         """Ask ``Allow? [y/N]`` after discarding pending input."""
+        return self.choose(req) == YES
+
+    def choose(self, req, extra=None, more=None):
+        """Ask ``Allow? [y/N]``, with ``s`` for the extra answer and
+        ``m`` for ``more``; pending input is discarded first."""
         term = _open(req)
         if term is None:
-            return False
+            return NO
         try:
             self._header(term, req)
             term.flush_input()  # earlier keystrokes must not answer
-            term.write(f"{display(req.accept, 40)}? [y/N] ")
+            accept = display(req.accept, 40)
+            keys = "y"
+            for key, label in (("s", extra), ("m", more)):
+                if label:
+                    term.write(f"({key}: {display(label, 60)})\n")
+                    keys += "/" + key
+            term.write(f"{accept}? [{keys}/N] ")
             answer = term.readline(echo=True).strip().lower()
-            return answer in ("y", "yes")
+            if answer in ("y", "yes"):
+                return YES
+            if extra and answer == "s":
+                return EXTRA
+            if more and answer == "m":
+                return MORE
+            return NO
         except _FAILED:
             term.say("\nDenied.\n")
-            return False
+            return NO
         finally:
             term.close()
 

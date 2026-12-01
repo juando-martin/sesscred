@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
-"""Declarative settings schema shared by the configuration and sources.
+"""Declarative settings schema shared by the configuration and stores.
 
 A *schema* is a mapping from a key to a :class:`Setting`. The
 configuration (:mod:`sesscred.config`) describes every table with one,
-and password-source plug-ins describe their ``[source.NAME]`` table the
-same way (:attr:`sesscred.sources.Source.SETTINGS`), so that
+and password-store plug-ins describe their ``[store.NAME]`` table the
+same way (:attr:`sesscred.stores.Store.SETTINGS`), so that
 ``sesscred config check`` validates plug-in settings too.
 
 A *check function* takes the value read from TOML and returns it

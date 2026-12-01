@@ -23,7 +23,9 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def env(write_config, isolated_env):
-    cfg = write_config('[prompt]\nui = ["tty"]\ntimeout = 10\n')
+    cfg = write_config(
+        '[defaults]\nconfirm = false\n[prompt]\nui = ["tty"]\ntimeout = 10\n'
+    )
     e = dict(os.environ, SESSCRED_CONFIG=str(cfg), PATH=f"{BIN}:/usr/bin:/bin")
     e["SESSCRED_TEST_NAME"] = isolated_env.name  # unique cache per test
     return e
@@ -63,9 +65,9 @@ def test_version_and_usage(env):
 
 
 def test_bad_config_exit_2(env, write_config):
-    bad = write_config("[defaults]\nconfrim = true\n", "bad.toml")
+    bad = write_config("[defaults]\ncahce = true\n", "bad.toml")
     r = run(env, "-c", str(bad), "config", "check")
-    assert r.returncode == 2 and 'did you mean "confirm"' in r.stderr
+    assert r.returncode == 2 and 'did you mean "cache"' in r.stderr
 
 
 def test_not_found_without_input(env):
@@ -76,8 +78,7 @@ def test_not_found_without_input(env):
 def test_typed_then_cached_list_forget(env, tmp_path):
     out = tmp_path / "out"
     child = spawn(env, sh(env, "get", "host.example", "alice", out=out))
-    child.expect("Password of alice for host.example")
-    child.expect("Requested by:")
+    child.expect("password of alice for host.example")
     child.expect("Password: ")
     child.sendline("s3cret")
     child.expect(pexpect.EOF)
@@ -115,15 +116,15 @@ def test_confirmation_on_cache_hit(env, write_config, tmp_path):
     child.expect(pexpect.EOF)
 
     child = spawn(env, sh(env, "get", "h3", "alice", out=tmp_path / "o"))
-    child.expect("Allow access to the password of alice for h3")
-    child.expect(r"Allow\? \[y/N\] ")
+    child.expect("wants the password of alice for h3")
+    child.expect(r"Allow\? \[y(/[sm])*/N\] ")
     child.sendline("")
     child.expect(pexpect.EOF)
     child.close()
     assert child.exitstatus == 1
 
     child = spawn(env, sh(env, "get", "h3", "alice", out=tmp_path / "o"))
-    child.expect(r"Allow\? \[y/N\] ")
+    child.expect(r"Allow\? \[y(/[sm])*/N\] ")
     child.sendline("y")
     child.expect(pexpect.EOF)
     child.close()
@@ -142,17 +143,17 @@ def test_askpass_ssh_and_retry(env, tmp_path):
     # The helper takes no options: select the test cache via the config.
     cfg = tmp_path / "ap.toml"
     cfg.write_text(
-        '[prompt]\nui = ["tty"]\ntimeout = 10\n'
+        '[defaults]\nconfirm = false\n[prompt]\nui = ["tty"]\ntimeout = 10\n'
         f'[session]\nname = "{name.split()[1]}"\n'
     )
     cfg.chmod(0o600)
     env["SESSCRED_CONFIG"] = str(cfg)
     child = spawn(env, script)
-    child.expect("Password of alice for nas\\[ssh\\]")
+    child.expect("password of alice for nas\\[ssh\\]")
     child.expect("Password: ")
     child.sendline("first")
     # Same parent asks again: the first password was wrong.
-    child.expect("Password of alice for nas\\[ssh\\]")
+    child.expect("password of alice for nas\\[ssh\\]")
     child.expect("Password: ")
     child.sendline("second")
     child.expect(pexpect.EOF)
@@ -177,13 +178,13 @@ def test_askpass_refusal_is_not_a_retry(env, write_config, tmp_path):
     prompt = shlex.quote("alice@nas's password: ")
     child = spawn(env, f"{ASKPASS} {prompt} > {tmp_path}/a1; "
                        f"{ASKPASS} {prompt} > {tmp_path}/a2")  # fmt: skip
-    child.expect("Allow access to the password of alice for nas\\[ssh\\]")
-    child.expect(r"Allow\? \[y/N\] ")
+    child.expect("wants the password of alice for nas\\[ssh\\]")
+    child.expect(r"Allow\? \[y(/[sm])*/N\] ")
     child.sendline("n")
     # ssh asks again after the refusal: still a confirmation, and the
     # cached password is kept.
-    child.expect("Allow access to the password of alice for nas\\[ssh\\]")
-    child.expect(r"Allow\? \[y/N\] ")
+    child.expect("wants the password of alice for nas\\[ssh\\]")
+    child.expect(r"Allow\? \[y(/[sm])*/N\] ")
     child.sendline("y")
     child.expect(pexpect.EOF)
     assert (tmp_path / "a1").read_text() == ""
@@ -284,7 +285,7 @@ def test_askpass_refused_confirmation_exits_1(env):
     e = dict(env, SSH_ASKPASS_PROMPT="confirm")
     child = pexpect.spawn(ASKPASS, ["Allow use of key?"], env=e,
                           encoding="utf-8", timeout=15)  # fmt: skip
-    child.expect(r"Allow\? \[y/N\] ")
+    child.expect(r"Allow\? \[y(/[sm])*/N\] ")
     child.sendline("n")
     child.expect(pexpect.EOF)
     child.close()
@@ -317,7 +318,7 @@ def test_terminated_dialog_is_cleaned_up(env, tmp_path):
 def test_save_needs_a_cached_credential(env):
     r = run(env, "save", "nothing.here", "--to", "secretservice")
     assert r.returncode == 1 and "not in the cache" in r.stderr
-    r = run(env, "save", "nothing.here")  # nothing configured: any source
+    r = run(env, "save", "nothing.here")  # nothing configured: any store
     assert r.returncode == 1 and "not in the cache" in r.stderr
 
 
@@ -339,7 +340,12 @@ def test_list_marks_updatable_entries(env, write_config):
     ]:
         entry = make_entry(domain, "alice", "pw", source, "label")
         cache.put(dataclasses.replace(entry, ref=ref))
+    entry = make_entry("d.example.com", "alice", "pw", "prompt")
+    cache.put(dataclasses.replace(entry, allowed=("ab" * 32, "cd" * 32)))
     out = run(env, "list").stdout.splitlines()
     marked = [line.split()[0] for line in out if "(updatable)" in line]
     assert marked == ["a.example.com"]
+    assert any("d.example.com" in line
+               and "(allowed for 2 requesters this session)" in line
+               for line in out)  # fmt: skip
     assert "uuid-1" not in "\n".join(out)  # the handle is never shown

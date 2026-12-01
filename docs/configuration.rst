@@ -26,7 +26,7 @@ How a request is resolved
 2. Each policy setting comes from that block if it sets it, else from
    ``[defaults]``, else from the default below. Lists are replaced, not
    merged.
-3. Source lookups (``keepassxc = ...``) come only from the block.
+3. Store lookups (``keepassxc = ...``) come only from the block.
 
 ``sesscred config explain DOMAIN [USER]`` shows the result, with the
 origin of every value.
@@ -42,21 +42,30 @@ Policy: ``[defaults]`` and ``[[credential]]``
 .. sesscred-config:: policy
 
 A ``[[credential]]`` block also has ``domain`` (a pattern or a list of
-patterns, required), an optional ``user``, and one lookup per source,
+patterns, required), an optional ``user``, and one lookup per store,
 such as ``keepassxc = ...``.
 
 Releasing a credential to the program asking for it:
 
-1. a requester listed in ``blocked`` is refused, without asking;
-2. a credential you just typed is released (the dialog showed who was
-   asking);
-3. with ``confirm = true``, a requester not listed in ``trusted`` needs
-   an explicit "yes". "No", closing the dialog, a timeout, or having no
-   way to show a dialog all refuse;
-4. otherwise it is released.
+1. a requester listed in ``blocked``, or whose ``deny`` is ``final``, is
+   refused, without asking;
+2. a requester listed in ``trusted`` gets it without asking;
+3. of the requesters with permissions on it, the one with the highest
+   ``priority`` decides (see :ref:`permissions`);
+4. otherwise ``otherwise`` decides: ``"ask"`` unless you change it.
 
-A refusal ends the query: sesscred never falls back to another source
-or to the password dialog. Confirmation applies to cached credentials
+To *ask* needs an explicit "yes". "No", closing the dialog, a timeout, or
+having no way to show a dialog all refuse. When you type the credential,
+the dialog where you type it is the question. ``confirm = true`` and
+``confirm = false`` are the old names of ``otherwise = "ask"`` and
+``"allow"``.
+
+With sudo, every different command counts as a different requester, so
+you may prefer ``otherwise = "allow"`` in a block, or a requester with
+``allow``, for what you use all the time.
+
+A refusal ends the query: sesscred never falls back to another store
+or to the password dialog. All of this applies to cached credentials
 too.
 
 Requesters: ``[requester.NAME]``
@@ -65,8 +74,8 @@ Requesters: ``[requester.NAME]``
 .. sesscred-config:: requester
 
 A requester definition names the processes that asked for a
-credential, so that ``trusted`` and ``blocked`` can refer to them and
-dialogs can show a label::
+credential, so that it can have permissions, ``trusted`` and
+``blocked`` can refer to it and dialogs can show a label::
 
    [requester.mount-nas]
    label = "NAS mount script"
@@ -87,6 +96,60 @@ script, subshells, and wrappers (``env``, ``nice``, ``ionice``,
 ``xargs``, ``chrt``, ``taskset``). The top-level ``wrappers`` list adds
 more. ``sesscred requester`` shows the result from wherever it is run.
 
+Requester files
+~~~~~~~~~~~~~~~
+
+Requester definitions can also be in separate files, in
+``~/.config/sesscred/requesters.d``. Every ``*.toml`` file there may hold
+``[requester.NAME]`` tables and nothing else; a name may be defined only
+once in all the files::
+
+   mkdir -m 700 ~/.config/sesscred/requesters.d
+   # then write, for example, requesters.d/nas.toml
+
+The directory and its files must be yours and not writable by group or
+others. A file with any problem stops sesscred, as the main file does:
+leaving it out could lose a ``deny``. Files starting with ``.`` are
+ignored. ``sesscred config check`` lists the files in use.
+
+A file given with ``-c`` or ``$SESSCRED_CONFIG``, other than the default
+one, does not use that directory unless it names one with the top-level
+``requester_dir = "PATH"`` (relative to the file), which must be before
+any ``[table]``.
+
+.. _permissions:
+
+Permissions
+~~~~~~~~~~~
+
+``deny``, ``ask`` and ``allow`` list what a requester may have: domain
+patterns, or ``{ domain = "PATTERN", user = "USER" }``::
+
+   [requester.my-scripts]
+   chain = ["/home/alice/bin/*", "..."]
+   deny = ["*"]
+
+   [requester.mount-nas]
+   chain = ["/home/alice/bin/mount-nas.sh", "sudo"]
+   priority = 60
+   allow = ["myhost[sudo]", { domain = "nas", user = "alice" }]
+
+When several requesters match, the highest ``priority`` decides; on a
+tie, or within one requester, the strictest. The order in the file does
+not matter. A requester without these lists, only a label say, changes
+nothing. ``final = true`` makes its ``deny`` hold against any priority.
+
+.. warning::
+
+   ``trusted`` is checked before priorities, so a trusted requester gets
+   the credential even if another matching one denies it at priority
+   100. Only ``blocked`` and a ``final`` deny beat it. Check your
+   ``trusted`` lists before relying on a ``deny``.
+
+``sesscred requester show DOMAIN [USER]`` tells the permission of the
+place it is run from and why; ``sesscred config explain DOMAIN`` lists
+the requesters with permissions on it.
+
 Requester identification is a safety check against mistakes, not
 protection from programs running as you: such programs can forge their
 command line.
@@ -101,7 +164,7 @@ Cache: ``[session]``
 
 .. sesscred-config:: session
 
-KeePassXC: ``[source.keepassxc]``
+KeePassXC: ``[store.keepassxc]``
 ---------------------------------
 
 .. sesscred-config:: keepassxc
@@ -138,17 +201,17 @@ a host name (``myhost[sudo]``), give the same URL in a
 ``keepassxc = "URL"`` lookup. An existing entry with the same URL and
 user but another password is never overwritten.
 
-Desktop keyring: ``[source.secretservice]``
+Desktop keyring: ``[store.secretservice]``
 -------------------------------------------
 
 Reads the desktop keyring through the Secret Service D-Bus API:
 gnome-keyring, KeePassXC with *Secret Service Integration* enabled,
 KWallet 6, or whichever service owns ``org.freedesktop.secrets``.
 Needs the ``secretservice`` extra (secretstorage). Add it to
-``sources`` to use it::
+``stores`` to use it::
 
    [defaults]
-   sources = ["keepassxc", "secretservice"]
+   stores = ["keepassxc", "secretservice"]
 
 .. sesscred-config:: secretservice
 
@@ -180,30 +243,189 @@ item without a login serves any user when none has it), preferring
 unlocked and recently changed items. A locked collection is unlocked
 with the keyring's own dialog when ``unlock`` is true; if that dialog is
 not answered within ``timeout``, sesscred stops waiting and asks the
-next source, leaving the dialog open.
+next store, leaving the dialog open.
 
 The keyring has no access control of its own: once it is unlocked, any
-program running as you can read all of it. ``confirm`` only covers what
+program running as you can read all of it. Permissions only cover what
 programs get *through* sesscred.
+
+Password-manager commands: ``type = "command"``
+-----------------------------------------------
+
+A store of type ``command`` runs a password manager's command-line
+tool: ``pass``, ``gopass``, ``rbw`` (Bitwarden), ``op`` (1Password) and
+the like. Each tool is a ``[store.NAME]`` table of its own::
+
+   [store.pass]
+   type = "command"
+   get  = ["pass", "show", "{lookup}"]
+   save = ["pass", "insert", "-m", "-f", "{lookup}"]
+   not_found = { exit = [1], message = "is not in the password store" }
+
+   [[credential]]
+   domain = "myhost[sudo]"
+   stores = ["pass"]
+   save = ["pass"]
+   pass = "system/sudo"          # the entry: {lookup}
+
+.. sesscred-config:: command
+
+``{domain}``, ``{user}`` and ``{lookup}`` are replaced inside the
+arguments (``{lookup}`` is the block's ``NAME = "..."``, else the
+domain); an argument that is just ``{user}`` is left out when there is
+no user, and ``{{``/``}}`` are literal braces. The command runs without
+a shell, and a value that would make an argument start with ``-`` is
+refused. With ``format = "lines"`` (the ``pass`` layout) the first line
+is the password and a ``login:``, ``user:`` or ``username:`` line the
+user; with ``format = "json"`` the values are read at the dotted paths
+``json_password`` and ``json_user``::
+
+   [store.bw]
+   type = "command"
+   get = ["rbw", "get", "--raw", "{domain}", "{user}"]
+   format = "json"
+   json_password = "data.password"
+   json_user = "data.username"
+
+   [store.op]
+   type = "command"
+   get = ["op", "read", "op://Private/{lookup}/password"]
+
+The tool's exit status 0 means found. ``not_found`` says what "no such
+entry" looks like: exit codes (``not_found = [1]``, the default), or
+exit codes *and* a text the tool prints on its error output
+(``not_found = { exit = [1], message = "..." }``, matched ignoring
+case). Anything else, or ``timeout``, means the tool cannot be used now
+and the next store is asked. Many tools exit with 1 for every error,
+a locked vault as well as a missing entry, so give the message when you
+can; see what your tool prints with, for example, ``pass show
+no/such/entry``. Passwords only travel through the tool's standard input
+and output; its error output is read only for this match, never logged.
+
+With ``save``, the store can save what you type (see below): the form
+asks for the entry name, the password goes to the command's standard
+input, and an entry that already holds another password is never
+overwritten. sesscred checks that by reading the entry first, so
+``save`` requires the ``message`` form of ``not_found``: a save never
+relies on an exit code that might mean "locked". Tools do not protect
+the entry themselves: ``pass insert`` overwrites without asking when its
+input is not a terminal, with or without ``-f``.
+
+Allow for this session
+----------------------
+
+When sesscred has to ask, the confirmation dialog offers three answers:
+*Deny* (the default), *Allow*, and **Allow for this session**. The last
+one also remembers the program that asked: the same program, with the
+same arguments, gets that credential without asking again until it
+leaves the cache (you log out, ``sesscred forget``, a wrong password,
+or its ``cache`` time). "The same program" is judged from the processes
+in the request's *scope*: those in the same terminal (any terminal
+window); without a terminal, those below your window or session manager.
+A program started from a terminal and the same one started from a
+launcher are asked separately.
+
+The scope stops below the first program in a built-in list of session
+and window managers installed under ``/usr`` (``/usr/*-session``,
+``/usr/*/gnome-shell``, ``/usr/*/openbox``...), or ``systemd --user``.
+Add yours if it isn't recognised, as a full path, where ``*`` matches
+any text, or as a name; ``sesscred requester`` shows where the scope
+ends::
+
+   scope_limits = ["/usr/bin/mywm", "/opt/desktop/*-session"]
+
+Put it at the top of the file, before any ``[table]``. Don't list
+programs that run others on your behalf, such as shells, ``sudo`` or
+your scripts: what is above them would no longer tell requesters apart.
+
+The dialog where you type a password offers the same choice, except with
+kdialog. A deny always wins, and saving always asks. ``allow_session =
+false`` in a block removes the choice for that credential;
+``sesscred list`` shows how many programs an entry is allowed for.
+
+What dialogs show
+-----------------
+
+Dialogs are short: who wants the password, what for, and who started
+that program::
+
+   NAS mount script wants the password of alice for myhost[sudo]
+   to run: mount /mnt/nas
+   started by: the script ~/bin/nightly.sh
+
+*More…* asks the same question showing the rest: where the password comes
+from, the processes, the requesters that match and which one decided.
+kdialog has no room for that button, so it shows everything at once; so
+do the others with ``details = true`` in ``[prompt]``.
+
+Who is the ``label`` of the matching ``[requester.NAME]`` with the
+highest priority; without one, words such as *the script
+~/bin/mount-nas.sh, through sudo (run from a terminal)*. What for is
+chosen by the requester's ``show``:
+
+not set
+   what the nearest process does: the command of ``sudo``, ``su``,
+   ``doas`` or ``pkexec``, where ``ssh`` connects, else its command line;
+``"command of NAME"``
+   what the program NAME, which must be in the ``chain``, does;
+``"label"``
+   nothing besides the label.
+
+If an option of ``sudo`` or the like is not known to sesscred, all its
+arguments are shown. The line *started by* and the mark *(name not
+verified)* are always shown.
+
+Defining a requester from a request you saw
+-------------------------------------------
+
+In a confirmation, press *More…* and then **Save request**: sesscred
+records the request and asks again, so that you can still allow or deny
+it. In a script of yours, ``sesscred requester mark [DOMAIN [USER]]``
+saves the script itself, without a dialog; ``requester define`` then asks
+whether the script asks through ``sudo``, ``ssh`` or the like. Use it
+with kdialog, which has no room for the button.
+
+Which requests are recorded is set in ``[prompt]``::
+
+   [prompt]
+   remember_requests = "saved"    # or "all", every dialog, or "none"
+
+Records include the command lines of the programs in the request's scope
+(see above), and some programs take passwords or tokens there. sesscred
+never records the passwords it handles. Records are only kept in memory
+(nothing is recorded unless ``$XDG_RUNTIME_DIR`` is a tmpfs; it can be
+swapped out), in a file that programs running as you can read. Saved ones
+last until you log out, at most 50. With ``"all"``, the last 20 others are
+used for a day, and erased the next time sesscred shows a dialog or runs
+``requester recent`` or ``define``. ``sesscred requester clear`` erases
+them all; so do those with ``"none"``.
+
+``sesscred requester define`` (in a terminal; needs the ``edit`` extra)
+lists the recorded requests and makes a
+``[requester.NAME]`` from one: you choose which processes count and
+whether their arguments must be the same, it shows what else the
+definition would match, and adds it to your configuration, optionally
+with an ``allow`` for that domain and user or for every domain, after showing the change and asking. Comments are kept.
+``sesscred requester recent`` only lists the requests.
 
 Saving what you type: ``save``
 ------------------------------
 
 With ``save`` in ``[defaults]`` or a block, sesscred offers to keep a
-credential you type in a password source, so the next session finds it
+credential you type in a password store, so the next session finds it
 there::
 
    [defaults]
-   sources = ["keepassxc", "secretservice"]
+   stores = ["keepassxc", "secretservice"]
    save = ["secretservice"]
 
    [[credential]]
    domain = "myhost[sudo]"
    save = []                  # never offer for sudo passwords
 
-With several sources (``save = ["keepassxc", "secretservice"]``), a first
+With several stores (``save = ["keepassxc", "secretservice"]``), a first
 dialog asks where to save, the first one pre-selected. ``save = ["*"]``
-offers every source that can store credentials.
+offers every store that can save credentials.
 
 After you type a credential, a form shows what will be stored,
 pre-filled: for the desktop keyring the label, the user and the
@@ -222,40 +444,44 @@ KeePassXC will give the entry. Nothing is written unless you press
    ``sesscred get`` yourself at a shell prompt, since nothing else will
    show that the password worked.
 
-When a password from a ``save`` source turns out to be wrong (sudo or
+When a password from a ``save`` store turns out to be wrong (sudo or
 ssh ask again, or ``sesscred get --retry``), sesscred asks whether to
 update that same item with the one you type (KeePassXC asks to confirm
 that too, unless *Always allow updating entries* is set in its browser
 settings). ``sesscred save DOMAIN`` stores a cached credential later,
-asking where when no ``save`` source is configured (``--to SOURCE``
+asking where when no ``save`` store is configured (``--to STORE``
 chooses), and ``sesscred list`` shows the saves still waiting. sesscred never overwrites an item created by another
 program with a different password, and never deletes anything.
 
-More source instances: ``[source.NAME]`` with ``type``
+More store instances: ``[store.NAME]`` with ``type``
 -------------------------------------------------------
 
-Every installed source type is also a source of the same name with its
-default settings, so ``sources = ["keepassxc"]`` needs no table. To use
+Every installed store type is also a store of the same name with its
+default settings, so ``stores = ["keepassxc"]`` needs no table. To use
 a type twice with different settings (two KeePassXC sockets, say), give
 another table a ``type``::
 
-   [source.work]
+   [store.work]
    type = "keepassxc"
    socket = "/run/user/1000/work/org.keepassxc.KeePassXC.BrowserServer"
 
    [defaults]
-   sources = ["keepassxc", "work"]
+   stores = ["keepassxc", "work"]
 
    [[credential]]
    domain = "*.intranet.example.com"
    work = "https://intranet.example.com"
 
 The instance takes the settings and lookups of its type, under its own
-name: ``work = ...`` in a block, ``work`` in ``sources``. Its name may
+name: ``work = ...`` in a block, ``work`` in ``stores``. Its name may
 not be one of the ``[[credential]]`` keys, nor the name of another
 installed type. Each instance keeps its own state (the KeePassXC
 association of ``work`` is in ``$XDG_STATE_HOME/sesscred/source/work/``).
-``sesscred config check`` lists every source with its type and whether
+Before 0.6, stores were called *sources*. The settings ``sources`` and
+``[source.NAME]`` still work, and ``sesscred config check`` points them
+out; don't use the old and the new name for the same thing.
+
+``sesscred config check`` lists every store with its type and whether
 it can read or write.
 
 Top level

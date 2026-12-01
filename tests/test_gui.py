@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -70,6 +72,7 @@ def test_confirm_fails_closed(fake, status, expected):  # fmt: skip
     rec = fake((status, ""))
     assert gui.ZenityPrompter().confirm(REQ) is expected
     assert "--default-cancel" in rec.calls[0]
+    assert "--width=720" in rec.calls[0]  # else a few words per line
 
 
 def test_yad_form_trailing_separator(fake):
@@ -343,3 +346,56 @@ def test_no_focus_on_wayland_or_without_xdotool(fake_tools, monkeypatch):
     assert gui.can_focus()
     monkeypatch.setenv("PATH", "/nonexistent")
     assert not gui.can_focus()
+
+
+@pytest.mark.parametrize(
+    "env,name,value",
+    [
+        ({"LC_ALL": "C"}, "LC_ALL", "C.UTF-8"),
+        ({"LC_ALL": "C", "LANG": "en_GB.UTF-8"}, "LC_ALL", "C.UTF-8"),
+        ({}, "LC_CTYPE", "C.UTF-8"),
+        ({"LANG": "C"}, "LC_CTYPE", "C.UTF-8"),
+        ({"LANG": "en_GB.ISO-8859-1"}, "LC_CTYPE", "C.UTF-8"),
+        ({"LC_CTYPE": "POSIX", "LANG": "en_GB.utf8"}, "LC_CTYPE", "C.UTF-8"),
+        ({"LANG": "en_GB.utf8"}, "LC_CTYPE", None),
+        ({"LANG": "ca_ES.UTF-8@valencia"}, "LC_CTYPE", None),
+        ({"LC_ALL": "C.UTF-8", "LANG": "C"}, "LC_CTYPE", None),
+    ],
+)
+def test_tools_get_a_utf8_locale(env, name, value):
+    assert gui.tool_environment(env).get(name) == value
+
+
+def test_tool_text_is_utf8_whatever_the_locale(tmp_path):
+    """Arguments and answers, also when Python's locale is not UTF-8."""
+    tool = tmp_path / "zenity"
+    tool.write_text('#!/bin/sh\nprintf "%s" "$1"\n')
+    tool.chmod(0o755)
+    code = (
+        "import sys; from sesscred.prompt import gui, Request\n"
+        f"gui.ZenityPrompter.program = {str(tool)!r}\n"
+        "out = gui.ZenityPrompter().run(['More\\u2026'], Request('t', 'm'))\n"
+        "assert out == (0, 'More\\u2026'), out\n"
+    )
+    env = dict(os.environ, LC_ALL="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+
+
+def test_yad_text_is_larger_and_has_a_margin(fake):
+    rec = fake(*[(1, "")] * 5)
+    y = gui.YadPrompter()
+    y.ask_credentials(REQ)
+    y.choose(REQ, "S", "M")
+    y.ask_text(REQ)
+    y.show_form(REQ, [])
+    for args in rec.calls:
+        assert "--borders=16" in args
+        text = text_arg(args)
+        assert text.startswith('--text=<span size="large">')
+        assert text.endswith("</span>\n") and text.count("<") == 2
+        # Otherwise long text makes the window too tall for the screen.
+        assert "--fixed" in args and "--width=400" in args
+    long = Request("t", "m", details=tuple("x" * 200 for _ in range(12)))
+    y.choose(long)
+    assert "--width=840" in rec.calls[-1]
+    assert "<span" not in text_arg(rec.calls[-1])

@@ -11,7 +11,7 @@ import time
 
 from nacl.public import Box, PrivateKey, PublicKey
 
-from sesscred.sources.kpxc import increment
+from sesscred.stores.kpxc import increment
 
 
 def b64(data):

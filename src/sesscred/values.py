@@ -277,3 +277,21 @@ def display(text, limit=200):
     if len(out) > limit:
         out = out[: limit - 1] + "…"
     return out
+
+
+def cut(text, limit=100):
+    """Make untrusted text safe to show, and cut it saying how much is
+    missing.
+
+    Args:
+        text: The text.
+        limit: Characters kept.
+
+    Returns:
+        str: The text as :func:`display` makes it, with
+        ``… N more characters`` after ``limit`` ones.
+    """
+    text = display(text, 1 << 30)
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}… {len(text) - limit} more characters"

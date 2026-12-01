@@ -5,7 +5,7 @@
 The file format is described in DESIGN §10 and in the user manual. In
 short: optional ``[session]``, ``[prompt]`` and ``[defaults]`` tables,
 an ordered list of ``[[credential]]`` blocks (the first one matching a
-request wins), ``[requester.NAME]`` definitions and ``[source.NAME]``
+request wins), ``[requester.NAME]`` definitions and ``[store.NAME]``
 settings.
 
 The schemas below (:data:`POLICY`, :data:`SESSION`, :data:`PROMPT`,
@@ -13,23 +13,33 @@ The schemas below (:data:`POLICY`, :data:`SESSION`, :data:`PROMPT`,
 checking, ``sesscred config explain``, ``config example``, the manual's
 configuration reference and the future editor all use them.
 
-Loading reads one file and imports the installed source plug-ins (to
+Loading reads that file and the requester files (see
+:mod:`sesscred.reqfiles`), and imports the installed store plug-ins (to
 check their settings); it has no other side effects.
 """
 
+import errno
 import os
 import re
-import stat
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from . import reqfiles
 from . import schema as S
 from .errors import ConfigError, UsageError
-from .requester import ANY, Definition, Element
+from .requester import (
+    ANY,
+    DEFAULT_PRIORITY,
+    SHOW_COMMAND,
+    SHOW_LABEL,
+    Definition,
+    Element,
+    Target,
+)
 from .schema import Setting, check_table, suggestion
-from .values import Pattern, check_user, format_duration
+from .values import Pattern, check_user, display, format_duration
 
 #: Dialog programs, in the default order of preference.
 UIS = ("zenity", "kdialog", "yad", "tty")
@@ -66,16 +76,16 @@ def check_cache_name(value):
         raise UsageError(f"invalid cache name: {e}") from None
 
 
-#: The ``save`` entry meaning "every source that can store credentials".
+#: The ``save`` entry meaning "every store that can save credentials".
 ANY_WRITER = "*"
 
 #: Policy settings, allowed in ``[defaults]`` and ``[[credential]]``
 #: blocks (DESIGN §7).
 POLICY = {
-    "sources": Setting(
+    "stores": Setting(
         S.list_of(S.nonempty_string),
         (),
-        "Password sources to ask, in order, before asking the user.",
+        "Password stores to ask, in order, before asking the user.",
     ),
     "cache": Setting(
         S.cache_value,
@@ -83,10 +93,11 @@ POLICY = {
         "Keep the credential for the session (true), never (false), or "
         'at most this long ("8h").',
     ),
-    "confirm": Setting(
-        S.boolean,
-        False,
-        "Ask before releasing a credential the user did not just type.",
+    "otherwise": Setting(
+        S.choice("ask", "allow", "deny"),
+        "ask",
+        "What to do when no requester definition decides: ask before"
+        " releasing, allow without asking, or deny.",
     ),
     "trusted": Setting(
         S.list_of(_name),
@@ -103,11 +114,18 @@ POLICY = {
         True,
         "Whether the user may be asked to type this credential.",
     ),
+    "allow_session": Setting(
+        S.boolean,
+        True,
+        'Offer "Allow for this session" in confirmations: the same'
+        " requester then gets this credential without asking until it"
+        " leaves the cache.",
+    ),
     "save": Setting(
         S.list_of(S.nonempty_string),
         (),
-        "Sources that may store what the user types (or corrects after a"
-        ' wrong password), always after asking; "*" means every source'
+        "Stores that may save what the user types (or corrects after a"
+        ' wrong password), always after asking; "*" means every store'
         " that can. With several, the form asks which.",
     ),
 }
@@ -117,6 +135,14 @@ SESSION = {
     "backend": Setting(S.choice(*BACKENDS), "keyring", "Cache backend."),
     "name": Setting(_name, "default", "Cache name (-n overrides it)."),
 }
+
+
+def _remember(value):
+    """Check function for ``remember_requests``."""
+    if isinstance(value, bool):
+        return "all" if value else "none"
+    return S.choice("saved", "all", "none")(value)
+
 
 #: Settings of the ``[prompt]`` table.
 PROMPT = {
@@ -129,6 +155,20 @@ PROMPT = {
         S.integer(5, 3600),
         120,
         "Seconds before an unanswered dialog counts as cancelled.",
+    ),
+    "details": Setting(
+        S.boolean,
+        False,
+        'Show everything about a request at once, without "More…".',
+    ),
+    "remember_requests": Setting(
+        _remember,
+        "saved",
+        'Requests kept for "sesscred requester define": those you save in'
+        ' a dialog ("saved"), the last ones that showed a dialog ("all",'
+        ' or true), or "none" (or false). They include command lines,'
+        " which may hold secrets of other programs. Only kept in memory"
+        " (tmpfs).",
     ),
 }
 
@@ -169,7 +209,7 @@ def _chain(value):
                 out.append(
                     Element(
                         Pattern(item["path"]),
-                        Pattern(args) if args is not None else None,
+                        Pattern(args) if args not in (None, "") else args,
                     )
                 )
             except ValueError as e:
@@ -184,6 +224,45 @@ def _chain(value):
     return tuple(out)
 
 
+def _target(value):
+    """Check function for an item of ``deny``, ``ask`` or ``allow``.
+
+    Returns:
+        sesscred.requester.Target: The domain pattern and the user.
+    """
+    if isinstance(value, str):
+        return Target(S.pattern(value))
+    if not isinstance(value, dict):
+        raise ValueError(
+            "expected a domain pattern or a table "
+            "{ domain = ..., user = ... }"
+        )
+    for key in value:
+        if key not in ("domain", "user"):
+            raise ValueError(
+                f'unknown key "{key}"' + suggestion(key, ("domain", "user"))
+            )
+    for key in ("domain", "user"):
+        if key not in value:
+            raise ValueError(f'missing "{key}"')
+    return Target(
+        S.pattern(value["domain"]), check_user(S.string(value["user"]))
+    )
+
+
+def _check_show(value):
+    """Check function for a requester's ``show``."""
+    if value == SHOW_LABEL:
+        return value
+    if (
+        isinstance(value, str)
+        and value.startswith(SHOW_COMMAND)
+        and value[len(SHOW_COMMAND) :].strip()
+    ):
+        return value
+    raise ValueError('expected "label" or "command of NAME"')
+
+
 #: Settings of a ``[requester.NAME]`` table.
 REQUESTER = {
     "chain": Setting(
@@ -192,18 +271,53 @@ REQUESTER = {
         required=True,
     ),
     "label": Setting(S.nonempty_string, None, "Name shown in dialogs."),
+    "priority": Setting(
+        S.integer(0, 100),
+        DEFAULT_PRIORITY,
+        "Of the matching requesters, the highest decides (0 to 100); on a"
+        " tie, the strictest.",
+    ),
+    "deny": Setting(
+        S.list_of(_target),
+        (),
+        "Domains it is refused, without asking.",
+    ),
+    "ask": Setting(
+        S.list_of(_target),
+        (),
+        "Domains to ask about before releasing.",
+    ),
+    "allow": Setting(
+        S.list_of(_target),
+        (),
+        "Domains released without asking.",
+    ),
+    "final": Setting(
+        S.boolean,
+        False,
+        "No priority, and not trusted either, beats its deny.",
+    ),
+    "show": Setting(
+        _check_show,
+        None,
+        'What dialogs show with its label: nothing else ("label"), what'
+        ' the process NAME of its chain does ("command of NAME"), or, if'
+        " not set, what the nearest process does.",
+    ),
 }
 
 #: Top-level keys and tables, with a one-line description each.
 TOP = {
     "version": "Format version; optional, only 1 exists.",
     "wrappers": "Extra programs to look through when finding the requester.",
+    "scope_limits": "Extra programs a request's scope stops below.",
+    "requester_dir": "Directory of requester files, instead of the default.",
     "session": "Cache settings.",
     "prompt": "Dialog settings.",
     "defaults": "Policy for every domain without its own setting.",
     "credential": "Per-domain blocks; the first match is used.",
     "requester": "Named requester definitions.",
-    "source": "Settings of each password source.",
+    "store": "Settings of each password store.",
 }
 
 
@@ -219,7 +333,7 @@ class Block:
     user: Optional[str]
     #: Policy settings the block sets (only those present).
     settings: dict
-    #: Source name to the checked value of ``NAME = ...`` in the block.
+    #: Store name to the checked value of ``NAME = ...`` in the block.
     lookups: dict
 
     def matches(self, domain, user):
@@ -255,19 +369,22 @@ class Policy:
     built-in default (:data:`POLICY`).
     """
 
-    #: Source names to ask, in order.
-    sources: tuple
+    #: Store names to ask, in order.
+    stores: tuple
     #: True (until the session ends), False (never), or seconds.
     cache: object
-    #: Ask before releasing a credential the user did not just type.
-    confirm: bool
+    #: ``"ask"``, ``"allow"`` or ``"deny"``, used when no requester
+    #: definition decides.
+    otherwise: str
     #: Requester names released to without confirmation.
     trusted: tuple
     #: Requester names always refused.
     blocked: tuple
     #: Whether the user may be asked to type the credential.
     input: bool
-    #: Source names that may store typed credentials, after asking.
+    #: Whether confirmations offer "Allow for this session".
+    allow_session: bool = True
+    #: Store names that may store typed credentials, after asking.
     save: tuple = ()
     #: Where each setting's value came from, by setting name
     #: (``"block #N"``, ``"[defaults]"`` or ``"built-in"``).
@@ -279,7 +396,7 @@ class Policy:
         return None if isinstance(self.cache, bool) else self.cache
 
     @property
-    def store(self):
+    def cached(self):
         """True if the credential may be cached at all."""
         return self.cache is not False
 
@@ -298,7 +415,7 @@ class Resolution:
     block: Optional[Block]
     #: The resolved :class:`Policy`.
     policy: Policy
-    #: Source name to lookup value, from the block only.
+    #: Store name to lookup value, from the block only.
     lookups: dict
 
 
@@ -314,6 +431,15 @@ class Config:
     path: Optional[Path]
     #: Extra wrapper patterns (top-level ``wrappers``).
     wrappers: tuple = ()
+    #: Extra scope limits (top-level ``scope_limits``).
+    scope_limits: tuple = ()
+    #: The directory of requester files in use, or None.
+    requester_dir: Optional[Path] = None
+    #: Requester name to the file (``pathlib.Path``) that defines it, for
+    #: those not in the main file.
+    requester_files: dict = field(default_factory=dict)
+    #: The requester files read (``pathlib.Path`` objects).
+    requester_file_list: tuple = ()
     #: ``session.backend``.
     backend: str = "keyring"
     #: ``session.name``: the default cache name.
@@ -322,17 +448,23 @@ class Config:
     ui: tuple = UIS
     #: ``prompt.timeout`` in seconds.
     timeout: int = 120
+    #: ``prompt.details``: confirmations show everything at once.
+    details: bool = False
+    #: ``prompt.remember_requests``.
+    remember_requests: str = "saved"
     #: Policy settings present in ``[defaults]``.
     defaults: dict = field(default_factory=dict)
     #: The ``[[credential]]`` blocks (:class:`Block`), in file order.
     blocks: tuple = ()
     #: Requester name to :class:`~sesscred.requester.Definition`.
     requesters: dict = field(default_factory=dict)
-    #: Source instance name to its checked ``[source.NAME]`` settings.
-    source_tables: dict = field(default_factory=dict)
-    #: Source instance name to its type name, for every ``[source.NAME]``
+    #: Store instance name to its checked ``[store.NAME]`` settings.
+    store_tables: dict = field(default_factory=dict)
+    #: Store instance name to its type name, for every ``[store.NAME]``
     #: table whose type is installed.
-    source_types: dict = field(default_factory=dict)
+    store_types: dict = field(default_factory=dict)
+    #: Names from before 0.6 used in the file, with their new names.
+    old_names: dict = field(default_factory=dict)
 
     def resolve(self, domain, user=None):
         """Resolve the policy for a request (DESIGN §10.4).
@@ -375,57 +507,61 @@ class Config:
             lookups=dict(block.lookups) if block else {},
         )
 
-    def source_type(self, name):
-        """Return the type name of the source instance ``name``.
+    def store_type(self, name):
+        """Return the type name of the store instance ``name``.
 
-        An instance without a ``[source.NAME]`` table, or whose table
+        An instance without a ``[store.NAME]`` table, or whose table
         has no ``type``, is of the type ``NAME``.
         """
-        return self.source_types.get(name, name)
+        return self.store_types.get(name, name)
 
-    def source_class(self, name):
+    def store_class(self, name):
         """Return the installed class of the instance ``name``, or None."""
-        from .sources import registry
+        from .stores import registry
 
-        reg = registry().get(self.source_type(name))
+        reg = registry().get(self.store_type(name))
         return reg.cls if reg else None
 
-    def source_instances(self):
-        """Return every usable source instance, as (name, type, class).
+    def store_instances(self):
+        """Return every usable store instance, as (name, type, class).
 
-        The configured ``[source.NAME]`` tables first, in file order,
+        The configured ``[store.NAME]`` tables first, in file order,
         then the installed types without a table (each an instance of
         its own name), sorted.
         """
-        from .sources import registry
+        from .stores import registry
 
         out = []
-        for name, type_name in self.source_types.items():
+        for name, type_name in self.store_types.items():
             reg = registry().get(type_name)
             if reg is not None and reg.cls is not None:
                 out.append((name, type_name, reg.cls))
         for name, reg in sorted(registry().items()):
-            if reg.cls is not None and name not in self.source_types:
+            if (
+                reg.cls is not None
+                and name not in self.store_types
+                and not reg.cls.NEEDS_TABLE
+            ):
                 out.append((name, name, reg.cls))
         return out
 
-    def source_settings(self, name, cls=None):
-        """Return the settings to create a source instance with.
+    def store_settings(self, name, cls=None):
+        """Return the settings to create a store instance with.
 
         Args:
-            name: Source instance name.
-            cls: The source class, when it does not come from the
-                registry (``Engine(sources=...)``).
+            name: Store instance name.
+            cls: The store class, when it does not come from the
+                registry (``Engine(stores=...)``).
 
         Returns:
-            dict: The checked ``[source.NAME]`` table with defaults
+            dict: The checked ``[store.NAME]`` table with defaults
             filled in (without ``type``); the type's defaults if the
             table is absent; ``{}`` if the type is not installed.
         """
-        if name in self.source_tables:
-            return self.source_tables[name]
+        if name in self.store_tables:
+            return self.store_tables[name]
         if cls is None:
-            cls = self.source_class(name)
+            cls = self.store_class(name)
         if cls is None:
             return {}
         return {k: s.default for k, s in cls.SETTINGS.items()}
@@ -439,6 +575,16 @@ class Config:
 # Loading ----------------------------------------------------------------
 
 
+def standard_path():
+    """Return the default location of the configuration file, whatever
+    ``$SESSCRED_CONFIG`` says: ``$XDG_CONFIG_HOME/sesscred/config.toml``,
+    normally ``~/.config/sesscred/config.toml`` (a ``pathlib.Path``)."""
+    base = os.environ.get("XDG_CONFIG_HOME")
+    if not base or not os.path.isabs(base):  # relative: ignored (XDG)
+        base = os.path.join(os.path.expanduser("~"), ".config")
+    return Path(base) / "sesscred" / "config.toml"
+
+
 def default_path():
     """Return the configuration file to use when none is given.
 
@@ -450,10 +596,7 @@ def default_path():
     env = os.environ.get("SESSCRED_CONFIG")
     if env:
         return Path(env)
-    base = os.environ.get("XDG_CONFIG_HOME")
-    if not base or not os.path.isabs(base):  # relative: ignored (XDG)
-        base = os.path.join(os.path.expanduser("~"), ".config")
-    return Path(base) / "sesscred" / "config.toml"
+    return standard_path()
 
 
 def config_path(path=None):
@@ -472,7 +615,7 @@ def config_path(path=None):
 
 
 def load(path=None):
-    """Load and check the configuration file.
+    """Load and check the configuration file and the requester files.
 
     A missing file at the default location means all defaults. The file
     must be a regular file owned by the user and not writable by group
@@ -496,30 +639,186 @@ def load(path=None):
     except FileNotFoundError:
         if explicit:
             raise ConfigError("file not found", p) from None
-        return Config(path=None)
+        link = reqfiles.broken_link(p)
+        if link is not None:  # not "no file": its rules would be lost
+            raise ConfigError(f"{link} is a broken link", p) from None
+        try:
+            cfg = _build({}, p, requester_files=True)
+        except ConfigError as e:
+            raise ConfigError(e.problems) from None  # not in that file
+        cfg.path = None
+        return cfg
     except OSError as e:
         raise ConfigError(f"cannot read: {e.strerror}", p) from None
-    if not stat.S_ISREG(st.st_mode):
-        raise ConfigError("not a regular file", p)
-    if st.st_uid != os.getuid():
-        raise ConfigError("not owned by you; sesscred refuses to use it", p)
-    if st.st_mode & 0o022:
-        raise ConfigError(
-            f"writable by group or others; fix it with: chmod go-w {p}", p
-        )
+    bad = reqfiles.problem(st, p)
+    if bad:
+        raise ConfigError(bad, p)
     try:
         text = p.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise ConfigError(f"cannot read: {e}", p) from None
-    return parse(text, p)
+    return parse(text, p, requester_files=True)
 
 
-def parse(text, path=None):
+def _is_standard(path):
+    """Return True if ``path`` is the default configuration file, by any
+    name; it need not exist.
+
+    Raises:
+        OSError: It cannot be told.
+    """
+    standard = standard_path()
+    if os.path.abspath(path) == os.path.abspath(standard):
+        return True
+    try:
+        there = os.stat(standard)
+    except NotADirectoryError:
+        return False  # it cannot exist
+    except FileNotFoundError:
+        link = reqfiles.broken_link(standard)
+        if link is not None:
+            raise OSError(errno.ENOENT, f"{link} is a broken link") from None
+        return False
+    try:
+        return os.path.samestat(os.stat(path), there)
+    except FileNotFoundError:
+        return False
+
+
+def _requester_dir_value(value, problems):
+    """Check the ``requester_dir`` setting; return the path as a string
+    (``~`` expanded), or None if it is absent or invalid."""
+    if value is None:
+        return None
+    try:
+        value = os.path.expanduser(S.nonempty_string(value))
+        try:
+            os.fsencode(value)
+        except UnicodeEncodeError:
+            raise ValueError("not a path in this locale") from None
+        if "\0" in value:
+            raise ValueError("invalid path")
+    except ValueError as e:
+        problems.append(f"requester_dir: {e}")
+        return None
+    return value
+
+
+def _requester_dir(value, path, problems):
+    """Return the directory of requester files to read, or None.
+
+    The default configuration has ``requesters.d`` beside it, if it
+    exists. Any other file has none unless it says so: a file tried out
+    in ``/tmp`` must not pick up a directory that happens to be there.
+    A directory that cannot be examined is a problem, not "none": its
+    denies would be lost.
+
+    Args:
+        value: The checked ``requester_dir`` setting, or None.
+        path: The configuration file (it need not exist), or None.
+        problems: List of problem messages, extended.
+    """
+    if value is not None and os.path.isabs(value):
+        return Path(value)
+    if path is None:
+        if value is not None:
+            problems.append("requester_dir: no file to be relative to")
+        return None
+    try:
+        is_standard = _is_standard(path)
+    except OSError as e:
+        problems.append(
+            "cannot tell whether this is the default configuration "
+            f"({standard_path()}: {e.strerror}), which would have requester "
+            "files; fix that, or set requester_dir to an absolute path"
+        )
+        return None
+    base = (standard_path() if is_standard else Path(path)).parent
+    if value is not None:
+        return base / value
+    if not is_standard:
+        return None
+    directory = base / reqfiles.DIRECTORY
+    try:
+        os.lstat(directory)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as e:
+        problems.append(f"{directory}: cannot read: {e.strerror}")
+        return None
+    return directory
+
+
+def _new_names(data, problems):
+    """Replace names from before 0.6 (*sources* for *stores*, and
+    ``confirm`` for ``otherwise``).
+
+    Args:
+        data: The parsed file; not changed.
+        problems: List of problems, extended when both names are used.
+
+    Returns:
+        tuple: The data with new names, and the old names found with
+        their new ones (a dict).
+    """
+    data, old = dict(data), {}
+
+    def policy(table, where):
+        if not isinstance(table, dict):
+            return table
+        if "confirm" in table:
+            old["confirm = true (or false)"] = 'otherwise = "ask" (or "allow")'
+            value = table["confirm"]
+            if not isinstance(value, bool):
+                problems.append(f"{where}.confirm: expected true or false")
+            if "otherwise" in table:
+                problems.append(
+                    f"{where}: otherwise replaces confirm; keep only "
+                    "otherwise"
+                )
+            rest = {k: v for k, v in table.items() if k != "confirm"}
+            table = {"otherwise": "allow" if value is False else "ask", **rest}
+        if "sources" not in table:
+            return table
+        old["sources"] = "stores"
+        if "stores" in table:
+            problems.append(
+                f"{where}: stores and sources are the same setting; "
+                "keep only stores"
+            )
+        rest = {k: v for k, v in table.items() if k != "sources"}
+        return {"stores": table["sources"], **rest}
+
+    if "defaults" in data:
+        data["defaults"] = policy(data["defaults"], "[defaults]")
+    if isinstance(data.get("credential"), list):
+        data["credential"] = [
+            policy(table, f"[[credential]] #{i}")
+            for i, table in enumerate(data["credential"], 1)
+        ]
+    if "source" in data:
+        old["[source.NAME]"] = "[store.NAME]"
+        tables, new = data.pop("source"), data.get("store", {})
+        if isinstance(tables, dict) and isinstance(new, dict):
+            for name in tables.keys() & new.keys():
+                problems.append(
+                    f"[store.{name}] and [source.{name}] are the same "
+                    "table; keep only the first"
+                )
+            data["store"] = {**tables, **new}
+        else:
+            data["store"] = new if isinstance(tables, dict) else tables
+    return data, old
+
+
+def parse(text, path=None, requester_files=False):
     """Parse and check configuration text.
 
     Args:
         text: TOML text.
         path: File name used in messages and stored in the result.
+        requester_files: Also read the requester files that belong to
+            ``path``; otherwise only the text counts.
 
     Returns:
         Config: The checked configuration.
@@ -531,13 +830,14 @@ def parse(text, path=None):
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"invalid TOML: {e}", path) from None
-    return build(data, path)
+    return _build(data, path, requester_files)
 
 
 def build(data, path=None):
-    """Check parsed TOML data and build a :class:`Config`.
+    """Check parsed TOML data and build a :class:`Config`, without
+    requester files.
 
-    Checks every table against its schema, every source name and lookup
+    Checks every table against its schema, every store name and lookup
     against the installed plug-ins, and every requester name used in
     ``trusted`` and ``blocked`` against the definitions.
 
@@ -551,13 +851,19 @@ def build(data, path=None):
     Raises:
         sesscred.errors.ConfigError: With every problem found.
     """
-    from .sources import RESERVED, TYPE_KEY, capabilities, registry
+    return _build(data, path)
+
+
+def _build(data, path=None, requester_files=False):
+    """:func:`build`, optionally with the requester files."""
+    from .stores import RESERVED, TYPE_KEY, capabilities, registry
 
     problems = []
+    data, old_names = _new_names(data, problems)
     for key in data:
         if key not in TOP:
             problems.append(f'unknown key "{key}"' + suggestion(key, TOP))
-    cfg = Config(path=path)
+    cfg = Config(path=path, old_names=old_names)
 
     version = data.get("version", 1)
     if version != 1 or isinstance(version, bool):
@@ -569,6 +875,12 @@ def build(data, path=None):
         except ValueError as e:
             problems.append(f"wrappers: {e}")
 
+    if "scope_limits" in data:
+        try:
+            cfg.scope_limits = S.list_of(S.pattern)(data["scope_limits"])
+        except ValueError as e:
+            problems.append(f"scope_limits: {e}")
+
     session = check_table(data.get("session", {}), SESSION, "[session]",
                           problems)  # fmt: skip
     cfg.backend = session.get("backend", "keyring")
@@ -577,6 +889,8 @@ def build(data, path=None):
     prompt = check_table(data.get("prompt", {}), PROMPT, "[prompt]", problems)
     cfg.ui = prompt.get("ui", UIS)
     cfg.timeout = prompt.get("timeout", 120)
+    cfg.details = prompt.get("details", False)
+    cfg.remember_requests = prompt.get("remember_requests", "saved")
 
     cfg.defaults = check_table(
         data.get("defaults", {}), POLICY, "[defaults]", problems, False
@@ -586,8 +900,22 @@ def build(data, path=None):
     if not isinstance(reqs, dict):
         problems.append("requester: must be tables [requester.NAME]")
         reqs = {}
+    wanted = _requester_dir_value(data.get("requester_dir"), problems)
+    origin, unread = {}, False
+    if requester_files:
+        before = len(problems)
+        cfg.requester_dir = _requester_dir(wanted, path, problems)
+        files = {}
+        if cfg.requester_dir is not None:
+            files = reqfiles.read(cfg.requester_dir, problems)
+        unread = len(problems) > before
+        cfg.requester_file_list = tuple(Path(f) for f in files)
+        reqs, origin = reqfiles.merge(reqs, path, files, problems)
+        cfg.requester_files = {n: Path(p) for n, p in origin.items()}
     for name, table in reqs.items():
         where = f"[requester.{name}]"
+        if name in origin:
+            where = f"{display(origin[name], 300)}: {where}"
         try:
             _name(name)
         except ValueError as e:
@@ -595,21 +923,31 @@ def build(data, path=None):
             continue
         values = check_table(table, REQUESTER, where, problems)
         if "chain" in values:
-            cfg.requesters[name] = Definition(
-                name, values["chain"], values.get("label")
-            )
+            # A setting that failed its check is already a problem.
+            cfg.requesters[name] = Definition(name, **values)
+            if values.get("final") and not table.get("deny"):
+                problems.append(f"{where}: final needs a deny")
+            show = values.get("show")
+            if show is not None and show != SHOW_LABEL:
+                wanted = show[len(SHOW_COMMAND) :]
+                known = cfg.requesters[name].literal_names()
+                if wanted not in known:
+                    problems.append(
+                        f'{where}.show: no program of its chain is named "'
+                        f'{wanted}"' + suggestion(wanted, known)
+                    )
 
-    sources = registry()
-    usable = {n for n, r in sources.items() if r.cls is not None}
+    stores = registry()
+    usable = {n for n, r in stores.items() if r.cls is not None}
     # Instances whose table was already reported as unusable.
     broken = set()
 
-    def check_type(type_name, where, what="source named"):
+    def check_type(type_name, where, what="store named"):
         if type_name in usable:
             return True
-        reg = sources.get(type_name)
+        reg = stores.get(type_name)
         if reg is not None and reg.error:
-            problems.append(f'{where}: source "{type_name}": {reg.error}')
+            problems.append(f'{where}: store "{type_name}": {reg.error}')
         else:
             problems.append(
                 f'{where}: no {what} "{type_name}" is installed'
@@ -617,12 +955,12 @@ def build(data, path=None):
             )
         return False
 
-    tables = data.get("source", {})
+    tables = data.get("store", {})
     if not isinstance(tables, dict):
-        problems.append("source: must be tables [source.NAME]")
+        problems.append("store: must be tables [store.NAME]")
         tables = {}
     for name, table in tables.items():
-        where = f"[source.{name}]"
+        where = f"[store.{name}]"
         if not isinstance(table, dict):
             problems.append(f"{where}: must be a table")
             broken.add(name)
@@ -637,43 +975,54 @@ def build(data, path=None):
             problems.append(f"{where}: {e}")
             broken.add(name)
             continue
-        if type_name != name and name in sources:
+        if type_name != name and name in stores:
             problems.append(
-                f'{where}: "{name}" is the name of an installed source '
+                f'{where}: "{name}" is the name of an installed store '
                 f'type, so it cannot be of type "{type_name}"; give the '
                 "instance another name"
             )
             broken.add(name)
             continue
-        what = "source type" if TYPE_KEY in table else "source named"
+        what = "store type" if TYPE_KEY in table else "store named"
         if not check_type(type_name, where, what):
             broken.add(name)
             continue
-        cls = sources[type_name].cls
+        cls = stores[type_name].cls
         body = {k: v for k, v in table.items() if k != TYPE_KEY}
-        cfg.source_tables[name] = check_table(
+        cfg.store_tables[name] = check_table(
             body, {TYPE_KEY: Setting(str, None, ""), **cls.SETTINGS},
             where, problems,
         )  # fmt: skip
-        cfg.source_tables[name].pop(TYPE_KEY, None)
-        cfg.source_types[name] = type_name
-    known = usable | set(cfg.source_types)
+        cfg.store_tables[name].pop(TYPE_KEY, None)
+        try:
+            cls.check_settings(cfg.store_tables[name])
+        except ValueError as e:
+            problems.append(f"{where}: {e}")
+        cfg.store_types[name] = type_name
+    known = {n for n in usable if not stores[n].cls.NEEDS_TABLE}
+    known |= set(cfg.store_types)
 
-    def check_source_name(name, where):
+    def check_store_name(name, where):
         if name in known:
             return True
         if name in broken:
             return False  # its table was reported
-        if name in sources:
+        if name in usable:  # a type that needs its table
+            problems.append(
+                f'{where}: the "{name}" store type needs a table: '
+                f'[store.NAME] with type = "{name}"'
+            )
+            return False
+        if name in stores:
             return check_type(name, where)
         problems.append(
-            f'{where}: no source named "{name}" is installed or '
+            f'{where}: no store named "{name}" is installed or '
             "configured" + suggestion(name, known)
         )
         return False
 
-    def source_class(name):
-        return sources[cfg.source_types.get(name, name)].cls
+    def store_class(name):
+        return stores[cfg.store_types.get(name, name)].cls
 
     blocks = data.get("credential", [])
     if isinstance(blocks, dict):
@@ -717,11 +1066,11 @@ def build(data, path=None):
                 continue
             if key in known:
                 try:
-                    lookups[key] = source_class(key).check_lookup(value)
+                    lookups[key] = store_class(key).check_lookup(value)
                 except ValueError as e:
                     problems.append(f"{where}.{key}: {e}")
-            elif key in sources or key in broken:
-                check_source_name(key, where)
+            elif key in stores or key in broken:
+                check_store_name(key, where)
             else:
                 choices = set(POLICY) | {"domain", "user"} | known
                 problems.append(
@@ -737,26 +1086,29 @@ def build(data, path=None):
     for where, settings in places:
         for key in ("trusted", "blocked"):
             for name in settings.get(key, ()):
-                if name not in cfg.requesters:
+                # One whose file or table is bad was reported above.
+                if name not in reqs and not unread:
                     problems.append(
                         f"{where}.{key}: no [requester.{name}] is defined"
                         + suggestion(name, cfg.requesters)
                     )
-        for name in settings.get("sources", ()):
-            if check_source_name(name, f"{where}.sources") and (
-                "read" not in capabilities(source_class(name))
-            ):
+        for name in settings.get("stores", ()):
+            if check_store_name(name, f"{where}.stores") and (
+                "read" not in capabilities(store_class(name),
+                                           cfg.store_settings(name))
+            ):  # fmt: skip
                 problems.append(
-                    f'{where}.sources: the source "{name}" cannot read'
+                    f'{where}.stores: the store "{name}" cannot read'
                 )
         for name in settings.get("save", ()):
             if name == ANY_WRITER:
                 continue
-            if check_source_name(name, f"{where}.save") and (
-                "write" not in capabilities(source_class(name))
-            ):
+            if check_store_name(name, f"{where}.save") and (
+                "write" not in capabilities(store_class(name),
+                                            cfg.store_settings(name))
+            ):  # fmt: skip
                 problems.append(
-                    f'{where}.save: the source "{name}" cannot store '
+                    f'{where}.save: the store "{name}" cannot save '
                     "credentials"
                 )
 
@@ -801,18 +1153,22 @@ def explain(cfg, domain, user=None):
 
     Returns:
         list: Text lines: the file, the effective user, the matching
-        block, each policy setting with its origin, and the source
+        block, each policy setting with its origin, and the store
         lookups.
     """
     res = cfg.resolve(domain, user)
     lines = [f"Configuration: {cfg.path or '(none: built-in defaults)'}"]
+    if cfg.requester_dir is not None:
+        lines.append(
+            f"Requester files: {display(str(cfg.requester_dir), 300)}"
+        )
     lines.append(f"Domain: {domain}")
     if res.user_origin == "request":
         lines.append(f"User: {res.user}")
     elif res.user_origin == "block":
         lines.append(f"User: {res.user}  (from the block)")
     else:
-        lines.append("User: (asked, or chosen by the source)")
+        lines.append("User: (asked, or chosen by the store)")
     if res.block is None:
         lines.append("Matching block: none")
     else:
@@ -823,20 +1179,46 @@ def explain(cfg, domain, user=None):
         value = _show(getattr(res.policy, key))
         origin = res.policy.origins[key]
         lines.append(f"  {key:<{width}} = {value:<30} ({origin})")
-    if res.policy.sources:
-        lines.append("Source lookups:")
-        for name in res.policy.sources:
-            type_name = cfg.source_type(name)
+    if res.policy.stores:
+        lines.append("Store lookups:")
+        for name in res.policy.stores:
+            type_name = cfg.store_type(name)
             kind = "" if type_name == name else f"  (type {type_name})"
             if name in res.lookups:
                 lines.append(f"  {name}: {_show(res.lookups[name])}{kind}")
             else:
                 lines.append(f"  {name}: default lookup{kind}")
-    return lines
+    return lines + describe_permissions(cfg, domain, res.user)
 
 
-def describe_sources(cfg):
-    """Describe the usable source instances, for ``config check``.
+def describe_permissions(cfg, domain, user=None):
+    """Describe the requesters that mention a domain, for ``explain``.
+
+    Args:
+        cfg: The configuration.
+        domain: The domain.
+        user: The user, or None: permissions for any user are shown.
+
+    Returns:
+        list: Text lines, the highest priority first; empty if none.
+    """
+    lines = []
+    for d in sorted(cfg.definitions, key=lambda d: (-d.priority, d.name)):
+        found = [
+            f"{name} {t}"
+            for name, t in d.mentions(domain)
+            if user is None or t.user in (None, user)
+        ]
+        if found:
+            final = "  final" if d.final else ""
+            lines.append(
+                f"  {d.priority:>3} {d.name}: {', '.join(found)}{final}"
+            )
+    return ["Requesters with permissions on it:", *lines] if lines else []
+
+
+def describe_stores(cfg):
+    """Describe the usable store instances, for ``config check``.
 
     Args:
         cfg: A :class:`Config`.
@@ -845,18 +1227,47 @@ def describe_sources(cfg):
         list: Text lines: each instance with its type (when it differs
         from the name), what it can do, and remarks about its class.
     """
-    from .sources import capabilities, notes
+    from .stores import capabilities, notes
 
-    instances = cfg.source_instances()
+    instances = cfg.store_instances()
     if not instances:
-        return ["Sources: none installed"]
-    lines = ["Sources:"]
+        return ["Stores: none installed"]
+    lines = ["Stores:"]
     for name, type_name, cls in instances:
         kind = "" if type_name == name else f"  (type {type_name})"
-        lines.append(f"  {name}: {', '.join(capabilities(cls))}{kind}")
+        caps = capabilities(cls, cfg.store_settings(name, cls))
+        lines.append(f"  {name}: {', '.join(caps)}{kind}")
         for note in notes(cls):
             lines.append(f"    note: {note}")
+    lines += [
+        f"Note: {old} is now called {new} (the old name still works)"
+        for old, new in cfg.old_names.items()
+    ]
     return lines
+
+
+def describe_requester_files(cfg):
+    """Describe the requester files in use (a list of lines), for
+    ``config check``."""
+    if cfg.requester_dir is None:
+        return []
+    lines = [f"Requester files: {display(str(cfg.requester_dir), 300)}"]
+    for path in cfg.requester_file_list:
+        names = [n for n, p in cfg.requester_files.items() if p == path]
+        what = ", ".join(names) or "(no definitions)"
+        lines.append(f"  {display(path.name, 100)}: {what}")
+    return lines if len(lines) > 1 else [lines[0] + " (none)"]
+
+
+def describe_catch_all(cfg):
+    """Return a note (a list of lines) when the file leaves ``otherwise``
+    to the built-in default, for ``config check``."""
+    if "otherwise" in cfg.defaults:
+        return []
+    return [
+        "Note: [defaults] does not set otherwise: sesscred asks before "
+        "releasing a credential that no requester definition decides on"
+    ]
 
 
 #: The commented example printed by ``sesscred config example``.
@@ -866,9 +1277,9 @@ EXAMPLE = """\
 # See how a domain is handled with:            sesscred config explain DOMAIN
 
 [defaults]                 # policy for every domain...
-sources = ["keepassxc"]    # ask KeePassXC before asking you
+stores = ["keepassxc"]     # ask KeePassXC before asking you
 cache = true               # keep credentials until you log out
-confirm = false            # true: ask before handing out a stored credential
+otherwise = "ask"          # if no requester below decides: ask, allow, deny
 trusted = []               # requesters that never need confirmation
 blocked = []               # requesters always refused
 input = true               # you may be asked to type a credential
@@ -880,8 +1291,6 @@ input = true               # you may be asked to type a credential
 domain = "myhost[sudo]"    # sudo passwords, via sesscred-askpass
 user = "me"
 keepassxc = { url = "https://myhost.example", title = "My laptop" }
-confirm = true
-trusted = ["mount-nas"]
 
 [[credential]]
 domain = ["example.com", "*.example.com"]
@@ -892,10 +1301,15 @@ cache = "8h"               # keep for at most 8 hours
 # The last one is the process that called sesscred. "..." means any
 # number of processes. Patterns with "/" match full paths, others the
 # program or script name. See them with: sesscred requester
+# They can also be in files of their own, requesters.d/*.toml.
+
+# deny, ask and allow list the domains it may have; of the requesters
+# that match, the highest priority decides (50 if not set).
 
 [requester.mount-nas]
 label = "NAS mount script"
 chain = ["mount-nas.sh", "sudo"]
+allow = ["myhost[sudo]", { domain = "nas", user = "me" }]
 
 [session]
 name = "default"           # several independent caches: sesscred -n NAME
@@ -904,6 +1318,6 @@ name = "default"           # several independent caches: sesscred -n NAME
 ui = ["zenity", "kdialog", "yad", "tty"]   # first one usable is used
 timeout = 120              # seconds
 
-[source.keepassxc]
+[store.keepassxc]
 unlock = true              # show KeePassXC's unlock dialog when locked
 """

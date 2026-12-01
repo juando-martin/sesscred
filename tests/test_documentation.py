@@ -98,7 +98,7 @@ GUARDED = (
     ("sesscred.prompt", "os"),
     ("sesscred.prompt.tty", "os"),
     ("sesscred.prompt.gui", "subprocess"),
-    ("sesscred.sources.kpxc", "socket"),
+    ("sesscred.stores.kpxc", "socket"),
     ("sesscred.completion", "os"),
 )
 KEYCTL = (

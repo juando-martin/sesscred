@@ -156,6 +156,20 @@ class Process:
         return self.exe is not None
 
     @property
+    def name_verified(self):
+        """True if :attr:`path` does not rest on ``argv[0]``, which a
+        program chooses: it is the executable itself, or a script run by
+        a real interpreter. (Its arguments are its own word anyway.)"""
+        if self.exe is None:
+            return False
+        if self.kind != "script":
+            return self.path == self.exe
+        return (
+            os.path.basename(self.exe) in _MULTICALL
+            or interpreter_family(self.exe, None) is not None
+        )
+
+    @property
     def name(self):
         """The basename of :attr:`path`."""
         return os.path.basename(self.path) or self.path

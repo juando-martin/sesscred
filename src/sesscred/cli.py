@@ -21,7 +21,7 @@ import sys
 import time
 
 from . import __version__
-from .errors import SesscredError, UsageError
+from .errors import SesscredError, SessionError, UsageError
 
 log = logging.getLogger("sesscred")
 
@@ -172,7 +172,7 @@ def build_parser():
     p = sub.add_parser(
         "get", parents=[common], help="obtain a credential",
         description="Obtain a credential: from the session cache, a "
-        "password source, or by asking you. Prints the user and the "
+        "password store, or by asking you. Prints the user and the "
         "password; on a terminal the password is shown as ********.",
     )  # fmt: skip
     _domain_user(p)
@@ -189,16 +189,16 @@ def build_parser():
 
     p = sub.add_parser(
         "save", parents=[common],
-        help="store a cached credential in a password source",
-        description="Store the cached credential of DOMAIN (and USER) in "
-        "a password source such as the desktop keyring, after showing "
+        help="save a cached credential in a password store",
+        description="Save the cached credential of DOMAIN (and USER) in "
+        "a password store such as the desktop keyring, after showing "
         "its save form. Use it once the credential is known to work.",
     )  # fmt: skip
     _domain_user(p)
     from .completion import writer_completer
 
-    p.add_argument("--to", metavar="SOURCE",
-                   help="the source to store it in (default: the first "
+    p.add_argument("--to", metavar="STORE",
+                   help="the store to save it in (default: the first "
                    "of the policy's save setting)",
                    ).completer = writer_completer  # fmt: skip
 
@@ -234,13 +234,47 @@ def build_parser():
     p.add_argument("prompt", metavar="PROMPT", nargs="?", default="",
                    help="the prompt text sudo or ssh passes")  # fmt: skip
 
-    sub.add_parser(
+    p = sub.add_parser(
         "requester", parents=[common],
         help="show how sesscred sees the calling processes",
         description="Show the processes that ran this command, which "
         "ones are looked through, and which [requester.NAME] definitions "
-        "match. Run it from a script to write a definition for it.",
+        "match. 'recent' lists the recorded requests: those saved in a "
+        "dialog or with 'mark', and with remember_requests = \"all\" the "
+        "last ones that showed a dialog. 'define' makes a definition from "
+        "one and adds it to the configuration, after showing the change; "
+        "'mark', run in a script, saves that script as a request; 'clear' "
+        "erases all the records.",
     )  # fmt: skip
+    rsub = p.add_subparsers(dest="action", metavar="ACTION",
+                            parser_class=_Parser)  # fmt: skip
+    p.set_defaults(action="show", domain=None, user=None)
+    r = rsub.add_parser(
+        "show", parents=[common],
+        help="the calling processes (default); with DOMAIN, also their "
+        "permission for it",
+        description="Show the processes that ran this command and, with "
+        "DOMAIN, their permission for it.",
+    )  # fmt: skip
+    _domain_user(r, domain_required=False)
+    r = rsub.add_parser(
+        "mark", parents=[common],
+        help="save the script that runs this as a request, for define",
+        description="Run in a script: save the processes that ran this "
+        "command as a request, for 'sesscred requester define'.",
+    )  # fmt: skip
+    _domain_user(r, domain_required=False)
+    for action, text in (
+        ("recent", "list the recorded requests, the saved ones with *"),
+        ("define", "make a requester definition from a recorded request"),
+        ("clear", "erase the recorded requests"),
+    ):
+        rsub.add_parser(
+            action,
+            parents=[common],
+            help=text,
+            description=text[0].upper() + text[1:] + ".",
+        )
 
     p = sub.add_parser(
         "config", parents=[common], help="check or explain the configuration",
@@ -356,7 +390,7 @@ def cmd_get(args):
 
 
 def cmd_save(args):
-    """``save``: store a cached credential in a source (exit 0 saved, 1
+    """``save``: save a cached credential in a store (exit 0 saved, 1
     not cached, cancelled or refused, 3 the store failed)."""
     from .engine import Status
 
@@ -377,7 +411,7 @@ def _when(timestamp):
 
 def _updatable(cfg, info):
     """True if a wrong password for the entry ``info`` would offer to
-    update its item: it knows the item, and its source is in the
+    update its item: it knows the item, and its store is in the
     domain's ``save`` setting."""
     save = cfg.resolve(info.domain, info.user).policy.save
     return info.source in save or "*" in save
@@ -407,6 +441,11 @@ def cmd_list(args):
             source += f" (save to {e.pending} when it works)"
         elif e.linked and _updatable(engine.config, e):
             source += " (updatable)"
+        if e.allowed:
+            who = (
+                "1 requester" if e.allowed == 1 else f"{e.allowed} requesters"
+            )
+            source += f" (allowed for {who} this session)"
         table.append(
             (
                 display(e.domain, 60),
@@ -480,19 +519,96 @@ def cmd_askpass(args):
     )
 
 
+def _mark(args):
+    """``requester mark``: save the calling processes as a request."""
+    from . import recent
+    from .config import load
+    from .process import process_chain, requester_chain
+    from .requester import Requester, matching
+    from .values import check_domain, check_user
+
+    domain = "" if args.domain is None else check_domain(args.domain)
+    user = check_user(args.user)
+    cfg = load(getattr(args, "config", None))
+    if cfg.remember_requests == "none":
+        raise UsageError('remember_requests is "none" in [prompt]')
+    raw = tuple(process_chain(os.getppid()))
+    chain = tuple(requester_chain(raw, cfg.wrappers))
+    requester = Requester(
+        chain, tuple(matching(cfg.definitions, chain)), raw, cfg.scope_limits
+    )
+    try:
+        recent.save(
+            domain,
+            user,
+            requester,
+            unsaved=cfg.remember_requests == "all",
+            answer=recent.MARKED,
+        )
+    except SessionError as e:
+        raise SessionError(f"not saved: {e}") from None
+    # Not on standard output, which may be the script's data.
+    sys.stderr.write(
+        f"sesscred: saved, with its command lines: {requester.words}\n"
+    )
+    return EXIT_OK
+
+
 def cmd_requester(args):
     """``requester``: show the process chain, what is looked through,
-    and the matching requester definitions."""
+    and the matching requester definitions; ``recent``, ``define``,
+    ``mark`` and ``clear`` work on the recorded requests."""
+    if args.action == "clear":
+        from . import recent
+
+        try:
+            erased = recent.clear()
+        except OSError as e:
+            raise SessionError(
+                f"cannot erase the recorded requests: {e.strerror or e}"
+            ) from None
+        print("Recorded requests erased." if erased
+              else "No recorded requests.")  # fmt: skip
+        return EXIT_OK
+    if args.action == "recent":
+        from . import define, recent
+        from .config import load
+
+        cfg = load(getattr(args, "config", None))
+        recent.purge(mode=cfg.remember_requests)
+        seen = recent.load()
+        if not seen:
+            print(define.no_requests(cfg))
+            return EXIT_OK
+        print("\n".join(define.lines(seen)))
+        return EXIT_OK
+    if args.action == "mark":
+        return _mark(args)
+    if args.action == "define":
+        from . import define
+
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise UsageError("requester define needs a terminal")
+        try:
+            changed = define.run(getattr(args, "config", None))
+        except EOFError:
+            sys.stderr.write("\n")
+            changed = False
+        return EXIT_OK if changed else EXIT_NONE
     from .config import load
     from .process import annotate, controlling_tty, process_chain
-    from .requester import describe_process, matching
+    from .requester import describe_process, matching, request_scope
+    from .values import display
 
     cfg = load(getattr(args, "config", None))
     raw = process_chain(os.getppid())
     notes = annotate(raw, cfg.wrappers)
     chain = [p for p, reason in notes if reason is None]
     print("Processes, nearest first (from the one that ran sesscred):")
-    for p, reason in notes:
+    inside = len(request_scope(raw, cfg.scope_limits))
+    for i, (p, reason) in enumerate(notes):
+        if i == inside:
+            print("  ---- outside the scope of the request from here:")
         mark = "  " if reason is None else "- "
         text = describe_process(p)
         if p.kind == "script":
@@ -509,11 +625,28 @@ def cmd_requester(args):
         print("Matching requester definitions:")
         for d in matched:
             label = f" ({d.label})" if d.label else ""
-            print(f"  {d.name}{label}")
+            file = cfg.requester_files.get(d.name)
+            file = f"  [{display(file.name, 100)}]" if file else ""
+            print(f"  {d.name}{label}{file}")
     elif cfg.requesters:
         print("No requester definition matches.")
     else:
         print("No requester definitions in the configuration.")
+    if args.domain is not None:
+        from .policy import decide
+        from .values import check_domain, check_user
+
+        domain = check_domain(args.domain)
+        res = cfg.resolve(domain, check_user(args.user))
+        ruling = decide(res.policy, matched, domain, res.user)
+        print(f"Permission: {ruling.decision.value} ({ruling.explain()})")
+        if ruling.overridden:
+            names = ", ".join(d.name for d in ruling.overridden)
+            print(f"  it overrides: {names}")
+        if len(ruling.possible) > 1:
+            words = sorted(d.value for d in ruling.possible)
+            print("  for an unknown user; decided again when it is known, "
+                  f"possibly: {', '.join(words)}")  # fmt: skip
     return EXIT_OK
 
 
@@ -523,25 +656,54 @@ def cmd_config(args):
     ``check`` exits 0 when there is no file at the default location
     (defaults apply) and 2 on any problem.
     """
-    from .config import EXAMPLE, config_path, describe_sources, explain, load
+    from .config import (
+        EXAMPLE,
+        config_path,
+        describe_catch_all,
+        describe_requester_files,
+        describe_stores,
+        explain,
+        load,
+    )
 
     if args.action == "example":
         sys.stdout.write(EXAMPLE)
         return EXIT_OK
     if args.action == "path":
         path, explicit = config_path(getattr(args, "config", None))
-        state = "" if path.exists() else "  (does not exist: defaults apply)"
+        state = ""
+        if not path.exists():
+            from .errors import ConfigError
+            from .reqfiles import DIRECTORY, broken_link
+
+            link = None if explicit else broken_link(path)
+            if link is not None:
+                raise ConfigError(f"{link} is a broken link", path)
+            state = "  (does not exist: defaults apply)"
+            if explicit:
+                state = "  (does not exist)"
+            elif os.path.lexists(path.parent / DIRECTORY):
+                state = (
+                    "  (does not exist: defaults and "
+                    f"{path.parent / DIRECTORY} apply)"
+                )
         print(f"{path}{state}")
         return EXIT_OK
     if args.action == "check":
         target = args.file or getattr(args, "config", None)
         path, explicit = config_path(target)
-        if not path.exists() and not explicit:
+        cfg = load(target)
+        if cfg.path is None:
             print(f"No file at {path}: built-in defaults apply.")
+            for line in describe_requester_files(cfg):
+                print(line)
             return EXIT_OK
-        cfg = load(path)
         print(f"{path}: OK")
-        for line in describe_sources(cfg):
+        for line in (
+            describe_stores(cfg)
+            + describe_requester_files(cfg)
+            + describe_catch_all(cfg)
+        ):
             print(line)
         return EXIT_OK
     cfg = load(getattr(args, "config", None))

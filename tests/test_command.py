@@ -1,0 +1,375 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Juan D. Martin
+"""The ``command`` store, with small fake password-manager scripts."""
+
+import json
+import os
+import stat
+import sys
+
+import pytest
+from helpers import no_confirm
+
+from sesscred.cache.memory import MemoryCache
+from sesscred.config import describe_stores, parse
+from sesscred.engine import Asker, Engine
+from sesscred.errors import ConfigError, StoreUnavailable
+from sesscred.prompt import Answer, Prompter
+from sesscred.requester import Requester
+from sesscred.stores import Conflict, StoreContext, capabilities
+from sesscred.stores.command import CommandStore, expand
+
+# A fake "pass": entries in STORE (a JSON file), every argv in LOG.
+FAKE_PASS = r"""
+import json, os, sys
+store, log = os.environ["FAKE_STORE"], os.environ["FAKE_LOG"]
+with open(log, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+entries = json.load(open(store)) if os.path.exists(store) else {}
+cmd, name = sys.argv[1], sys.argv[-1]
+if cmd == "show":
+    if name not in entries:
+        sys.stderr.write("Error: not in the password store (secret-ish)\n")
+        sys.exit(1)
+    sys.stdout.write(entries[name])
+elif cmd == "insert":
+    entries[name] = sys.stdin.read()
+    json.dump(entries, open(store, "w"))
+elif cmd == "fail":
+    sys.exit(2)
+elif cmd == "locked":
+    sys.stderr.write("Error: the vault is locked\n")
+    sys.exit(1)
+elif cmd == "slow":
+    import time; time.sleep(30)
+elif cmd == "json":
+    print(json.dumps({"data": {"username": "carol", "password": "j-pw"}}))
+"""
+
+
+@pytest.fixture
+def fake_pass(tmp_path, monkeypatch):
+    script = tmp_path / "fakepass"
+    script.write_text(f"#!{sys.executable}\n{FAKE_PASS}")
+    script.chmod(stat.S_IRWXU)
+    store, log = tmp_path / "store.json", tmp_path / "argv.log"
+    monkeypatch.setenv("FAKE_STORE", str(store))
+    monkeypatch.setenv("FAKE_LOG", str(log))
+
+    class Fake:
+        path = str(script)
+
+        @staticmethod
+        def entries():
+            return json.loads(store.read_text()) if store.exists() else {}
+
+        @staticmethod
+        def put(name, text):
+            data = Fake.entries()
+            data[name] = text
+            store.write_text(json.dumps(data))
+
+        @staticmethod
+        def argvs():
+            if not log.exists():
+                return []
+            return [json.loads(line) for line in log.read_text().splitlines()]
+
+    return Fake
+
+
+def settings(fake, **extra):
+    base = {
+        "get": [fake.path, "show", "{lookup}"],
+        "save": [fake.path, "insert", "-m", "-f", "{lookup}"],
+        "format": "lines",
+        "json_password": "password",
+        "json_user": "username",
+        "save_input": "password",
+        "not_found": {"exit": (1,),
+                      "message": "not in the password store"},  # fmt: skip
+        "timeout": 5,
+    }
+    base.update(extra)
+    return base
+
+
+def store(fake, **extra):
+    ctx = StoreContext(timeout=5, state_dir=None, runtime_dir=None,
+                       name="pass")  # fmt: skip
+    return CommandStore(settings(fake, **extra), ctx)
+
+
+# Templates and configuration -----------------------------------------------
+
+
+def test_expand():
+    argv = ["op", "read", "op://Private/{lookup}/password", "{user}",
+            "--x={domain}", "{{literal}}"]  # fmt: skip
+    assert expand(argv, {"lookup": "NAS", "user": None, "domain": "d"}) == [
+        "op", "read", "op://Private/NAS/password", "--x=d", "{literal}",
+    ]  # fmt: skip
+    with pytest.raises(StoreUnavailable, match="starting with '-'"):
+        expand(["pass", "show", "{domain}"], {"domain": "--help"})
+
+
+CONFIG = '[store.pass]\ntype = "command"\nget = ["pass", "show", "{lookup}"]\n'
+
+
+@pytest.mark.parametrize(
+    "text, fragment",
+    [
+        ('[store.pass]\ntype = "command"\n', 'missing required key "get"'),
+        (CONFIG.replace("{lookup}", "{path}"), 'unknown placeholder "{path}"'),
+        (CONFIG.replace("{lookup}", "{lookup"), "unbalanced brace"),
+        ('[store.pass]\ntype = "command"\nget = []\n', "expected a command"),
+        ('[defaults]\nstores = ["command"]\n', "needs a table"),
+        (CONFIG + '[defaults]\nsave = ["pass"]\n', '"pass" cannot save'),
+        (CONFIG + "format = 'xml'\n", 'expected one of "lines", "json"'),
+        (CONFIG + 'save = ["pass", "insert", "{lookup}"]\n',
+         'with "save", not_found needs the message'),
+        (CONFIG + "not_found = { exit = [1], text = 'x' }\n",
+         'unknown key "text"'),
+        (CONFIG + "not_found = { exit = [] , message = 'x' }\n",
+         "needs at least one exit code"),
+    ],
+)  # fmt: skip
+def test_configuration_problems(text, fragment):
+    with pytest.raises(ConfigError) as e:
+        parse(text)
+    assert fragment in str(e.value)
+
+
+def test_not_found_forms():
+    cfg = parse(CONFIG + "not_found = [1, 3]\n")
+    assert cfg.store_settings("pass")["not_found"] == {
+        "exit": (1, 3), "message": None,
+    }  # fmt: skip
+    cfg = parse(CONFIG + "not_found = { exit = 1, message = 'no entry' }\n")
+    assert cfg.store_settings("pass")["not_found"] == {
+        "exit": (1,), "message": "no entry",
+    }  # fmt: skip
+    assert parse(CONFIG).store_settings("pass")["not_found"] == {
+        "exit": (1,), "message": None,
+    }  # fmt: skip
+
+
+def test_capabilities_follow_the_save_command():
+    bw = ('[store.bw]\ntype = "command"\nget = ["rbw"]\n'
+          'save = ["rbw", "add"]\n'
+          "not_found = { exit = [1], message = 'no entry' }\n")  # fmt: skip
+    cfg = parse(CONFIG + bw)
+    lines = describe_stores(cfg)
+    assert "  pass: read  (type command)" in lines
+    assert "  bw: read, write  (type command)" in lines
+    assert not any(line.startswith("  command:") for line in lines)
+    assert capabilities(CommandStore) == ("read", "write")
+    assert capabilities(CommandStore, {"save": None}) == ("read",)
+    cfg = parse(CONFIG + '[[credential]]\ndomain = "d"\npass = "web/d"\n')
+    assert cfg.resolve("d").lookups == {"pass": "web/d"}
+
+
+# Reading ---------------------------------------------------------------------
+
+
+def test_find_lines_format(fake_pass):
+    fake_pass.put("web/nas", "s3cret\nlogin: alice\nurl: x\n")
+    found = store(fake_pass).find("nas.example.com", None, "web/nas")
+    assert (found.user, found.password, found.ref) == ("alice", "s3cret",
+                                                       "web/nas")  # fmt: skip
+    assert store(fake_pass).find("x", "alice", "web/nas").password == "s3cret"
+    assert store(fake_pass).find("x", "bob", "web/nas") is None
+    # Without a lookup, the domain is the entry name.
+    fake_pass.put("myhost[sudo]", "sudo-pw\n")
+    found = store(fake_pass).find("myhost[sudo]", "root", None)
+    assert (found.user, found.password) == ("root", "sudo-pw")
+
+
+def test_find_json_format(fake_pass):
+    src = store(fake_pass, get=[fake_pass.path, "json", "{lookup}"],
+                format="json", json_password="data.password",
+                json_user="data.username")  # fmt: skip
+    found = src.find("d", None, None)
+    assert (found.user, found.password) == ("carol", "j-pw")
+
+
+def test_not_found_failure_and_timeout(fake_pass):
+    assert store(fake_pass).find("missing", None, None) is None
+    with pytest.raises(StoreUnavailable, match=r"failed \(exit 2\)"):
+        store(fake_pass, get=[fake_pass.path, "fail", "x"]).find(
+            "d", None, None
+        )
+    with pytest.raises(StoreUnavailable, match="did not finish in 1s"):
+        store(fake_pass, get=[fake_pass.path, "slow", "x"],
+              timeout=1).find("d", None, None)  # fmt: skip
+    with pytest.raises(StoreUnavailable, match="not found"):
+        store(fake_pass, get=["/nonexistent/tool"]).find("d", None, None)
+
+
+def test_exit_code_alone_is_not_not_found(fake_pass):
+    locked = [fake_pass.path, "locked", "{lookup}"]
+    with pytest.raises(StoreUnavailable, match=r"failed \(exit 1\)"):
+        store(fake_pass, get=locked).find("d", None, None)
+    # So a save never overwrites an entry it could not read.
+    fake_pass.put("web/nas", "real\n")
+    with pytest.raises(StoreUnavailable):
+        store(fake_pass, get=locked).save("nas", "a", "new", None,
+                                          {"entry": "web/nas"})  # fmt: skip
+    assert fake_pass.entries()["web/nas"] == "real\n"
+    # The short form trusts the exit code alone (no save then).
+    short = store(fake_pass, get=locked, save=None,
+                  not_found={"exit": (1,), "message": None})  # fmt: skip
+    assert short.find("d", None, None) is None
+
+
+def test_error_output_is_not_logged(fake_pass, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="sesscred")
+    store(fake_pass).find("missing", None, None)
+    assert "secret-ish" not in caplog.text
+
+
+# Writing ---------------------------------------------------------------------
+
+
+def test_save_writes_through_stdin_only(fake_pass):
+    src = store(fake_pass, save_input="password-and-login")
+    saved = src.save("nas", "alice", "new-pw", None, {"entry": "web/nas"})
+    assert saved.ref == "web/nas"
+    assert fake_pass.entries()["web/nas"] == "new-pw\nlogin: alice\n"
+    assert not any("new-pw" in arg for a in fake_pass.argvs() for arg in a)
+
+
+def test_save_never_overwrites_another_password(fake_pass):
+    fake_pass.put("web/nas", "theirs\n")
+    src = store(fake_pass)
+    with pytest.raises(Conflict, match="already holds another password"):
+        src.save("nas", "alice", "mine", None, {"entry": "web/nas"})
+    assert src.save("nas", "a", "theirs", None, {"entry": "web/nas"}).ref
+    assert fake_pass.entries()["web/nas"] == "theirs\n"
+    with pytest.raises(StoreUnavailable, match="must not start with '-'"):
+        src.save("nas", "a", "pw", None, {"entry": "-rf"})
+    with pytest.raises(StoreUnavailable, match="no save command"):
+        store(fake_pass, save=None).save("nas", "a", "pw", None, {})
+
+
+def test_update(fake_pass):
+    fake_pass.put("web/nas", "old\nlogin: alice\n")
+    src = store(fake_pass)
+    src.update("web/nas", "nas", "alice", "fixed", None)
+    assert fake_pass.entries()["web/nas"] == "fixed\n"
+    with pytest.raises(Conflict, match="no longer exists"):
+        src.update("web/gone", "nas", "alice", "x", None)
+    fake_pass.put("web/nas", "pw\nlogin: bob\n")
+    with pytest.raises(Conflict, match="no longer matches"):
+        src.update("web/nas", "nas", "alice", "x", None)
+
+
+# Through the engine ----------------------------------------------------------
+
+
+class Typist(Prompter):
+    name = "typist"
+
+    def __init__(self, *typed, confirm=True):
+        self.typed = list(typed)
+        self.confirmed = confirm
+
+    @classmethod
+    def usable(cls):
+        return True
+
+    def ask_credentials(self, req):
+        return Answer("alice", self.typed.pop(0))
+
+    def confirm(self, req):
+        return self.confirmed and req.accept == "Update"
+
+    def ask_text(self, req, secret=True):
+        return None
+
+    def show_form(self, req, fields):
+        return ["now" if f.key == "when" else "" for f in fields]
+
+
+def test_engine_reads_saves_and_updates(fake_pass, monkeypatch):
+    text = (f'[store.pass]\ntype = "command"\n'
+            f'get = ["{fake_pass.path}", "show", "{{lookup}}"]\n'
+            f'save = ["{fake_pass.path}", "insert", "-m", "-f",'
+            ' "{lookup}"]\n'
+            'not_found = { exit = [1], message = "not in the password'
+            ' store" }\n'
+            '[[credential]]\ndomain = "myhost[sudo]"\nstores = ["pass"]\n'
+            'save = ["pass"]\npass = "system/sudo"\n')  # fmt: skip
+    cache = MemoryCache()
+    me = os.getpid()
+
+    def engine(*typed):
+        return Engine(parse(no_confirm(text)), cache=cache,
+                      prompter=Typist(*typed),
+                      requester=Requester((), ()),
+                      asker=Asker(me, 0))  # fmt: skip
+
+    # Not in pass: typed, then saved (form: "now").
+    r = engine("first").get("myhost[sudo]", "alice")
+    assert r.source == "prompt"
+    assert fake_pass.entries()["system/sudo"] == "first\n"
+    hit = cache.get("myhost[sudo]", "alice")
+    assert (hit.source, hit.ref) == ("pass", "system/sudo")
+    # Found in pass next time (another session: empty cache).
+    cache.clear()
+    r = engine().get("myhost[sudo]", "alice")
+    assert r.source == "pass" and r.credential.password == "first"
+    # A retry offers to update that entry.
+    r = engine("second").get("myhost[sudo]", "alice", retry=True)
+    assert r.credential.password == "second"
+    assert fake_pass.entries()["system/sudo"] == "second\n"
+
+
+# With the real pass ---------------------------------------------------------
+
+
+@pytest.fixture
+def real_pass(tmp_path, monkeypatch):
+    """A throwaway GPG home (a key without passphrase) and password
+    store; the user's own keys and store are never used."""
+    import shutil
+    import subprocess
+
+    if not (shutil.which("pass") and shutil.which("gpg")):
+        pytest.skip("pass or gpg is not installed")
+    gnupg = tmp_path / "gnupg"
+    gnupg.mkdir(mode=0o700)
+    store = tmp_path / "store"
+    monkeypatch.setenv("GNUPGHOME", str(gnupg))
+    monkeypatch.setenv("PASSWORD_STORE_DIR", str(store))
+    monkeypatch.delenv("PASSWORD_STORE_GPG_OPTS", raising=False)
+    subprocess.run(
+        ["gpg", "--batch", "--passphrase", "", "--quick-gen-key",
+         "sesscred test <test@example.com>", "default", "default", "never"],
+        check=True, capture_output=True, timeout=120,
+    )  # fmt: skip
+    subprocess.run(["pass", "init", "test@example.com"], check=True,
+                   capture_output=True, timeout=60)  # fmt: skip
+    yield store
+    subprocess.run(["gpgconf", "--kill", "gpg-agent"], capture_output=True)
+
+
+def test_real_pass(real_pass):
+    ctx = StoreContext(timeout=60, state_dir=None, runtime_dir=None,
+                       name="pass")  # fmt: skip
+    src = CommandStore({
+        "get": ["pass", "show", "{lookup}"],
+        "save": ["pass", "insert", "-m", "-f", "{lookup}"],
+        "format": "lines", "save_input": "password-and-login",
+        "not_found": {"exit": (1,), "message": "is not in the password store"},
+        "timeout": 60,
+    }, ctx)  # fmt: skip
+    assert src.find("nas", None, "web/nas") is None
+    src.save("nas", "alice", "s3cret pw", None, {"entry": "web/nas"})
+    assert (real_pass / "web" / "nas.gpg").exists()
+    found = src.find("nas", None, "web/nas")
+    assert (found.user, found.password) == ("alice", "s3cret pw")
+    src.update("web/nas", "nas", "alice", "fixed", None)
+    assert src.find("nas", "alice", "web/nas").password == "fixed"

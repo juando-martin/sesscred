@@ -307,6 +307,7 @@ def run(prompt, *, config=None, name=None):
         int: 0 with an answer (including "yes"); 1 without one, for a
         refused yes/no question (``no`` is printed too) or on error.
     """
+    from . import recent
     from .config import load
     from .engine import TITLE, Asker, Engine
     from .errors import SesscredError
@@ -347,6 +348,7 @@ def run(prompt, *, config=None, name=None):
             if prompter is None:
                 log.warning("no dialog available")
                 return 1
+            recent.purge(mode=cfg.remember_requests)
             req = Request(
                 title=TITLE,
                 message=text or "Input requested",

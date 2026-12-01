@@ -20,7 +20,7 @@ $ sudo -A systemctl restart nginx     # with SUDO_ASKPASS=sesscred-askpass
   shared by everything you start from your login and disappears when
   you log out. Passwords are never written to disk.
 - **Password manager first.** KeePassXC is asked before you are (more
-  sources can be added as plug-ins).
+  stores can be added as plug-ins).
 - **You decide who gets what.** A credential can require your approval
   before it is released, also from the cache; the dialog shows which
   program is asking. Programs can be trusted or blocked per domain.
@@ -45,7 +45,7 @@ pip install "sesscred[keyring]"       # the python-keyring backend
 Python 3.11 or later on Linux. Dialogs use `zenity`, `kdialog` or `yad`
 when a display is available, otherwise the terminal. For KeePassXC,
 enable *Browser Integration* in its settings; the first time, KeePassXC
-asks you to approve the connection. The `secretservice` source reads
+asks you to approve the connection. The `secretservice` store reads
 the desktop keyring (gnome-keyring, KWallet 6, KeePassXC's Secret
 Service) through D-Bus.
 
@@ -119,8 +119,8 @@ Optional: `~/.config/sesscred/config.toml` (or `$SESSCRED_CONFIG`, or
 
 ```toml
 [defaults]                    # every domain...
-sources = ["keepassxc"]       # ask KeePassXC before asking you
-confirm = true                # ask me before handing out a stored password
+stores = ["keepassxc"]       # ask KeePassXC before asking you
+otherwise = "ask"             # ask me before handing out a password
 trusted = ["backup"]          # ...except to these requesters
 
 [[credential]]                # ...unless the first matching block says otherwise
@@ -140,9 +140,9 @@ chain = ["backup.sh", "sudo"] # backup.sh ran sudo, which asked sesscred
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `sources` | `[]` | Password sources to ask, in order. |
+| `stores` | `[]` | Password stores to ask, in order. |
 | `cache` | `true` | `true`: until logout; `false`: never; `"8h"`: at most that long. |
-| `confirm` | `false` | Ask before releasing a credential you did not just type. |
+| `otherwise` | `"ask"` | If no requester decides: `"ask"`, `"allow"` or `"deny"`. |
 | `trusted` | `[]` | Requesters that need no confirmation. |
 | `blocked` | `[]` | Requesters always refused. |
 | `input` | `true` | Whether you may be asked to type it. |
@@ -151,6 +151,11 @@ Each setting comes from the first `[[credential]]` block matching the
 domain (and user), else from `[defaults]`, else the default above. In
 domains and requester patterns `*` is the only wildcard, so
 `myhost[sudo]` means exactly that.
+
+**Permissions.** A `[requester.NAME]` may list domains it is refused
+(`deny`), that need your "yes" (`ask`) or that it gets without asking
+(`allow`). Of the requesters that match, the highest `priority` (default
+50) decides; `trusted` beats them all except a `final = true` deny.
 
 **Requesters.** `chain` lists processes from the outside in; the last one
 is the process that called sesscred, and `"..."` stands for any number of
@@ -167,6 +172,11 @@ worked (sudo or ssh did not ask again). A wrong stored password is
 updated in place after a retry, when you agree. `sesscred save DOMAIN`
 stores a cached credential at any time.
 
+**Password-manager tools.** A `[store.NAME]` with `type = "command"`
+runs a tool such as `pass`, `rbw` or `op` (`get = ["pass", "show",
+"{lookup}"]`, optionally a `save` command), without a shell and with
+passwords only on its standard input and output.
+
 **git and Python programs.** `git config --global credential.helper
 sesscred` makes git ask sesscred (and tell it when a password worked or
 was refused). With the `keyring` extra, programs using python-keyring
@@ -180,11 +190,11 @@ that looks like a host name is searched even without a lookup.
 
 Other tables: `[prompt]` (`ui = ["zenity", "kdialog", "yad", "tty"]`,
 `timeout = 120`), `[session]` (`name`, for independent caches like
-`-n NAME`), `[source.keepassxc]` (`unlock = true` to show KeePassXC's
-unlock dialog, `socket`, `timeout`), `[source.secretservice]`
+`-n NAME`), `[store.keepassxc]` (`unlock = true` to show KeePassXC's
+unlock dialog, `socket`, `timeout`), `[store.secretservice]`
 (`unlock`, `timeout`, `search`, `collection` for saved items; lookups
-`secretservice = "SERVICE"` or `{ ATTR = "VALUE" }`), `[source.NAME]`
-with `type = "..."` for a second instance of a source, and `wrappers`
+`secretservice = "SERVICE"` or `{ ATTR = "VALUE" }`), `[store.NAME]`
+with `type = "..."` for a second instance of a store, and `wrappers`
 (extra programs to look through, like `env` and `timeout` already
 are).
 

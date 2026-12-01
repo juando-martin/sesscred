@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
-"""The Secret Service source: unit tests with a fake bus, integration
+"""The Secret Service store: unit tests with a fake bus, integration
 tests with a real gnome-keyring on a private session bus."""
 
 import dataclasses
@@ -10,19 +10,20 @@ import subprocess
 import time
 
 import pytest
+from helpers import no_confirm
 
 from sesscred.cache.memory import MemoryCache
 from sesscred.config import parse
 from sesscred.engine import Engine
-from sesscred.errors import ConfigError, SourceUnavailable
-from sesscred.sources import Conflict
+from sesscred.errors import ConfigError, StoreUnavailable
+from sesscred.stores import Conflict
 from sesscred.requester import Requester
-from sesscred.sources import SourceContext, registry
-from sesscred.sources.secretservice import (
+from sesscred.stores import StoreContext, registry
+from sesscred.stores.secretservice import (
     CONVENTIONS,
     SCHEMA,
     Item,
-    SecretServiceSource,
+    SecretServiceStore,
 )
 
 # Fake bus ----------------------------------------------------------------
@@ -57,7 +58,7 @@ class FakeBus:
     def unlock(self, paths):
         self.unlocks.append(list(paths))
         if FakeBus.on_unlock == "timeout":
-            raise SourceUnavailable("not answered in time")
+            raise StoreUnavailable("not answered in time")
         if FakeBus.on_unlock == "dismiss":
             return []
         for path in paths:
@@ -91,18 +92,18 @@ def fake_bus(monkeypatch):
     FakeBus.items = {}
     FakeBus.on_unlock = "ok"
     FakeBus.made = []
-    monkeypatch.setattr(SecretServiceSource, "BUS", FakeBus)
+    monkeypatch.setattr(SecretServiceStore, "BUS", FakeBus)
 
 
-def source(**settings):
+def store(**settings):
     base = {"unlock": True, "timeout": None, "search": tuple(CONVENTIONS)}
     base.update(settings)
-    ctx = SourceContext(timeout=7, state_dir=None, runtime_dir=None)
-    return SecretServiceSource(base, ctx)
+    ctx = StoreContext(timeout=7, state_dir=None, runtime_dir=None)
+    return SecretServiceStore(base, ctx)
 
 
 def find(domain, user=None, lookup=None, **settings):
-    src = source(**settings)
+    src = store(**settings)
     try:
         return src.find(domain, user, lookup)
     finally:
@@ -123,7 +124,7 @@ def find(domain, user=None, lookup=None, **settings):
     ],
 )  # fmt: skip
 def test_lookup_is_checked(value, expected):
-    assert SecretServiceSource.check_lookup(value) == expected
+    assert SecretServiceStore.check_lookup(value) == expected
 
 
 @pytest.mark.parametrize(
@@ -139,13 +140,13 @@ def test_lookup_is_checked(value, expected):
 )
 def test_bad_lookups(value):
     with pytest.raises(ValueError):
-        SecretServiceSource.check_lookup(value)
+        SecretServiceStore.check_lookup(value)
 
 
 def test_settings_are_checked():
-    text = "[source.secretservice]\n"
+    text = "[store.secretservice]\n"
     cfg = parse(text + 'search = ["network"]\nunlock = false\n')
-    assert cfg.source_settings("secretservice") == {
+    assert cfg.store_settings("secretservice") == {
         "unlock": False,
         "timeout": None,
         "search": ("network",),
@@ -159,7 +160,7 @@ def test_settings_are_checked():
 
 def test_is_registered():
     reg = registry()["secretservice"]
-    assert reg.cls is SecretServiceSource and reg.error is None
+    assert reg.cls is SecretServiceStore and reg.error is None
 
 
 # Conventions -------------------------------------------------------------
@@ -180,7 +181,7 @@ def test_is_registered():
     ],
 )
 def test_default_queries(domain, network):
-    src = source()
+    src = store()
     queries = {q.name: q.attributes for q in src._queries(domain, None)}
     assert queries["sesscred"] == {"xdg:schema": SCHEMA, "domain": domain}
     assert queries["keyring"] == {"service": domain}
@@ -280,7 +281,7 @@ def test_unlocked_match_avoids_the_unlock_dialog():
 
 def test_locked_and_unlock_false():
     add(1, "k", "pw", locked=True, service="d")
-    with pytest.raises(SourceUnavailable, match="locked"):
+    with pytest.raises(StoreUnavailable, match="locked"):
         find("d", unlock=False)
     assert FakeBus.made[0].unlocks == []
 
@@ -290,14 +291,14 @@ def test_dismissed_unlock_tries_the_next_convention_then_gives_up():
     add(2, "n", "net-pw", server="example.com")
     FakeBus.on_unlock = "dismiss"
     assert find("example.com").password == "net-pw"
-    with pytest.raises(SourceUnavailable, match="locked"):
+    with pytest.raises(StoreUnavailable, match="locked"):
         find("example.com", search=("keyring",))
 
 
 def test_unlock_timeout_is_unavailability():
     add(1, "k", "pw", locked=True, service="d")
     FakeBus.on_unlock = "timeout"
-    with pytest.raises(SourceUnavailable, match="in time"):
+    with pytest.raises(StoreUnavailable, match="in time"):
         find("d")
 
 
@@ -397,14 +398,14 @@ def keyring(private_bus):
 
 @pytest.fixture
 def real_bus(monkeypatch):
-    from sesscred.sources.secretservice import Bus
+    from sesscred.stores.secretservice import Bus
 
-    monkeypatch.setattr(SecretServiceSource, "BUS", Bus)
+    monkeypatch.setattr(SecretServiceStore, "BUS", Bus)
 
 
 def engine(text):
     return Engine(
-        parse(text),
+        parse(no_confirm(text)),
         cache=MemoryCache(),
         prompter=None,
         requester=Requester((), ()),
@@ -429,12 +430,12 @@ def test_real_keyring_layouts(keyring, real_bus):
     assert found.ref.startswith("/org/freedesktop/secrets/collection/")
     assert find("git.example.com", "bob").password == "gît-pw"
     assert find("git.example.com", "carol") is None
-    lookup = SecretServiceSource.check_lookup(
+    lookup = SecretServiceStore.check_lookup(
         {"xdg:schema": "org.git.Password"}
     )
     assert find("other", None, lookup).user == "bob"
     # Through the engine, by the instance name.
-    r = engine('[defaults]\nsources = ["secretservice"]\n').get(
+    r = engine('[defaults]\nstores = ["secretservice"]\n').get(
         "nas.example.com"
     )
     assert r.ok and r.source == "secretservice"
@@ -444,16 +445,16 @@ def test_real_keyring_layouts(keyring, real_bus):
 def test_real_keyring_locked(keyring, real_bus):
     keyring.create_item("k", {"service": "d"}, b"pw")
     keyring.lock()
-    with pytest.raises(SourceUnavailable, match="locked"):
+    with pytest.raises(StoreUnavailable, match="locked"):
         find("d", unlock=False)
     # The unlock dialog cannot be shown here (no prompter can start):
-    # gnome-keyring dismisses it, and the source reports the lock.
-    with pytest.raises(SourceUnavailable, match="locked"):
+    # gnome-keyring dismisses it, and the store reports the lock.
+    with pytest.raises(StoreUnavailable, match="locked"):
         find("d")
 
 
 def test_no_service_on_the_bus(private_bus, real_bus):
-    with pytest.raises(SourceUnavailable, match="no Secret Service"):
+    with pytest.raises(StoreUnavailable, match="no Secret Service"):
         find("d")
 
 
@@ -463,7 +464,7 @@ def test_no_session_bus(real_bus, tmp_path, monkeypatch):
     monkeypatch.setenv(
         "DBUS_SESSION_BUS_ADDRESS", f"unix:path={tmp_path}/none"
     )
-    with pytest.raises(SourceUnavailable, match="no session bus"):
+    with pytest.raises(StoreUnavailable, match="no session bus"):
         find("d")
 
 
@@ -478,7 +479,7 @@ def test_missing_secretstorage(real_bus, monkeypatch):
         return real_import(name, *args, **kw)
 
     monkeypatch.setattr(builtins, "__import__", no_secretstorage)
-    with pytest.raises(SourceUnavailable, match=r"sesscred\[secretservice\]"):
+    with pytest.raises(StoreUnavailable, match=r"sesscred\[secretservice\]"):
         find("d")
 
 
@@ -486,7 +487,7 @@ def test_missing_secretstorage(real_bus, monkeypatch):
 
 
 def writer():
-    return source(collection="default")
+    return store(collection="default")
 
 
 def items(collection):
@@ -551,7 +552,7 @@ def test_real_save_never_overwrites_a_foreign_item(keyring, real_bus):
 def test_real_save_unknown_collection(keyring, real_bus):
     src = writer()
     try:
-        with pytest.raises(SourceUnavailable, match='no collection "Nope"'):
+        with pytest.raises(StoreUnavailable, match='no collection "Nope"'):
             src.save("d", "u", "p", None, {"label": "x", "collection": "Nope"})
     finally:
         src.close()
@@ -582,7 +583,7 @@ def test_real_locked_collection_is_not_written(keyring, real_bus):
     keyring.lock()
     src = writer()
     try:
-        with pytest.raises(SourceUnavailable, match="locked"):
+        with pytest.raises(StoreUnavailable, match="locked"):
             src.save(
                 "d", "u", "p", None, {"label": "x", "collection": "default"}
             )
@@ -612,10 +613,8 @@ def test_real_engine_saves_what_was_typed(keyring, real_bus):
         def show_form(self, req, fields):
             return ["" if f.key != "when" else "now" for f in fields]
 
-    text = (
-        '[defaults]\nsources = ["secretservice"]\nsave = ["secretservice"]\n'
-    )
-    e = Engine(parse(text), cache=MemoryCache(), prompter=Typist(),
+    text = '[defaults]\nstores = ["secretservice"]\nsave = ["secretservice"]\n'
+    e = Engine(parse(no_confirm(text)), cache=MemoryCache(), prompter=Typist(),
                requester=Requester((), ()))  # fmt: skip
     assert e.get("nas.example.com").credential == ("alice", "typed-pw")
     (item,) = keyring.get_all_items()

@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 authors = [{name = "Juan D. Martin"}]
 keywords = ["credentials", "password", "askpass", "sudo", "ssh", "keyring",
             "keepassxc", "session"]
-dependencies = ["linux-keyctl>=1.1", "argcomplete>=3.0"]
+dependencies = ["linux-keyctl>=1.2", "argcomplete>=3.0"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -40,11 +40,13 @@ Changelog = "https://github.com/juando-martin/sesscred/blob/main/CHANGES.md"
 keepassxc = ["PyNaCl>=1.5"]
 secretservice = ["secretstorage>=3.3"]
 keyring = ["keyring>=25"]
+edit = ["tomlkit>=0.12"]
 docs = ["sphinx>=8,<10"]
 dev = [
     "PyNaCl>=1.5",
     "secretstorage>=3.3",
     "keyring>=25",
+    "tomlkit>=0.12",
     "pytest>=8",
     "pexpect>=4.8",
     "black>=26,<27",
@@ -56,9 +58,10 @@ sesscred = "sesscred.cli:main"
 sesscred-askpass = "sesscred.askpass:main"
 git-credential-sesscred = "sesscred.gitcred:main"
 
-[project.entry-points."sesscred.sources"]
-keepassxc = "sesscred.sources.keepassxc:KeePassXCSource"
-secretservice = "sesscred.sources.secretservice:SecretServiceSource"
+[project.entry-points."sesscred.stores"]
+keepassxc = "sesscred.stores.keepassxc:KeePassXCStore"
+secretservice = "sesscred.stores.secretservice:SecretServiceStore"
+command = "sesscred.stores.command:CommandStore"
 
 [project.entry-points."keyring.backends"]
 sesscred = "sesscred.pykeyring"
