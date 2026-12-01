@@ -20,6 +20,7 @@ processes. Matching is a safety check, not authentication (DESIGN §2).
 import hashlib
 import json
 import os
+import shlex
 from dataclasses import dataclass
 from typing import Optional
 
@@ -138,7 +139,14 @@ def fingerprint(processes, raw=(), limits=()):
     data = json.dumps(
         [
             bool((raw or processes)[0].tty_nr),
-            [[p.path, p.args, p.verified] for p in chosen],
+            [
+                [
+                    p.path,
+                    p.args if p.arg_list is None else p.arg_list,
+                    p.verified,
+                ]
+                for p in chosen
+            ],
         ],
         separators=(",", ":"),
         ensure_ascii=False,
@@ -151,29 +159,54 @@ class Element:
     """One process pattern of a chain.
 
     Written ``"PATTERN"`` or ``{ path = "PATTERN", args = "PATTERN" }``
-    in the configuration.
+    in the configuration; ``args`` may be a list of patterns.
     """
 
     #: Matched with :meth:`~sesscred.values.Pattern.match_path`.
     path: Pattern
     #: Matched against the joined arguments; None matches any, ``""``
-    #: only a process without arguments.
+    #: only a process without arguments. A tuple is matched one by one:
+    #: a :class:`~sesscred.values.Pattern` or ``""`` (an empty argument)
+    #: for each, and :data:`ANY` at the end for any more.
     args: object = None
 
-    def match(self, process):
+    def match(self, process, unsure=False):
         """Return True if ``process`` (a :class:`~sesscred.process.Process`)
-        matches the path and, if given, the arguments."""
+        matches the path and, if given, the arguments. If these are not
+        known, ``unsure`` is returned."""
         if not self.path.match_path(process.path, process.verified):
             return False
+        if self.args is None:
+            return True
+        if isinstance(self.args, tuple):
+            if process.arg_list is None:
+                return unsure
+            return self._match_list(process.arg_list)
+        if process.args is None:
+            return unsure
         if self.args == "":
             return process.args == ""
-        return self.args is None or self.args.match(process.args)
+        return self.args.match(process.args)
+
+    def _match_list(self, arguments):
+        """Match the ``args`` tuple."""
+        patterns = self.args
+        if patterns and patterns[-1] == ANY:
+            patterns = patterns[:-1]
+            arguments = arguments[: len(patterns)]
+        return len(patterns) == len(arguments) and all(
+            a == "" if p == "" else p.match(a)
+            for p, a in zip(patterns, arguments)
+        )
 
     def __str__(self):
         if self.args is None:
             return self.path.text
-        if self.args == "":
+        if self.args in ("", ()):
             return f"{self.path.text} (no arguments)"
+        if isinstance(self.args, tuple):
+            words = [getattr(a, "text", a) for a in self.args]
+            return f"{self.path.text} [{', '.join(map(repr, words))}]"
         return f"{self.path.text} {self.args.text}"
 
 
@@ -306,8 +339,9 @@ class Definition:
         }
 
     def may_match(self, processes):
-        """Return True if it matches a chain, or could match if further
-        processes, unknown here, had started the outermost one."""
+        """Return True if it matches a chain, or could match: further
+        processes, unknown here, may have started the outermost one, and
+        arguments that are not known may be any."""
         pattern = tuple(reversed(self.chain))
         return _match(pattern, 0, processes, 0, more=True)
 
@@ -326,7 +360,7 @@ def _match(pattern, pi, processes, ci, more=False):
         )
     if ci == len(processes):
         return more
-    return element.match(processes[ci]) and _match(
+    return element.match(processes[ci], more) and _match(
         pattern, pi + 1, processes, ci + 1, more
     )
 
@@ -362,12 +396,18 @@ def matching(definitions, processes):
     return [d for d in definitions if d.match(processes)]
 
 
+def argument_text(p):
+    """The arguments of a process for display, quoted as in a shell where
+    needed (not sanitised); joined if not known one by one."""
+    return p.args if p.arg_list is None else shlex.join(p.arg_list)
+
+
 def describe_process(p, limit=80):
     """Return one display line for a process: path, arguments (at most
     ``limit`` characters) and PID, sanitised."""
     text = display(p.path, max(120, limit))
     if p.args:
-        text += " " + cut(p.args, limit)
+        text += " " + cut(argument_text(p), limit)
     return f"{text}  (pid {p.pid})"
 
 

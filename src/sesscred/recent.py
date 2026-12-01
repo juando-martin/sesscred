@@ -18,6 +18,7 @@ import os
 import secrets
 import time
 from dataclasses import dataclass, replace
+from typing import Optional
 
 from .errors import SesscredError, SessionError
 
@@ -46,12 +47,15 @@ class SeenProcess:
 
     #: As :attr:`sesscred.process.Process.path`.
     path: str
-    #: As :attr:`sesscred.process.Process.args`.
-    args: str
+    #: As :attr:`sesscred.process.Process.args`; None if not known.
+    args: Optional[str]
     #: As :attr:`sesscred.process.Process.verified`.
     verified: bool
     #: True if it ran a script.
     script: bool = False
+    #: As :attr:`sesscred.process.Process.arg_list`; None in records from
+    #: before it was recorded.
+    arg_list: Optional[tuple] = None
 
     @property
     def name(self):
@@ -117,12 +121,21 @@ def usable():
         return False
 
 
+def _arg_list(item):
+    """The argument list of a process in its JSON form; None if absent or
+    not what its arguments say."""
+    out = item.get("arg_list")
+    if not isinstance(out, list) or not all(isinstance(a, str) for a in out):
+        return None
+    return tuple(out) if " ".join(out) == item["args"] else None
+
+
 def _decode(item):
     """A :class:`Seen` from its JSON form; None if malformed."""
     try:
         processes = tuple(
             SeenProcess(str(p["path"]), str(p["args"]), p["verified"] is True,
-                        p.get("script") is True)
+                        p.get("script") is True, _arg_list(p))
             for p in item["processes"]
         )  # fmt: skip
         user = item["user"]
@@ -181,7 +194,8 @@ def _encode(s):
         "words": s.words, "answer": s.answer,
         "processes": [
             {"path": p.path, "args": p.args, "verified": p.verified,
-             "script": p.script}
+             "script": p.script,
+             "arg_list": None if p.arg_list is None else list(p.arg_list)}
             for p in s.processes
         ],
         **({"saved": True, "id": s.id} if s.saved else {}),
@@ -276,7 +290,8 @@ def _seen(domain, user, requester, answer):
         raise SessionError("a command line is too long")
     return Seen(
         time.time(), domain, user,
-        tuple(SeenProcess(p.path, p.args, p.verified, p.kind == "script")
+        tuple(SeenProcess(p.path, p.args, p.verified, p.kind == "script",
+                          p.arg_list)
               for p in chain),
         requester.words, answer,
     )  # fmt: skip
@@ -315,7 +330,16 @@ def record(domain, user, requester, answer):
 
 def _same(a, b):
     """True for requests of the same processes for the same credential."""
-    return (a.domain, a.user, a.processes) == (b.domain, b.user, b.processes)
+    if (a.domain, a.user) != (b.domain, b.user):
+        return False
+    if len(a.processes) != len(b.processes):
+        return False
+    for p, q in zip(a.processes, b.processes):
+        if p.arg_list is None or q.arg_list is None:  # from before
+            p, q = replace(p, arg_list=None), replace(q, arg_list=None)
+        if p != q:
+            return False
+    return True
 
 
 def save(domain, user, requester, unsaved=True, answer=UNANSWERED):

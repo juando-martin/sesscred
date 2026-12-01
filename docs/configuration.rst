@@ -90,6 +90,18 @@ match the arguments too. A pattern containing ``/`` matches a full
 path, otherwise a program or script name. Programs whose executable
 cannot be read, such as ``sudo``, match only by name.
 
+``args`` as a string is matched against the arguments joined by spaces,
+so ``args = "--mount *"`` also matches ``--mount x --force``. As a list it
+has one pattern per argument, and must match each of them; ``"..."`` at
+the end means "and any more", and ``[]`` no arguments::
+
+   chain = [{ path = "/home/alice/bin/nas.sh", args = ["--mount", "*"] }, "sudo"]
+
+In both, ``*`` is always a wildcard: a literal one cannot be written.
+Empty arguments at the end of a command line are not seen: a list cannot
+end with ``""``, and ``["--mount", "*"]`` does not match ``--mount ""``
+(write ``["--mount", "..."]``).
+
 When finding the requester, sesscred looks through shells without a
 script, subshells, and wrappers (``env``, ``nice``, ``ionice``,
 ``nohup``, ``setsid``, ``stdbuf``, ``timeout``, ``time``, ``flock``,

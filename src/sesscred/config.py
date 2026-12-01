@@ -173,6 +173,37 @@ PROMPT = {
 }
 
 
+def _args(value):
+    """Check the ``args`` of a chain element.
+
+    Returns:
+        What :attr:`sesscred.requester.Element.args` holds.
+    """
+    if value is None or value == "":
+        return value
+    if not isinstance(value, list):
+        return Pattern(value)
+    out = []
+    for i, item in enumerate(value):
+        if item == "":
+            out.append("")
+        elif item != ANY:
+            try:
+                out.append(Pattern(item))
+            except ValueError as e:
+                raise ValueError(f"args, item {i + 1}: {e}") from None
+        elif i < len(value) - 1:
+            raise ValueError('args: "..." is only allowed at the end')
+        else:
+            out.append(ANY)
+    if out and out[-1] == "":
+        raise ValueError(
+            'args: "" cannot be the last: empty arguments at the end of a '
+            "command line are not seen"
+        )
+    return tuple(out)
+
+
 def _chain(value):
     """Check function for a requester ``chain`` (DESIGN §8.4).
 
@@ -205,12 +236,8 @@ def _chain(value):
             if "path" not in item:
                 raise ValueError(f'{where}: missing "path"')
             try:
-                args = item.get("args")
                 out.append(
-                    Element(
-                        Pattern(item["path"]),
-                        Pattern(args) if args not in (None, "") else args,
-                    )
+                    Element(Pattern(item["path"]), _args(item.get("args")))
                 )
             except ValueError as e:
                 raise ValueError(f"{where}: {e}") from None

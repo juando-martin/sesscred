@@ -19,6 +19,7 @@ from .requester import (
     SHOW_COMMAND,
     SHOW_LABEL,
     _actor,
+    argument_text,
     is_agent,
     short_path,
 )
@@ -246,7 +247,7 @@ def what_for(p):
     if text is not None:
         return text
     text = f"running: {short_path(p.path)}"
-    return f"{text} {cut(p.args, LINE)}" if p.args else text
+    return f"{text} {cut(argument_text(p), LINE)}" if p.args else text
 
 
 def leading(matched, ruling=None):
@@ -319,7 +320,8 @@ def short(requester, wants, ruling=None):
     if subject is not None:
         lines.append(what_for(subject))
     elif named_only is not None and named_only.args:
-        lines.append(cut(f"with arguments: {named_only.args}", LINE))
+        words = argument_text(named_only)
+        lines.append(cut(f"with arguments: {words}", LINE))
     outer = requester.scoped[covered:]
     if outer:
         lines.append(cut("started by: " + _actor(outer[0]), 2 * LINE))

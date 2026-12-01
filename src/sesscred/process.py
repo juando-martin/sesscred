@@ -149,6 +149,9 @@ class Process:
     #: ``"script"``, ``"program"``, or ``"interpreter"`` (a shell or
     #: interpreter with no script file: interactive, ``-c``, stdin).
     kind: str
+    #: The arguments one by one, a tuple; None if not known. Empty ones
+    #: at the end cannot be told from padding and are left out.
+    arg_list: Optional[tuple] = None
 
     @property
     def verified(self):
@@ -269,7 +272,7 @@ def find_script(family, args):
     return None
 
 
-def describe_command(exe, argv, cwd):
+def identify(exe, argv, cwd):
     """Work out what a process is (DESIGN §8.2).
 
     - An interpreter running a script is identified by the script,
@@ -289,7 +292,8 @@ def describe_command(exe, argv, cwd):
         cwd: Working directory, or None.
 
     Returns:
-        tuple: ``(path, args, kind)`` as in :class:`Process`.
+        tuple: ``(path, arguments, kind)``: :attr:`Process.path`,
+        :attr:`Process.arg_list` and :attr:`Process.kind`.
     """
     argv0 = argv[0] if argv else ""
     rest = list(argv[1:])
@@ -298,7 +302,7 @@ def describe_command(exe, argv, cwd):
             argv0, rest = rest[0], rest[1:]  # "busybox APPLET ARGS"
         family = interpreter_family(None, argv0)
         if family is None:
-            return argv0, " ".join(rest), "program"
+            return argv0, tuple(rest), "program"
     else:
         family = interpreter_family(exe, argv0)
     if family is not None:
@@ -307,13 +311,19 @@ def describe_command(exe, argv, cwd):
             if argv0 and interpreter_family(None, argv0) is None:
                 # The process renamed itself (setproctitle): its name
                 # is more telling than the interpreter's.
-                return argv0, " ".join(rest), "program"
-            return exe or argv0, " ".join(rest), "interpreter"
+                return argv0, tuple(rest), "program"
+            return exe or argv0, tuple(rest), "interpreter"
         script = rest[index]
         if not os.path.isabs(script) and cwd:
             script = os.path.normpath(os.path.join(cwd, script))
-        return script, " ".join(rest[index + 1 :]), "script"
-    return exe or argv0, " ".join(rest), "program"
+        return script, tuple(rest[index + 1 :]), "script"
+    return exe or argv0, tuple(rest), "program"
+
+
+def describe_command(exe, argv, cwd):
+    """As :func:`identify`, with the arguments joined by spaces."""
+    path, arguments, kind = identify(exe, argv, cwd)
+    return path, " ".join(arguments), kind
 
 
 def _read(path):
@@ -374,7 +384,7 @@ def read_process(pid, proc="/proc"):
     cwd = _readlink(os.path.join(base, "cwd"))
     if not argv:
         argv = (comm,)
-    path, args, kind = describe_command(exe, argv, cwd)
+    path, arguments, kind = identify(exe, argv, cwd)
     return Process(
         pid=pid,
         ppid=ppid,
@@ -385,8 +395,9 @@ def read_process(pid, proc="/proc"):
         cwd=cwd,
         tty_nr=tty_nr,
         path=path,
-        args=args,
+        args=" ".join(arguments),
         kind=kind,
+        arg_list=arguments,
     )
 
 

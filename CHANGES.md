@@ -56,7 +56,10 @@
   default; `"all"` records every dialog, `"none"` nothing. Records hold
   command lines, which may hold secrets: they are only kept in memory
   (tmpfs), until logout or `sesscred requester clear`. In a chain,
-  `args = ""` means no arguments.
+  `args = ""` means no arguments, and a list, `args = ["--mount", "*"]`,
+  has one pattern per argument (`"..."` at the end: any more). `define`
+  writes exact arguments as a list, and "Allow for this session" tells an
+  argument `a b` from `a` and `b`.
 - Requires linux-keyctl 1.2.
 - Prompters: `Prompter.has_more`; `Prompter.choose()` for three-way questions (zenity extra
   button, yad, kdialog yes/no/cancel, terminal `[y/s/N]`).

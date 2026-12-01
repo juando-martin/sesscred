@@ -23,7 +23,7 @@ from pathlib import Path
 from .config import _chain, _name, config_path, load, parse
 from .errors import ConfigError, SesscredError
 from .policy import decide
-from .requester import AGENTS, ANY, Definition, matching
+from .requester import AGENTS, ANY, Definition, argument_text, matching
 from .values import display
 
 #: The two argument choices that are not patterns.
@@ -51,7 +51,39 @@ def element(process, args=EXACT):
         raise Refused(f"{display(path, 100)!r} contains *, a wildcard")
     if args == ANY_ARGS:
         return path if path != ANY else {"path": path}
-    return {"path": path, "args": process.args if args == EXACT else args}
+    if args != EXACT:
+        return {"path": path, "args": args}
+    if _as_text(process):
+        return {"path": path, "args": process.args}
+    return {"path": path, "args": list(process.arg_list)}
+
+
+def _as_text(process):
+    """True if its exact arguments must be written as joined text: they
+    are not known one by one, or one is ``"..."``, not literal there."""
+    return process.arg_list is None or ANY in process.arg_list
+
+
+def _problem(process, args):
+    """Why an arguments choice cannot be written, or None."""
+    try:
+        value = element(process, args)
+        _chain([value])
+        for text in _texts(value):
+            text.encode("utf-8")
+    except UnicodeEncodeError:
+        return "it is not valid UTF-8"
+    except (Refused, ValueError) as e:
+        return str(e)
+    return None
+
+
+def _texts(value):
+    """Every string in a TOML value."""
+    if isinstance(value, str):
+        return [value]
+    parts = value.values() if isinstance(value, dict) else value
+    return [text for part in parts for text in _texts(part)]
 
 
 def build_chain(processes, choices):
@@ -76,6 +108,10 @@ def build_chain(processes, choices):
             chain.append(ANY)
     try:
         _chain(chain)
+        for text in _texts(chain):
+            text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise Refused("a path or argument is not valid UTF-8") from None
     except ValueError as e:
         raise Refused(f"cannot express this chain: {e}") from None
     return chain
@@ -95,8 +131,14 @@ def warnings(processes, choices, chain):
         name = display(processes[i].name, 60)
         if args == ANY_ARGS:
             out.append(f"{name} matches with any arguments")
-        elif args == EXACT and "*" in processes[i].args:
-            out.append(f"the * in the arguments of {name} matches anything")
+        elif args == EXACT:
+            if "*" in processes[i].args:
+                out.append(
+                    f"the * in the arguments of {name} matches anything"
+                )
+            if processes[i].arg_list is not None and _as_text(processes[i]):
+                out.append(f'an argument of {name} is "...", so they are '
+                           "matched joined by spaces")  # fmt: skip
     if ANY in chain:
         out.append('"..." matches any processes in between')
     return out
@@ -130,7 +172,7 @@ def preview(chain, seen, chains):
     definition = Definition("preview", _chain(chain))
     recent = [s for s in seen if definition.match(s.processes)]
     texts = {
-        " ".join(filter(None, (c[0].path, c[0].args)))
+        " ".join(filter(None, (c[0].path, argument_text(c[0]))))
         for c in chains
         if definition.match(c)
     }
@@ -205,6 +247,7 @@ def edit(text, new_data, name, path=None):
         doc["requester"][name] = item
         result = tomlkit.dumps(doc)
         same = tomllib.loads(result) == new_data
+        result.encode("utf-8")
     except Exception as e:  # tomlkit has its own exceptions, and bugs
         raise Refused(f"cannot edit the file: {type(e).__name__}") from None
     if not same:
@@ -372,7 +415,7 @@ def _ask_processes(processes, ask, out):
             i = len(processes) - n
             box = "[x]" if i in marked else "[ ]"
             note = "" if p.verified else "  (unverified: by name only)"
-            args = f"  {display(p.args, 100)}" if p.args else ""
+            args = f"  {display(argument_text(p), 100)}" if p.args else ""
             out(f"  {box} {n}. {display(p.path, 120)}{args}{note}")
         answer = ask("Numbers to change, Enter when done: ").split()
         if not answer:
@@ -388,12 +431,22 @@ def _ask_processes(processes, ask, out):
     choices = {}
     for i in sorted(marked, reverse=True):
         p = processes[i]
-        shown = display(p.args, 200) if p.args else "(none)"
-        answer = ask(
-            f"Arguments of {display(p.name, 60)}: Enter for exactly "
-            f"{shown}, * for any, or a pattern: "
-        ).strip()
-        choices[i] = {"": EXACT, "*": ANY_ARGS}.get(answer, answer)
+        shown = display(argument_text(p), 200) if p.args else "(none)"
+        pattern = "a pattern"
+        if argument_text(p) != p.args:  # what a pattern is matched with
+            pattern += f" for the text {display(p.args, 200)}"
+        while True:
+            answer = ask(
+                f"Arguments of {display(p.name, 60)}: Enter for exactly "
+                f"{shown}, * for any, or {pattern}: "
+            ).strip()
+            choice = {"": EXACT, "*": ANY_ARGS}.get(answer, answer)
+            problem = _problem(p, choice)
+            # Other arguments do not help if it is about the path.
+            if problem is None or _problem(p, ANY_ARGS) is not None:
+                break
+            out(f"That cannot be written: {display(problem, 200)}.")
+        choices[i] = choice
     return choices
 
 
@@ -433,7 +486,7 @@ def run(config=None, ask=input, out=print):
     choices = _ask_processes(request.processes, ask, out)
     if agent is not None:
         # What the real request will have nearest, by name.
-        near = recent.SeenProcess(agent, "", False)
+        near = recent.SeenProcess(agent, None, False)
         request = dataclasses.replace(
             request, processes=(near, *request.processes)
         )
@@ -485,7 +538,8 @@ def run(config=None, ask=input, out=print):
     except Refused as e:
         out(f"Not written: {e}. Add this by hand:")
         out("")
-        out(snippet(name, table))
+        for line in snippet(name, table).split("\n"):
+            out(display(line, 2000))
         raise
     new_cfg = parse(new_text, path, requester_files=True)
     if request.domain:  # none if it was marked without one

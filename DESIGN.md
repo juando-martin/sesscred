@@ -446,12 +446,18 @@ chain = ["mount-nas.sh", "sudo"]
   none): `["backup.sh", "..."]` means "backup.sh, at any distance".
 - Each element is a pattern string, or a table
   `{ path = "PATTERN", args = "PATTERN" }` to match the arguments too
-  (`args = ""`: no arguments).
+  (`args = ""`: no arguments). A string is matched against the arguments
+  joined by spaces, so `"--mount *"` also matches `--mount x --force` and
+  an argument `a b` is the same as `a` and `b`. A list has one pattern
+  per argument (`""` for an empty one), the same number; a final `"..."`
+  stands for any more, and `[]` for none. Empty arguments at the end of a
+  command line cannot be told from padding and are not seen: a list
+  cannot end with `""`, nor does a final `"*"` match one.
 - Patterns use one wildcard, `*`, matching any run of characters;
   everything else, including `[`, `]` and `?`, is literal. A pattern
   containing `/` is matched against the full path; otherwise against
-  its basename. `args` patterns are matched against the joined
-  arguments.
+  its basename. An `args` string is matched against the joined
+  arguments, a list as above.
 - Unverified paths (§8.1) only match basename patterns: write `"sudo"`,
   not `"/usr/bin/sudo"`.
 - `label` is shown in prompts; it defaults to the definition's name.
@@ -505,7 +511,7 @@ hide from the fingerprint who ran `sudo`.
 
 The fingerprint is the SHA-256 of a canonical JSON of: whether there
 was a terminal, and the meaningful processes (§8.3) inside the scope,
-each as (path, arguments, verified). No PIDs, no terminal device. So
+each as (path, arguments one by one, verified). No PIDs, no terminal device. So
 the same script with the same arguments matches from any terminal
 window; other arguments, a verified path instead of an unverified one,
 or the same command started without a terminal (a launcher) do not.
@@ -575,8 +581,9 @@ a terminal, makes a definition from one:
 
 - The user marks the processes that count and, for each, exact
   arguments (the default), any, or a pattern. Gaps become `"..."`;
-  verified paths are full paths, others names. `args = ""` in an element
-  means "no arguments". A path containing `*` is refused, since it could
+  verified paths are full paths, others names. Exact arguments are
+  written as a list; as the joined text for a record from before, or
+  when one is `"..."`, which would not be literal (it says so). A path containing `*` is refused, since it could
   not be matched literally.
 - It shows which recent requests and which of the user's running
   processes the definition matches, and what makes it broad (only
