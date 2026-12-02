@@ -1,6 +1,9 @@
 # Changes
 
-## 0.6.0 (unreleased)
+## 0.6.0
+
+It also contains the changes once listed under 0.5.0, which was never
+released.
 
 - **Changed default: sesscred now asks before releasing any credential**
   that no requester definition decides on, cached ones included. Scripts
@@ -35,6 +38,15 @@
   check` points them out), in plug-ins and in the library. Importing
   a built-in store's own module (`sesscred.sources.keepassxc`) does not.
   Cached entries and KeePassXC associations are unaffected.
+- New store type `command`: credentials from a password manager's
+  command-line tool (`pass`, `gopass`, `rbw`, `op`, ...), configured as
+  `[store.NAME]` with `type = "command"`, a `get` command and
+  optionally a `save` command (then it can store what you type, like
+  the keyring and KeePassXC). No shell; passwords only through the
+  tool's standard input and output; `lines` or `json` output.
+  `not_found` matches "no such entry" by exit code and the tool's
+  message; a store that can save requires the message, so a locked
+  store is never mistaken for a missing entry.
 - Confirmations offer **Allow for this session**: the same requester
   (the processes in its terminal, or below the desktop session, with
   their arguments) then gets that credential without asking until it
@@ -61,20 +73,9 @@
   writes exact arguments as a list, and "Allow for this session" tells an
   argument `a b` from `a` and `b`.
 - Requires linux-keyctl 1.2.
-- Prompters: `Prompter.has_more`; `Prompter.choose()` for three-way questions (zenity extra
-  button, yad, kdialog yes/no/cancel, terminal `[y/s/N]`).
-
-## 0.5.0 (unreleased)
-
-- New store type `command`: credentials from a password manager's
-  command-line tool (`pass`, `gopass`, `rbw`, `op`, ...), configured as
-  `[store.NAME]` with `type = "command"`, a `get` command and
-  optionally a `save` command (then it can store what you type, like
-  the keyring and KeePassXC). No shell; passwords only through the
-  tool's standard input and output; `lines` or `json` output.
-  `not_found` matches "no such entry" by exit code and the tool's
-  message; a store that can save requires the message, so a locked
-  store is never mistaken for a missing entry.
+- Prompters: `Prompter.has_more`; `Prompter.choose()` for three-way
+  questions (zenity extra button, yad, kdialog yes/no/cancel, terminal
+  `[y/s/N]`).
 - Plug-in interface: `Store.NEEDS_TABLE`, `check_settings()` and
   `writable()`; `capabilities()` takes an instance's settings.
 
