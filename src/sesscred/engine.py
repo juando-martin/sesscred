@@ -502,6 +502,8 @@ class Engine:
 
     def _remember(self, domain, user, answer):
         """Record a request that showed a dialog (DESIGN §8.7)."""
+        if self.requester.defined:
+            return
         if self.config.remember_requests == "all":
             recent.record(domain, user, self.requester, answer)
 
@@ -886,18 +888,7 @@ class Engine:
     def _targets(self, names):
         """Expand ``save`` names: :data:`~sesscred.config.ANY_WRITER`
         becomes every store instance that can store credentials."""
-        out = []
-        for name in names:
-            if name == ANY_WRITER:
-                out += [
-                    n
-                    for n, _, cls in self.config.store_instances()
-                    if "write"
-                    in capabilities(cls, self.config.store_settings(n, cls))
-                ]
-            else:
-                out.append(name)
-        return list(dict.fromkeys(out))
+        return self.config.writers(names)
 
     def _choose(self, res, user, names, cached=False):
         """Pick the store to save to.

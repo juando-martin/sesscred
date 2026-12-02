@@ -69,6 +69,46 @@ or an ssh login, use ``force`` (sesscred then asks on the terminal). sudo passwo
 ``/path/to/key[ssh]``. When sudo or ssh asks again because the password
 was wrong, the helper forgets it and asks you to type it.
 
+.. _sudo-variables:
+
+Always using it, and keeping variables through sudo
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For ``sudo`` to use the helper without typing ``-A``, add to
+``~/.bash_aliases`` or ``~/.bashrc``::
+
+   alias sudo='sudo -A'
+
+sudo removes most environment variables. Do not put
+``--preserve-env=LIST`` in the alias to keep some: sudo rewrites the list
+in its own arguments, sesscred can then not tell where the command starts,
+and dialogs show all the arguments instead of the command. Tell sudo once
+in its own configuration instead:
+
+1. Open a new file there, with ``visudo``, which checks it before it is
+   used (the name must not contain a dot)::
+
+      sudo visudo -f /etc/sudoers.d/keep-env
+
+2. Write this line, with your login in place of ``alice`` and the
+   variables you want, separated by spaces, and save::
+
+      Defaults:alice env_keep += "DISPLAY XAUTHORITY SSH_AUTH_SOCK"
+
+   These are for graphical programs and the ssh agent. Without ``:alice``
+   the line is for all users. Do not keep variables that name programs to
+   run, such as ``SSH_ASKPASS``, for users who may only run some commands
+   with sudo: ssh run by root would run their program as root. For
+   yourself, if you may run anything, it only means that ssh run by root
+   asks with your helper.
+
+3. Check that they are kept (``\sudo`` is sudo without the alias)::
+
+      \sudo -A env | grep -E '^(DISPLAY|XAUTHORITY|SSH_)'
+
+4. Only then take ``--preserve-env`` out of your alias, if it was there.
+   Without the line in step 2, the variables would be lost.
+
 Configuration
 -------------
 

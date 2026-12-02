@@ -41,6 +41,33 @@ Requesters
 .. automodule:: sesscred.wording
    :members:
 
+.. automodule:: sesscred.editor.model
+   :members:
+
+.. automodule:: sesscred.editor.mainfile
+   :members:
+
+.. automodule:: sesscred.editor.general
+   :members:
+
+.. automodule:: sesscred.editor.general_view
+   :members:
+
+.. automodule:: sesscred.editor.cached
+   :members:
+
+.. automodule:: sesscred.editor.cached_view
+   :members:
+
+.. automodule:: sesscred.editor.help
+   :members:
+
+.. automodule:: sesscred.editor.blocks_view
+   :members:
+
+.. automodule:: sesscred.editor.credentials
+   :members:
+
 Cache
 -----
 

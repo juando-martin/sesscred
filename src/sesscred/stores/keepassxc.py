@@ -57,6 +57,9 @@ def _timeout(value):
     return S.integer(5, 3600)(value)
 
 
+_timeout.kind = "int"
+
+
 class KeePassXCStore(Reader, Writer):
     """Credentials from KeePassXC.
 
@@ -80,6 +83,7 @@ class KeePassXCStore(Reader, Writer):
             None,
             "Browser-integration socket path (default: the first one"
             " owned by you in the usual places).",
+            dangerous=True,
         ),
         "unlock": Setting(
             S.boolean, True, "Show KeePassXC's unlock dialog when locked."

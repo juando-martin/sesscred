@@ -158,6 +158,16 @@ nothing. ``final = true`` makes its ``deny`` hold against any priority.
    100. Only ``blocked`` and a ``final`` deny beat it. Check your
    ``trusted`` lists before relying on a ``deny``.
 
+.. warning::
+
+   **sudo asks only once in a while.** After it has got the password, it
+   does not ask again in that terminal for some time (15 minutes unless
+   ``timestamp_timeout`` in sudoers says otherwise), so sesscred is not
+   asked either. An ``allow`` for ``sudo safe-thing`` thus also lets
+   ``sudo unsafe-thing`` run after it, even with a ``deny`` for that one.
+   Permissions for single sudo commands only work as they read with
+   ``Defaults timestamp_timeout=0``, with which sudo always asks.
+
 ``sesscred requester show DOMAIN [USER]`` tells the permission of the
 place it is run from and why; ``sesscred config explain DOMAIN`` lists
 the requesters with permissions on it.
@@ -383,9 +393,20 @@ not set
 ``"label"``
    nothing besides the label.
 
+Or write your own with ``text``, in place of ``show``; ``{command}`` in it
+becomes what the nearest process does::
+
+   [requester.any-sudo]
+   label = "Administration"
+   chain = ["...", "sudo"]
+   text = "It will run: {command}"
+
 If an option of ``sudo`` or the like is not known to sesscred, all its
-arguments are shown. The line *started by* and the mark *(name not
-verified)* are always shown.
+arguments are shown. So are those of ``sudo --preserve-env=LIST``, even of
+one variable, unless the next argument contains ``=``, as sudo rewrites the
+list in a way that cannot be told from a command: keep variables as said in
+:ref:`sudo-variables` instead. The line
+*started by* and the mark *(name not verified)* are always shown.
 
 Defining a requester from a request you saw
 -------------------------------------------
@@ -407,7 +428,9 @@ Records include the command lines of the programs in the request's scope
 never records the passwords it handles. Records are only kept in memory
 (nothing is recorded unless ``$XDG_RUNTIME_DIR`` is a tmpfs; it can be
 swapped out), in a file that programs running as you can read. Saved ones
-last until you log out, at most 50. With ``"all"``, the last 20 others are
+last until you log out, at most 50. With ``"all"``, the last 20 others
+(one for each different request, and none of which a requester, even one
+that the dialog does not name, covers all the programs) are
 used for a day, and erased the next time sesscred shows a dialog or runs
 ``requester recent`` or ``define``. ``sesscred requester clear`` erases
 them all; so do those with ``"none"``.
@@ -417,8 +440,46 @@ lists the recorded requests and makes a
 ``[requester.NAME]`` from one: you choose which processes count and
 whether their arguments must be the same, it shows what else the
 definition would match, and adds it to your configuration, optionally
-with an ``allow`` for that domain and user or for every domain, after showing the change and asking. Comments are kept.
+with an ``allow`` for that domain and user or for every domain, after
+showing the change and asking: to a file of its own if you use
+``requesters.d``, else to the main file, whose comments are kept.
 ``sesscred requester recent`` only lists the requests.
+
+``sesscred edit`` (or ``sesscred requester edit``) does the same in a
+window, and also changes and removes requesters, in ``requesters.d`` or in
+the main file (it writes new ones in ``requesters.d`` if you use it). It shows, as you change it, what the requester
+would match, how the permission of each recorded request would change, the
+dialog and the file. Recorded requests can be deleted there. Nothing is allowed by default, and saving shows the
+change and asks. It needs tkinter (``python3-tk`` in Debian). **Reload** reads the files again, for example after you
+edited one. Requester files with comments or several requesters can be
+seen but not changed there; in the main file, comments are kept.
+
+Its **Credentials** page lists your ``[[credential]]`` blocks, in the
+order they are tried (those that can never match in grey), and adds,
+changes, removes and moves them, keeping the comments of the file. An
+empty field is not set: beside it is what applies then, and whether it
+comes from ``[defaults]``. As you type it shows why the change cannot be
+saved, if it cannot, and what it would give that is not given now (in
+red: a laxer ``otherwise``, a requester trusted, caching for longer...).
+That is looked for in the blocks' own domains and your recorded requests
+only, so read the change, which is always shown before it is written.
+**Try a domain** shows which block, and what policy, a request would get,
+as ``sesscred config explain``.
+
+The **General** page has every other setting: ``[defaults]``,
+``[prompt]``, ``[session]``, each store's ``[store.NAME]`` (add one with
+a name and a type, or remove it), and ``wrappers``, ``scope_limits`` and
+``requester_dir``. Settings marked (!) can release credentials without
+asking or run programs: tick **Allow dangerous changes** to change them.
+It is off each time the window opens.
+
+The **Cached** page lists what is cached in the session, by domain and
+user (no password is read), and forgets the selected entries, or all.
+``sesscred edit -n NAME`` shows another cache.
+
+Rest the pointer on a field or button, or move to it with Tab, to see
+what it is for: in a tooltip, and in the line at the bottom of the
+window.
 
 Saving what you type: ``save``
 ------------------------------

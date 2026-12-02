@@ -1,6 +1,52 @@
 # Changes
 
-## 0.6.0
+## 0.8.0
+
+The first release since 0.4.0: it also contains the changes listed under
+0.7.0 and 0.6.0, which were never published on PyPI. Among them, a
+**changed default** (0.6.0): sesscred now asks before releasing any
+credential that no requester definition decides on, and scripts without
+a display or terminal are refused then; `otherwise = "allow"` in
+`[defaults]` restores the old behaviour (see 0.6.0 below).
+
+- `sesscred edit` (also `sesscred requester edit`): the editor's window has
+  a second page, Credentials, to add, change, remove and reorder
+  `[[credential]]` blocks, keeping the file's comments. It shows what a
+  change gives that was not given (looked for in sample domains), how the
+  permissions of recorded requests change, and the whole change before
+  writing it. It can also show the block and policy for a domain.
+- The editor's **General** page changes every other setting (`[defaults]`,
+  `[prompt]`, `[session]`, stores, `wrappers`...), forms made from the
+  settings' own descriptions; stores can be added and removed. Settings
+  that can release credentials or run programs need "Allow dangerous
+  changes" ticked first.
+- Its **Cached** page lists the cached credentials by name (never reading
+  a password) and forgets some or all.
+- The editor explains each field and button: in a tooltip, and in a line
+  at the bottom of the window for the one pointed at or with the focus.
+- Requesters in the main file can be changed and removed in the editor,
+  keeping comments.
+- Blocks that can never match (an earlier one takes all they could have)
+  are marked.
+
+## 0.7.0 (not released on PyPI)
+
+- `sesscred requester edit`: a window to define requesters from recorded
+  requests, and to change or remove those in `requesters.d`, showing how
+  permissions would change, and to delete recorded requests (needs
+  tkinter).
+- `sesscred requester define` writes a file of its own when `requesters.d`
+  (or `requester_dir`) is in use; that does not need tomlkit.
+- With `remember_requests = "all"`, the same request is recorded once, and
+  one whose programs a requester covers wholly is not recorded, unless
+  saved.
+- A requester's `text` replaces the second line of dialogs, with
+  `{command}` for what will run.
+- `sudo --preserve-env=LIST` is understood when the next argument contains
+  `=`; otherwise all the arguments are shown, as the list cannot be told
+  from the command. The manual says what to do instead.
+
+## 0.6.0 (not released on PyPI)
 
 It also contains the changes once listed under 0.5.0, which was never
 released.

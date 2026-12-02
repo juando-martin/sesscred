@@ -30,14 +30,23 @@ class Setting:
         default: Value used when the key is absent. It is not checked,
             so it must already be in normalised form.
         help: One-line description, shown by documentation and the
-            future configuration editor.
+            configuration editor.
         required: True if the key must be present.
+        dangerous: True if changing it can release credentials to
+            others or run programs: the editor lets it be changed only
+            after "Allow dangerous changes" is ticked.
+
+    A check function may say what it accepts, for the editor's form:
+    ``kind`` is ``"bool"``, ``"text"``, ``"int"``, ``"choice"`` (with
+    ``options``), ``"list"`` (of names, ``item`` its check) or
+    ``"cache"``; without one, the value is typed as TOML.
     """
 
     check: Callable[[Any], Any]
     default: Any = None
     help: str = ""
     required: bool = False
+    dangerous: bool = False
 
 
 def suggestion(name, choices):
@@ -108,6 +117,9 @@ def boolean(value):
     return value
 
 
+boolean.kind = "bool"
+
+
 def string(value):
     """Check function: any string, including an empty one."""
     if not isinstance(value, str):
@@ -115,11 +127,17 @@ def string(value):
     return value
 
 
+string.kind = "text"
+
+
 def nonempty_string(value):
     """Check function: a string that is not empty or only whitespace."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError("expected a non-empty string")
     return value
+
+
+nonempty_string.kind = "text"
 
 
 def integer(low, high):
@@ -142,6 +160,7 @@ def integer(low, high):
             raise ValueError(f"must be between {low} and {high}")
         return value
 
+    check.kind = "int"
     return check
 
 
@@ -165,6 +184,7 @@ def choice(*options):
             )
         return value
 
+    check.kind, check.options = "choice", options
     return check
 
 
@@ -194,6 +214,7 @@ def list_of(item_check, allow_single=False):
                 raise ValueError(f"item {i + 1}: {e}") from None
         return tuple(out)
 
+    check.kind, check.item = "list", item_check
     return check
 
 
@@ -202,6 +223,9 @@ def pattern(value):
     if not isinstance(value, str):
         raise ValueError("expected a pattern string")
     return Pattern(value)
+
+
+pattern.kind = "text"
 
 
 def cache_value(value):
@@ -218,3 +242,6 @@ def cache_value(value):
     if isinstance(value, bool):
         return value
     return parse_duration(value)
+
+
+cache_value.kind = "cache"

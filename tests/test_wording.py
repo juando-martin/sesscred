@@ -75,6 +75,29 @@ OUTER = proc("/home/u/bin/nightly.sh", path="/home/u/bin/nightly.sh",
         ("-i id", "id"),
         ("-e /etc/fstab", "edit /etc/fstab"),
         ("--edit -u bob f g", "edit f g, as bob"),
+        # --preserve-env=LIST: sudo turns its commas into separators.
+        # Only a word with "=" is not of the list.
+        ("--preserve-env=A --user=bob id", "id, as bob"),
+        ("--preserve-env=A --preserve-env=B --user=bob id", "id, as bob"),
+        ("--preserve-env=A B=1 make", "B=1 make"),
+        ("--preserve-env=A /opt/a=b c", "/opt/a=b c"),
+        ("--preserve-env mount x", "mount x"),
+        ("--preserve-env -A mount x", "mount x"),
+        ("--preserve-env=A -A true", None),  # seen of "=A,-A true"
+        ("--preserve-env=A -- mount x", None),  # seen of "=A,-- mount x"
+        ("--preserve-env=A --preserve-env -A mount x", None),
+        ("--preserve-env=A --preserve-env=B -A mount x", None),
+        ("--preserve-env=A --preserve-env=B mount x", None),
+        ("--preserve-env=A B=1 --preserve-env=C make", None),
+        ("--preserve-env=A,B -A true", None),
+        ("--preserve-env= -A true", None),
+        ("-A --preserve-env=A -k -u bob id", None),
+        ("--preserve-env=A B -A true", None),  # seen of "=A,B -A true"
+        ("--preserve-env=A true", None),
+        ("--preserve-env=A --preserve-env=B C -A true", None),
+        ("--preserve-env=A -u bob id", None),
+        ("--preserve-env=A -i", None),
+        ("--preserve-env=A", None),
         # Unclear: everything is shown.
         ("", None),
         ("-v", None),
@@ -599,3 +622,57 @@ def test_long_lines_wrap_so_that_nothing_is_off_the_screen():
 def test_leading_spaces_do_not_make_a_tall_dialog():
     text = Request("t", " " * 100 + "x" * 400).text().split("\n")
     assert len(text) < 8 and max(map(len, text)) <= 90
+
+
+TEXT = MOUNT + "text = {}\n"
+
+
+def test_own_text():
+    chain = sudo("mount /nas"), SCRIPT
+
+    def second(text):
+        return lines(TEXT.format(text), *chain)[1]
+
+    assert second('"Mounts the NAS"') == "Mounts the NAS"
+    assert second('"Runs: {command}!"') == "Runs: mount /nas!"
+    assert second('"{command} / {command}"') == "mount /nas / mount /nas"
+    assert second('"{user} {0} %s"') == "{user} {0} %s"  # nothing else
+    unclear = lines(TEXT.format('"Runs: {command}"'), sudo("-D /x y"), SCRIPT)
+    assert unclear[1] == "Runs: sudo -D /x y"
+    own = req("m", '["mount-nas.sh"]', 'text = "Runs: {command}"')
+    assert lines(own, SCRIPT)[1] == ("Runs: /home/u/bin/mount-nas.sh --all")
+
+
+def test_own_text_hides_nothing_else():
+    shown = lines(TEXT.format('"T"'), sudo("x"), SCRIPT, OUTER)
+    assert shown == [
+        "NAS mount script" + WANTS, "T",
+        "started by: the script /home/u/bin/nightly.sh",
+    ]  # fmt: skip
+    hidden = proc("helper --x", exe=None)
+    text = req("h", '["helper"]', 'label = "H"', 'text = "T"')
+    assert lines(text, hidden) == ["H (name not verified)" + WANTS, "T"]
+
+
+def test_own_text_is_cut_and_sanitised():
+    evil = sudo("'a\x1b[2J\nb'")
+    shown = lines(TEXT.format('"x\\u001b {command}"'), evil, SCRIPT)
+    assert not set("".join(shown)) & {"\x1b", "\n"}
+    long = lines(TEXT.format(f'"{"L" * 150}: {{command}}"'), sudo("x"), SCRIPT)
+    assert "52 more characters" in long[1] and long[1].endswith("charactersx")
+    user = lines(TEXT.format('"R {command}"'), sudo("-u bob " + "y" * 150),
+                 SCRIPT)  # fmt: skip
+    assert user[1].endswith(", as bob")
+
+
+@pytest.mark.parametrize(
+    "text,match",
+    [
+        ('""', "non-empty string"),
+        ("3", "non-empty string"),
+        ('"T"\nshow = "label"', "show and text exclude each other"),
+    ],
+)
+def test_own_text_problems(text, match):
+    with pytest.raises(ConfigError, match=match):
+        parse(TEXT.format(text))

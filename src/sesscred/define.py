@@ -50,6 +50,10 @@ class Refused(SesscredError):
     exit_status = 3
 
 
+class Changed(Refused):
+    """A file is not what was read any more."""
+
+
 def element(process, args=EXACT):
     """Return the chain element (TOML value) for a process.
 
@@ -327,7 +331,7 @@ def write(path, old_text, new_text):
     Keeps its mode; follows a symlink to the real file.
 
     Raises:
-        Refused: The file changed meanwhile.
+        Changed: The file changed meanwhile.
         OSError: It cannot be written.
     """
     path = Path(os.path.realpath(path))
@@ -339,7 +343,7 @@ def write(path, old_text, new_text):
         current = ""
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if current != old_text:
-        raise Refused(f"{path} changed meanwhile; nothing written")
+        raise Changed(f"{path} changed meanwhile; nothing written")
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -376,7 +380,10 @@ def no_requests(cfg):
             "No saved requests: press Save request, under More…, in a "
             "confirmation, or run 'sesscred requester mark' in your script."
         )
-    return "No recent requests: make one that shows a dialog first."
+    return (
+        "No recent requests: make one that shows a dialog first. Those that "
+        "a requester covers wholly are not recorded."
+    )
 
 
 def lines(seen):
@@ -496,7 +503,7 @@ def run(config=None, ask=input, out=print):
     if number is None:
         return False
     request = seen[number - 1]
-    agent = _ask_agent(ask) if request.answer == recent.MARKED else None
+    agent = _ask_agent(ask) if request.marked else None
     choices = _ask_processes(request.processes, ask, out)
     if agent is not None:
         # What the real request will have nearest, by name.
@@ -547,15 +554,24 @@ def run(config=None, ask=input, out=print):
     data = tomllib.loads(text)
     new_data, table = change(data, name, label, chain, allow,
                              request.domain, request.user)  # fmt: skip
+    own_file = cfg.requester_dir is not None
     try:
-        new_text = edit(text, new_data, name, path)
+        if own_file:
+            from .editor.model import check_unchanged, create, prepare
+
+            target = cfg.requester_dir / f"{name}.toml"
+            old_text = ""
+            new_text, new_cfg = prepare(path, text, target, name, table)
+        else:
+            target, old_text = path, text
+            new_text = edit(text, new_data, name, path)
+            new_cfg = parse(new_text, path, requester_files=True)
     except Refused as e:
         out(f"Not written: {e}. Add this by hand:")
         out("")
         for line in snippet(name, table).split("\n"):
             out(display(line, 2000))
         raise
-    new_cfg = parse(new_text, path, requester_files=True)
     if request.domain:  # none if it was marked without one
         ruling = decide(
             new_cfg.resolve(request.domain, request.user).policy,
@@ -571,13 +587,21 @@ def run(config=None, ask=input, out=print):
                 f"were not recorded: {', '.join(names)}.")  # fmt: skip
     out("")
     for line in difflib.unified_diff(
-        text.splitlines(), new_text.splitlines(), str(path), str(path),
+        old_text.splitlines(), new_text.splitlines(),
+        str(target), str(target),
         lineterm="",
     ):  # fmt: skip
-        out(display(line, 500))
+        out(display(line, 1 << 30))  # whole: it is what is confirmed
     if ask("Write this? [y/N] ").strip().lower() not in ("y", "yes"):
         out("Nothing written.")
         return False
-    write(path, text, new_text)
-    out(f"Written: {path}")
+    if own_file:
+        try:
+            check_unchanged(path, text)
+        except Changed as e:
+            raise Changed(f"{e}; nothing written") from None
+        create(target, new_text)
+    else:
+        write(target, old_text, new_text)
+    out(f"Written: {target}")
     return True

@@ -137,10 +137,16 @@ def _path(value):
     return path
 
 
+_path.kind = "text"
+
+
 def _timeout(value):
     if value is None:
         return None
     return S.integer(1, 3600)(value)
+
+
+_timeout.kind = "int"
 
 
 def expand(argv, values):
@@ -212,12 +218,14 @@ class CommandStore(Reader, Writer):
             None,
             'Command printing the credential, e.g. ["pass", "show",'
             ' "{lookup}"]. Required.',
+            dangerous=True,
         ),
         "save": Setting(
             _optional_template,
             None,
             "Command storing a credential, read from its standard input"
             " (none: the store cannot save).",
+            dangerous=True,
         ),
         "format": Setting(
             S.choice("lines", "json"),

@@ -227,6 +227,11 @@ the user unknown is provisional when deciding for one of the users that
 matching definitions name gives another permission: the query goes on,
 and the decision with the user is final.
 
+For sudo, a decision covers more than one command: having got the
+password, sudo does not ask again in that terminal for a while
+(`timestamp_timeout`, 15 minutes by default), so sesscred is not asked
+either, whatever its definitions say about later commands.
+
 `confirm = true` / `false` is the old name of `otherwise = "ask"` /
 `"allow"`; both in one table is an error. `put` and `save` refuse on
 deny only.
@@ -271,7 +276,9 @@ started by: the script ~/bin/nightly.sh
 - **What for**, from the definition's `show`: `"command of NAME"` (what
   the process NAME of its chain does; NAME must be in it literally),
   `"label"` (nothing), or, if not set, what the nearest process does: an
-  agent's command, else its command line.
+  agent's command, else its command line. Or the definition's `text`,
+  instead of `show`, with `{command}` replaced by that; nothing else in
+  it is special.
 - **Started by**: the next process in the scope that the match does not
   cover (an outermost `"..."` covers none). `show` never hides it: any
   script could run another one under its label.
@@ -294,6 +301,10 @@ never a script) is read from its arguments with a table of its options.
 An unknown or ambiguous option, an odd `VAR=value`, or an option that
 changes where or what it runs (`sudo -h`, `-D`, `ssh -J`, `-o` ...), shows
 all the arguments instead: where the command starts is never guessed.
+sudo replaces the commas of `--preserve-env=LIST` by separators in its own
+arguments, so that the words that follow could be of the list: any text
+may be in it, `-A`, `--` and `--preserve-env` too, but not `=`, with which
+sudo stops. So it is clear only when the next word contains `=`.
 
 **More…** asks the same question with the rest: where the credential
 comes from, the processes (§8.4) with nearly whole arguments (800
@@ -480,7 +491,7 @@ cut after four processes.
 
 Besides `chain` and `label`, a definition may set `priority`, `deny`,
 `ask`, `allow` (lists of domain patterns or `{ domain, user }`, the user
-literal) and `final` (needs a `deny`): see §7; and `show` (§7.2).
+literal) and `final` (needs a `deny`): see §7; and `show` or `text` (§7.2).
 
 `sesscred requester show DOMAIN [USER]` adds the permission for DOMAIN,
 why, and what it overrode.
@@ -547,7 +558,7 @@ are in `requests.json` in the runtime directory (0600).
 | `remember_requests` | Records |
 | --- | --- |
 | `"saved"` (default) | only requests the user saves |
-| `"all"` (= `true`) | also every query that shows a confirmation or typing dialog |
+| `"all"` (= `true`) | also every query that shows a confirmation or typing dialog, unless a matching definition, not only the one the dialog names (§7.2), covers every process in scope |
 | `"none"` (= `false`) | nothing |
 
 Command lines may hold secrets of other programs, so by default only what
@@ -557,8 +568,9 @@ counts as no). Programs running as the user can read the file, and tmpfs
 may be swapped out. At most 20 not saved, ignored after 24 hours and
 erased when a dialog is shown or `requester recent` or `define` runs; at
 most 50 saved, until logout: when full, saving is refused rather than
-dropping the oldest; saving the same request (credential and processes)
-again replaces it. A dialog, `requester recent` or `define` with `"saved"`
+dropping the oldest; the same request (credential and processes)
+replaces the earlier one, also when saved, and stays saved, and marked
+(below), if it was. A dialog, `requester recent` or `define` with `"saved"`
 erases those not saved, with `"none"` all, as does `requester clear`. A chain with a text over
 1000 characters is not recorded: cut, it would give a wrong definition.
 
@@ -573,7 +585,8 @@ is at least 15 s. kdialog has no room for it.
 `sesscred requester mark [DOMAIN [USER]]`, run in a script, saves the
 chain that runs it: for kdialog and requests that show no confirmation.
 That chain is the script's: `sudo` or `ssh`, run by it, would come nearer,
-so `define` asks for that program and adds it. It writes to standard
+so `define` asks for that program and adds it, also when the request was
+answered since. It writes to standard
 error only: the script's output may be data.
 
 `sesscred requester recent` lists the records (`*`: saved); `sesscred requester define`, in
@@ -598,6 +611,153 @@ a terminal, makes a definition from one:
   the TOML to paste is shown. The diff is shown and only "y" writes,
   atomically, keeping the mode and following a symlink, and only if the
   file is still the one that was read.
+
+### 8.8 `sesscred edit` (also `sesscred requester edit`)
+
+A window (tkinter: standard library, and it interprets no markup in the
+text of other programs) to define requesters from recorded requests and
+to change those of requester files (§10.6). `editor/model.py` decides and
+writes, without a toolkit; `editor/view.py` shows. It reads no password,
+asks no store and takes no session lock; only its Cached page (§8.11)
+opens the cache, to list names and forget. Without tkinter or a display:
+exit 3, pointing to `define`.
+
+- From a request: the processes, outermost first, those not ticked
+  becoming `"..."`; exact arguments, any, or a pattern; label, priority,
+  `final`, `show`; a permission for the request's domain, and its user or
+  any. **None by default**: a record proves nothing, since any program of
+  the user's can write one. Patterns of domains only by hand.
+- Shown live: what it matches among the records and the running
+  processes, remarks, the permission of each record before and after,
+  other definitions that may match, the dialog as it would be, the TOML.
+- Allowing what another requester denies, also for another user it
+  names, must be confirmed. Saving shows
+  the change and asks; the default is no.
+- It writes `NAME.toml`, private, at once and never over another file, in
+  the directory in use, or `requesters.d` beside the default file. The
+  whole configuration must be valid with it, and the file must parse to
+  what was intended. The main file, and a changed file, must still be
+  what was read. `define` makes the same checks.
+- Requesters in the main file are changed and removed in place, keeping
+  comments (§8.9). Files with comments or several requesters are
+  read-only, since it rewrites whole files. Of an existing
+  one the chain, and permissions beyond a single one, are kept as they are.
+- Recorded requests, saved or not, can be deleted: those selected, or all.
+  Each is found as it was read (saved ones by id), else by credential and
+  processes, since it may have been recorded again meanwhile; one saved
+  meanwhile is kept.
+  It says how many were not found, and reads the records again.
+- *Reload* and *Discard* read everything again, as after a file changed.
+- Removing a requester shows the records whose permission changes, and is
+  refused if the configuration would be invalid.
+- Its window runs no profile files (`~/.sesscred.py`...) and has no `send`,
+  with which any program on the display could run code in it.
+- With an invalid configuration it only shows the error: a bad file stops
+  sesscred, and must not be added to.
+
+`define` writes such a file too when a directory is in use; otherwise the
+main file.
+
+### 8.9 Changing the main file
+
+`editor/mainfile.py` sets, replaces and unsets
+keys, and adds, removes and moves `[[credential]]` blocks, keeping comments.
+
+- A key that is there is changed with `tomlkit`, given only its line. Given
+  the whole file, it takes the comments above a table for the end of the one
+  before, and moves blocks that other tables separate, to the same data.
+- The rest is done on the text, split into tables. A table has the comments
+  directly above its header and directly below its last key, and, if a block,
+  the sub-tables that follow it. Comments with a blank line at both sides,
+  or after the last key, stay where they are when it is moved or removed.
+- A change is refused unless the result parses to the old data with exactly
+  that change (`1` is not `true`), and the comments are the same, in order:
+  fewer when something holding them is taken out, in another order when a
+  block is moved.
+- The whole must be a valid configuration with its requester files; it is
+  written as `define` does (§8.7), only over the file that was read.
+- tomlkit (extra `edit`) is only needed to change a key that is there, or
+  in an inline table.
+
+### 8.10 The Credentials page
+
+A second page of the editor's window changes the `[[credential]]` blocks
+through §8.9. `editor/credentials.py` decides, without a toolkit;
+`editor/blocks_view.py` shows. It reads no password and asks no store.
+
+- The blocks in order; those that certainly never match (an earlier block
+  for any user, or the same one, takes every domain they name) in grey.
+- A form: domains, user, each policy setting (empty: not set, with what
+  applies then and where it comes from), and a lookup for each configured
+  store (text, or an inline table).
+- Shown live: why it cannot be saved, what it gives that was not given,
+  the permission of each recorded request before and after, the change.
+- *What it gives* compares the policy before and after for sample
+  requests: each block's domains, `*` read as `x`, with its user and with
+  none; the recorded requests; one other domain. A policy gives more when
+  `otherwise` is laxer, a requester is trusted or no longer blocked,
+  typing or "this session" is offered, a store may save typed ones, or it
+  is cached longer. It is a
+  help, not a proof: a domain only a pattern matches may not be sampled,
+  and the window says so. It is shown in red, and again when confirming.
+- The user and lookups are written as typed, spaces included; `""` is an
+  empty user (only requests with none). Unchanged fields keep their value.
+  A lookup starting with `{` must be a valid inline table. Save is off
+  while the block would be written as it is.
+- Add (last), remove, up, down and reload; every change shows the whole diff and
+  asks, the default no.
+- *Try a domain* shows the block and policy that would apply
+  (`config explain`).
+- Help (`editor/help.py`, both pages): each field and button has a text,
+  shown in a tooltip when the pointer rests on it and in a line at the
+  bottom of the window while pointed at or focused (for the keyboard). The
+  settings' texts are their descriptions in `config.py`, as `config
+  example` prints them, with a few words on how to type them.
+- One unsaved change at a time: leaving a page with one asks first.
+  Changing page reads the files again; the page is shown anew only if
+  they changed.
+
+### 8.11 The General and Cached pages
+
+**General** (`editor/general.py`, `general_view.py`): every other
+setting: `wrappers`, `scope_limits`, `requester_dir`, `[defaults]`,
+`[prompt]`, `[session]`, and `[store.NAME]` for each store, including the
+installed types with no table yet.
+
+- The forms are made from the schemas (`Setting`): a check function says
+  how its value is typed (`kind`: bool, text, int, choice with its
+  options, list, cache), else the value is typed as TOML. A new setting,
+  or a store plug-in's, appears by itself, with its description as help.
+- Empty is not set; beside each field is what applies then.
+- Stores can be added (a name and a type: `[store.NAME]` with `type`) and
+  removed; removing one still in use is refused by the configuration's
+  check.
+- Changes go through §8.9 and are shown and confirmed as on the
+  Credentials page, with what they loosen in `[defaults]`.
+
+**Dangerous settings** (`Setting.dangerous`) can only be changed after
+ticking *Allow dangerous changes*, off each time the window opens:
+`otherwise`, `trusted`, `blocked` (also in blocks), `wrappers`,
+`scope_limits`, `requester_dir`, a command store's `get` and `save`,
+KeePassXC's `socket`, `session.backend`. They release credentials without
+asking, change who a request is taken to be from, run programs, or decide
+who gets or keeps secrets. Their fields are disabled, and a change that
+sets, changes or unsets one cannot be saved, nor a block or a store
+holding one be removed or moved, until it is ticked. The toggle only
+prevents mistakes: what a block covers (domains, user, lookups) is not
+guarded, though widening a block that trusts a requester is shown in red
+as giving more. Every change is shown before it is written.
+
+Old names (`[source.NAME]`, `sources`, `confirm`, §10) are read and kept.
+A changed `sources` or `confirm` is written under its new name, and the
+old one removed; a `[source.NAME]` table keeps its name (a `[store.NAME]`
+beside it would be an error). A store that exists without a table (an installed type) is
+*reset to defaults* by removing its table.
+
+**Cached** (`editor/cached.py`, `cached_view.py`): the configured cache
+(or `-n NAME`), by domain and user, from `Cache.keys()`, which reads key
+descriptions only: the window never holds a password. Forget the
+selected entries, or all, after asking.
 
 ## 9. Wrong passwords: retry
 
@@ -884,6 +1044,7 @@ src/sesscred/
   values.py        domain/user checks, patterns, durations, display escaping
   config.py        schema, loading, checking, resolution, explain, example
   reqfiles.py      requester files (requesters.d)
+  editor/          the requester editor: model.py, view.py (tkinter)
   process.py       /proc reading and the requester chain
   requester.py     requester definitions, matching, description
   policy.py        release decision
@@ -898,6 +1059,11 @@ src/sesscred/
   stores/secretservice.py  Secret Service (desktop keyring) store
   stores/command.py    command store: password-manager tools (§12.8b)
   recent.py, define.py  recent requests, `requester define` (§8.7)
+  editor/mainfile.py    changes to the main file (§8.9)
+  editor/credentials.py, blocks_view.py  the Credentials page (§8.10)
+  editor/general.py, general_view.py  the General page (§8.11)
+  editor/cached.py, cached_view.py  the Cached page (§8.11)
+  editor/help.py        tooltips and help texts
   pykeyring.py          python-keyring backend (§12.11)
   gitcred.py            git credential helper (§13a)
   prompt/__init__.py  Prompter interface, request, selection

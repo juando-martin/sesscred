@@ -235,6 +235,8 @@ class Target:
 #: The ``show`` setting: hide what the request is for, or show what the
 #: process named after this prefix does.
 SHOW_LABEL, SHOW_COMMAND = "label", "command of "
+#: In ``text``, what the nearest process does.
+COMMAND = "{command}"
 #: The permissions of a definition, strictest first.
 PERMISSIONS = ("deny", "ask", "allow")
 #: Priority of a definition that sets none.
@@ -264,6 +266,8 @@ class Definition:
     #: :data:`SHOW_LABEL`, :data:`SHOW_COMMAND` with a name, or None
     #: (what the nearest process does), what dialogs show with its label.
     show: Optional[str] = None
+    #: Text shown instead of that, with :data:`COMMAND` replaced.
+    text: Optional[str] = None
 
     def verdict(self, domain, user):
         """Return what it says about a credential.
@@ -561,6 +565,17 @@ class Requester:
     def scoped(self):
         """The requester chain inside the scope; see :func:`in_scope`."""
         return in_scope(self.processes, self.raw, self.limits)
+
+    @property
+    def defined(self):
+        """True if a matching definition, not just the one that dialogs
+        name, covers every process in scope: nothing is left to define
+        from this request."""
+        inside = len(self.scoped)
+        return any(
+            (d.named(self.processes) or (-1,))[-1] + 1 >= inside
+            for d in self.matched
+        )
 
     def describe(self, whole=False):
         """The lines dialogs show; see :func:`describe`."""

@@ -58,6 +58,9 @@ def _name(value):
     return value
 
 
+_name.kind = "text"
+
+
 def check_cache_name(value):
     """Check a cache name given on the command line or to the library.
 
@@ -98,16 +101,19 @@ POLICY = {
         "ask",
         "What to do when no requester definition decides: ask before"
         " releasing, allow without asking, or deny.",
+        dangerous=True,
     ),
     "trusted": Setting(
         S.list_of(_name),
         (),
         "Requesters released to without confirmation.",
+        dangerous=True,
     ),
     "blocked": Setting(
         S.list_of(_name),
         (),
         "Requesters always refused, without asking.",
+        dangerous=True,
     ),
     "input": Setting(
         S.boolean,
@@ -132,7 +138,9 @@ POLICY = {
 
 #: Settings of the ``[session]`` table.
 SESSION = {
-    "backend": Setting(S.choice(*BACKENDS), "keyring", "Cache backend."),
+    "backend": Setting(
+        S.choice(*BACKENDS), "keyring", "Cache backend.", dangerous=True
+    ),
     "name": Setting(_name, "default", "Cache name (-n overrides it)."),
 }
 
@@ -165,8 +173,9 @@ PROMPT = {
         _remember,
         "saved",
         'Requests kept for "sesscred requester define": those you save in'
-        ' a dialog ("saved"), the last ones that showed a dialog ("all",'
-        ' or true), or "none" (or false). They include command lines,'
+        ' a dialog ("saved"), also the last ones that showed a dialog and'
+        ' that no requester covers wholly ("all", or true), or "none" (or'
+        " false). They include command lines,"
         " which may hold secrets of other programs. Only kept in memory"
         " (tmpfs).",
     ),
@@ -331,6 +340,12 @@ REQUESTER = {
         ' the process NAME of its chain does ("command of NAME"), or, if'
         " not set, what the nearest process does.",
     ),
+    "text": Setting(
+        S.nonempty_string,
+        None,
+        'Text dialogs show instead of what "show" chooses; "{command}" in'
+        " it becomes what the nearest process does.",
+    ),
 }
 
 #: Top-level keys and tables, with a one-line description each.
@@ -345,6 +360,20 @@ TOP = {
     "credential": "Per-domain blocks; the first match is used.",
     "requester": "Named requester definitions.",
     "store": "Settings of each password store.",
+}
+
+
+#: The top-level keys the editor changes, as settings.
+TOP_SETTINGS = {
+    "wrappers": Setting(
+        S.list_of(S.pattern), (), TOP["wrappers"], dangerous=True
+    ),
+    "scope_limits": Setting(
+        S.list_of(S.pattern), (), TOP["scope_limits"], dangerous=True
+    ),
+    "requester_dir": Setting(
+        S.nonempty_string, None, TOP["requester_dir"], dangerous=True
+    ),
 }
 
 
@@ -571,6 +600,28 @@ class Config:
             ):
                 out.append((name, name, reg.cls))
         return out
+
+    def writers(self, names):
+        """Expand ``save`` names: :data:`ANY_WRITER` becomes every store
+        instance that can store credentials.
+
+        Returns:
+            list: The names, in order, each once.
+        """
+        from .stores import capabilities
+
+        out = []
+        for name in names:
+            if name == ANY_WRITER:
+                out += [
+                    n
+                    for n, _, cls in self.store_instances()
+                    if "write"
+                    in capabilities(cls, self.store_settings(n, cls))
+                ]
+            else:
+                out.append(name)
+        return list(dict.fromkeys(out))
 
     def store_settings(self, name, cls=None):
         """Return the settings to create a store instance with.
@@ -838,7 +889,7 @@ def _new_names(data, problems):
     return data, old
 
 
-def parse(text, path=None, requester_files=False):
+def parse(text, path=None, requester_files=False, replace=None):
     """Parse and check configuration text.
 
     Args:
@@ -846,6 +897,8 @@ def parse(text, path=None, requester_files=False):
         path: File name used in messages and stored in the result.
         requester_files: Also read the requester files that belong to
             ``path``; otherwise only the text counts.
+        replace: Requester files to take instead of those read: file
+            path to its requester tables, or None to leave it out.
 
     Returns:
         Config: The checked configuration.
@@ -857,7 +910,7 @@ def parse(text, path=None, requester_files=False):
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"invalid TOML: {e}", path) from None
-    return _build(data, path, requester_files)
+    return _build(data, path, requester_files, replace)
 
 
 def build(data, path=None):
@@ -881,7 +934,7 @@ def build(data, path=None):
     return _build(data, path)
 
 
-def _build(data, path=None, requester_files=False):
+def _build(data, path=None, requester_files=False, replace=None):
     """:func:`build`, optionally with the requester files."""
     from .stores import RESERVED, TYPE_KEY, capabilities, registry
 
@@ -935,6 +988,14 @@ def _build(data, path=None, requester_files=False):
         files = {}
         if cfg.requester_dir is not None:
             files = reqfiles.read(cfg.requester_dir, problems)
+        for file, tables in (replace or {}).items():
+            files.pop(file, None)
+            if tables is not None:
+                files[file] = tables
+        if replace and len(files) > reqfiles.MAX_FILES:
+            problems.append(
+                f"{cfg.requester_dir}: more than {reqfiles.MAX_FILES} files"
+            )
         unread = len(problems) > before
         cfg.requester_file_list = tuple(Path(f) for f in files)
         reqs, origin = reqfiles.merge(reqs, path, files, problems)
@@ -955,6 +1016,8 @@ def _build(data, path=None, requester_files=False):
             if values.get("final") and not table.get("deny"):
                 problems.append(f"{where}: final needs a deny")
             show = values.get("show")
+            if show is not None and values.get("text") is not None:
+                problems.append(f"{where}: show and text exclude each other")
             if show is not None and show != SHOW_LABEL:
                 wanted = show[len(SHOW_COMMAND) :]
                 known = cfg.requesters[name].literal_names()

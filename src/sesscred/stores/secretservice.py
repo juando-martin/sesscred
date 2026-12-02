@@ -126,12 +126,18 @@ def _timeout(value):
     return S.integer(5, 3600)(value)
 
 
+_timeout.kind = "int"
+
+
 def _search(value):
     """Check function for ``search``: a list of convention names."""
     names = S.list_of(S.choice(*CONVENTIONS))(value)
     if len(set(names)) != len(names):
         raise ValueError("a convention is listed twice")
     return names
+
+
+_search.kind, _search.item = "list", S.choice(*CONVENTIONS)
 
 
 @dataclass(frozen=True)

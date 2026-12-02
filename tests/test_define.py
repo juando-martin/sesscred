@@ -201,6 +201,158 @@ def test_engine_records_dialogs_without_secrets():
     assert "hunter2" not in raw and "slip" not in raw
 
 
+def scripts():
+    """sudo <- mount-nas.sh <- night.sh <- bash <- terminal <- session."""
+    raw = terminal_chain()
+    outer = dataclasses.replace(
+        raw[1], pid=9, path="/home/alice/bin/night.sh", args="",
+        argv=("bash", "/home/alice/bin/night.sh"),
+    )  # fmt: skip
+    return [*raw[:2], outer, *raw[2:]]
+
+
+@pytest.mark.parametrize(
+    "chain,start,defined",
+    [
+        (None, 0, False),
+        (["sudo"], 0, False),  # the scripts are not
+        (["...", "sudo"], 0, False),
+        (["mount-nas.sh", "sudo"], 0, False),  # night.sh is not
+        (["night.sh", "mount-nas.sh", "sudo"], 0, True),
+        (["night.sh", "...", "sudo"], 0, True),
+        (["night.sh", "..."], 0, True),
+        (["xterm", "...", "sudo"], 0, True),  # beyond the scope
+        (["sudo"], "prompt", True),
+        (["...", "sudo"], "prompt", True),
+        (["git"], "prompt", False),
+    ],
+)
+def test_requests_that_are_wholly_defined_are_not_recorded(
+    chain, start, defined
+):
+    raw = scripts()
+    if start == "prompt":  # sudo, straight from the shell
+        raw = [raw[0], *raw[3:]]
+    text = "[defaults]\nconfirm = true\n" + REMEMBER
+    if chain:
+        text += f'[requester.r]\nchain = {json.dumps(chain)}\nlabel = "R"\n'
+    cfg = parse(text)
+    processes = tuple(requester_chain(raw))
+    who = Requester(
+        processes,
+        tuple(d for d in cfg.definitions if d.match(processes)),
+        tuple(raw),
+    )
+    assert who.defined is defined
+
+    class Typist(Asker):
+        def ask_credentials(self, req):
+            return Answer("alice", "pw")
+
+    cache = MemoryCache()
+    Engine(cfg, cache=cache, prompter=Typist(), requester=who).get("nas")
+    Engine(cfg, cache=cache, prompter=Typist("no"), requester=who).get("nas")
+    assert bool(recent.load()) is not defined
+    # Unless the user saves it.
+    e = Engine(cfg, cache=cache, prompter=Typist("more", "yes"), requester=who)
+    e.get("nas")
+    (saved,) = [s for s in recent.load() if s.saved]
+    assert saved.answer == "allowed"
+
+
+def test_the_same_request_is_recorded_once():
+    for answer in ("typed", "allowed", "refused"):
+        recent.record("nas", "alice", requester(), answer)
+    (s,) = recent.load()
+    assert s.answer == "refused"
+    recent.record("nas", None, requester(), "typed")
+    recent.record("other", "alice", requester(), "typed")
+    raw = tuple(terminal_chain(script_args="--one"))
+    other = Requester(tuple(requester_chain(raw)), (), raw)
+    recent.record("nas", "alice", other, "typed")
+    assert len(recent.load()) == 4
+    recent.record("nas", "alice", requester(), "allowed")
+    loaded = recent.load()
+    assert len(loaded) == 4  # and it is now the first
+    assert (loaded[0].domain, loaded[0].answer) == ("nas", "allowed")
+
+
+def test_saving_replaces_the_same_request_that_was_not_saved():
+    recent.record("nas", "alice", requester(), "typed")
+    recent.record("other", "alice", requester(), "typed")
+    recent.save("nas", "alice", requester())
+    saved, other = recent.load()
+    assert saved.saved and saved.domain == "nas"
+    assert not other.saved and other.domain == "other"
+
+
+def test_a_request_that_cannot_be_saved_stays_recorded(monkeypatch):
+    from sesscred.errors import SesscredError
+
+    monkeypatch.setattr(recent, "MAX_SAVED", 0)
+    recent.record("nas", "alice", requester(), "typed")
+    with pytest.raises(SesscredError, match="already 0"):
+        recent.save("nas", "alice", requester())
+    (s,) = recent.load()
+    assert s.answer == "typed"
+
+
+def test_a_saved_request_stays_saved_when_seen_again():
+    saved = recent.save("nas", "alice", requester())
+    recent.record("other", None, requester(), "typed")
+    recent.record("nas", "alice", requester(), "refused")
+    first, second = recent.load()
+    assert first.saved and first.id == saved and first.answer == "refused"
+    assert second.domain == "other" and not second.saved
+
+
+def test_a_mark_stays_one_when_answered():
+    """So that define asks which program the script asks through."""
+    marked = recent.save("nas", "alice", requester(), answer=recent.MARKED)
+    recent.record("nas", "alice", requester(), "refused")
+    (s,) = recent.load()
+    assert s.marked and s.saved and s.answer == "refused" and s.id == marked
+    recent.answer(marked, "allowed")
+    assert recent.load()[0].marked
+    recent.save("nas", "alice", requester())  # More…, Save request
+    (s,) = recent.load()
+    assert s.marked and s.answer == recent.UNANSWERED
+    recent.save("other", "alice", requester())
+    assert not recent.load()[0].marked
+
+
+def test_a_mark_from_before():
+    item = recent._encode(seen()) | {"answer": recent.MARKED}
+    recent._path().write_text(json.dumps([item]))
+    recent._path().chmod(0o600)
+    assert recent.load()[0].marked
+
+
+def test_a_mark_that_was_answered_asks_for_the_agent(write_config):
+    path = write_config(BASE)
+    raw = tuple(terminal_chain()[1:])
+    script = Requester(tuple(requester_chain(raw)), (), raw)
+    recent.save("nas", "alice", script, answer=recent.MARKED)
+    recent.record("nas", "alice", script, "refused")
+    ok, _ = drive(path, "1", "sudo", "", "", "mount", "", "d", "y")
+    assert ok
+    d = parse(path.read_text()).requesters["mount"]
+    assert d.match((SeenProcess("sudo", "x y", False), MOUNT))
+
+
+def test_the_diff_is_shown_whole(write_config):
+    path = write_config(BASE)
+    recent.save("nas", "alice", requester())
+    label = "x" * 600 + " end"
+    ok, shown = drive(path, "1", "", "", "", "mount", label, "n", "n")
+    assert not ok and f'+label = "{label}"' in shown
+
+
+def test_no_requests_mentions_those_covered_wholly(write_config):
+    _, shown = drive(write_config(REMEMBER))
+    assert "covers wholly" in shown
+
+
 # Building ------------------------------------------------------------
 
 
@@ -392,6 +544,65 @@ def test_run_notes_requesters_that_may_match_beyond_the_record(write_config):
     _, shown = drive(path, "1", "", "", "", "mount", "", "d", "n")
     assert "would be: allow" in shown
     assert "were not recorded: desk." in shown
+
+
+def test_run_writes_a_requester_file(isolated_env, monkeypatch):
+    """When the configuration uses a directory of them; no tomlkit."""
+    monkeypatch.setitem(sys.modules, "tomlkit", None)
+    home = isolated_env / "config" / "sesscred"
+    (home / "requesters.d").mkdir(parents=True, mode=0o700)
+    main = home / "config.toml"
+    main.write_text(BASE)
+    main.chmod(0o600)
+    recent.save("nas", "alice", requester())
+    ok, shown = drive(None, "1", "", "", "", "mount", "L", "d", "y")
+    target = home / "requesters.d" / "mount.toml"
+    assert ok and f"Written: {target}" in shown and "would be: allow" in shown
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert main.read_text() == BASE
+    from sesscred.config import load
+
+    assert load().requesters["mount"].verdict("nas", "alice") == "allow"
+    target.rename(home / "requesters.d" / "other.toml")
+    target.write_text('[requester.x]\nchain = ["x"]\n')
+    target.chmod(0o600)  # the name is free, the file is not
+    with pytest.raises(define.Refused, match="mount2.toml|already exists"):
+        target.rename(target.with_name("mount2.toml"))
+        drive(None, "1", "", "", "", "mount2", "", "", "y")
+    ok, _ = drive(None, "1", "", "", "", "second", "", "", "n")
+    assert not ok and not (home / "requesters.d" / "second.toml").exists()
+
+
+@pytest.mark.parametrize("name,label,text", [
+    (".hid", "", "starting with . are ignored"),
+    ("ok", "\udc80", "not valid UTF-8"),
+    ("ok", "L" * 70000, "too large"),
+])  # fmt: skip
+def test_run_checks_a_requester_file(name, label, text, isolated_env):
+    home = isolated_env / "config" / "sesscred"
+    (home / "requesters.d").mkdir(parents=True, mode=0o700)
+    recent.save("nas", "alice", requester())
+    with pytest.raises(define.Refused, match=text):
+        drive(None, "1", "", "", "", name, label, "d")
+    assert list((home / "requesters.d").iterdir()) == []
+
+
+def test_run_refuses_when_the_main_file_changed(isolated_env):
+    home = isolated_env / "config" / "sesscred"
+    (home / "requesters.d").mkdir(parents=True, mode=0o700)
+    recent.save("nas", "alice", requester())
+    answers = ["1", "", "", "", "mount", "", "d", "y"]
+
+    def ask(text):
+        if len(answers) == 1:
+            main = home / "config.toml"
+            main.write_text('[requester.mount]\nchain = ["x"]\n')
+            main.chmod(0o600)
+        return answers.pop(0)
+
+    with pytest.raises(define.Refused, match="changed meanwhile"):
+        define.run(None, ask, lambda line: None)
+    assert list((home / "requesters.d").iterdir()) == []
 
 
 def test_a_typed_pattern_is_never_a_choice(write_config):

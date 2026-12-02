@@ -243,7 +243,8 @@ def build_parser():
         "dialog or with 'mark', and with remember_requests = \"all\" the "
         "last ones that showed a dialog. 'define' makes a definition from "
         "one and adds it to the configuration, after showing the change; "
-        "'mark', run in a script, saves that script as a request; 'clear' "
+        "'mark', run in a script, saves that script as a request; 'edit' "
+        "defines and changes requesters in a window; 'clear' "
         "erases all the records.",
     )  # fmt: skip
     rsub = p.add_subparsers(dest="action", metavar="ACTION",
@@ -267,6 +268,7 @@ def build_parser():
     for action, text in (
         ("recent", "list the recorded requests, the saved ones with *"),
         ("define", "make a requester definition from a recorded request"),
+        ("edit", "the same as 'sesscred edit'"),
         ("clear", "erase the recorded requests"),
     ):
         rsub.add_parser(
@@ -304,6 +306,16 @@ def build_parser():
     csub.add_parser("path", parents=[common], help="show the file in use")
     csub.add_parser("example", parents=[common],
                     help="print a commented example")  # fmt: skip
+
+    sub.add_parser(
+        "edit", parents=[common],
+        help="change the configuration in a window",
+        description="Change the configuration in a window: requesters "
+        "(also defined from recorded requests), credential blocks and "
+        "every other setting; and forget cached credentials (-n NAME: "
+        "those of another cache). Every change is shown, and asked, "
+        "before it is written.",
+    )  # fmt: skip
 
     p = sub.add_parser(
         "completion", parents=[common], help="install Bash completion",
@@ -554,10 +566,33 @@ def _mark(args):
     return EXIT_OK
 
 
+def _edit(args):
+    """``edit`` and ``requester edit``: the graphical editor."""
+    hint = "; 'sesscred requester define' works in a terminal"
+    try:
+        import tkinter
+
+        from .editor import view
+    except ImportError:
+        raise SessionError(
+            "the editor needs tkinter (Debian: python3-tk)" + hint
+        ) from None
+    try:
+        name = getattr(args, "name", None)
+        if name is not None:
+            from .config import check_cache_name
+
+            check_cache_name(name)
+        view.run(getattr(args, "config", None), name)
+    except tkinter.TclError as e:
+        raise SessionError(f"cannot show the editor: {e}{hint}") from None
+    return EXIT_OK
+
+
 def cmd_requester(args):
     """``requester``: show the process chain, what is looked through,
     and the matching requester definitions; ``recent``, ``define``,
-    ``mark`` and ``clear`` work on the recorded requests."""
+    ``mark``, ``edit`` and ``clear`` work on the recorded requests."""
     if args.action == "clear":
         from . import recent
 
@@ -584,6 +619,8 @@ def cmd_requester(args):
         return EXIT_OK
     if args.action == "mark":
         return _mark(args)
+    if args.action == "edit":
+        return _edit(args)
     if args.action == "define":
         from . import define
 
@@ -737,6 +774,7 @@ COMMANDS = {
     "askpass": cmd_askpass,
     "requester": cmd_requester,
     "config": cmd_config,
+    "edit": _edit,
     "completion": cmd_completion,
 }
 

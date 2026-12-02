@@ -16,6 +16,7 @@ import re
 import shlex
 
 from .requester import (
+    COMMAND,
     SHOW_COMMAND,
     SHOW_LABEL,
     _actor,
@@ -29,6 +30,7 @@ from .values import cut
 LINE = 100
 #: What is said when the program is unknown.
 UNKNOWN = "an unknown program"
+UNKNOWN_COMMAND = "(unknown)"
 
 
 class _Unclear(Exception):
@@ -70,6 +72,15 @@ def _options(args, flags, values, longs):
             letter = longs.get(name)
             if letter is None:
                 raise _Unclear
+            if letter == "E" and has_value:
+                # sudo --preserve-env=LIST, whose commas sudo replaces in
+                # its own arguments: "=A,B" is seen as "=A" "B", and any
+                # text may be in the list, "-A" or "--" too. But sudo
+                # stops at a name with "=": such a word is not of the list.
+                if not args or "=" not in args[0]:
+                    raise _Unclear
+                out.append((letter, None))
+                continue
             if letter in values:
                 out.append((letter, text if has_value else value()))
             elif has_value:
@@ -114,7 +125,7 @@ def _sudo(args):
         "set-home": "H", "login": "i", "reset-timestamp": "k",
         "non-interactive": "n", "no-update": "N", "preserve-groups": "P",
         "prompt": "p", "stdin": "S", "shell": "s", "user": "u",
-        "command-timeout": "T", "close-from": "C",
+        "command-timeout": "T", "close-from": "C", "preserve-env": "E",
     }  # fmt: skip
     options, variables, rest = [], [], list(args)
     while True:
@@ -222,6 +233,18 @@ _READERS = {
 }
 
 
+def _read(p):
+    """What an agent is about to do, as (introduction, text); None if it
+    is not clear. The text is sanitised and cut, but never the user it
+    runs as."""
+    intro, read = _READERS[p.name]
+    try:
+        text, after = read(p.argv[1:])
+    except _Unclear:
+        return None
+    return intro, cut(text, LINE) + cut(after, LINE)
+
+
 def agent_command(p):
     """Return what an agent is about to do, or None if it is not clear.
 
@@ -232,22 +255,34 @@ def agent_command(p):
         str or None: For example ``to run: mount /mnt/nas``, sanitised
         and cut, but never the user it runs as.
     """
-    intro, read = _READERS[p.name]
-    try:
-        text, after = read(p.argv[1:])
-    except _Unclear:
-        return None
-    return intro + cut(text, LINE) + cut(after, LINE)
+    found = _read(p)
+    return None if found is None else "".join(found)
+
+
+def _doing(p):
+    """What a process is doing, as (introduction, text): an agent's
+    command, else its own command line; sanitised and cut."""
+    found = _read(p) if is_agent(p) else None
+    if found is not None:
+        return found
+    text = short_path(p.path)
+    if p.args:
+        text += f" {cut(argument_text(p), LINE)}"
+    return "running: ", text
 
 
 def what_for(p):
     """Return what a process is doing: an agent's command, else its own
     command line; sanitised and cut."""
-    text = agent_command(p) if is_agent(p) else None
-    if text is not None:
-        return text
-    text = f"running: {short_path(p.path)}"
-    return f"{text} {cut(argument_text(p), LINE)}" if p.args else text
+    return "".join(_doing(p))
+
+
+def own_text(text, p):
+    """Return a definition's ``text``, with what ``p`` does in it."""
+    command = _doing(p)[1] if p is not None else UNKNOWN_COMMAND
+    # Each part is cut on its own, so a long one cannot hide the command.
+    parts = [cut(part, LINE) for part in text.split(COMMAND)]
+    return command.join(parts)
 
 
 def leading(matched, ruling=None):
@@ -284,7 +319,7 @@ def short(requester, wants, ruling=None):
     """
     chain = requester.processes
     definition = leading(requester.matched, ruling)
-    lines, named_only = [], None
+    lines, named_only, text = [], None, None
     if definition is not None:
         named = definition.named(chain)
         covered = named[-1] + 1 if named else 0
@@ -295,7 +330,7 @@ def short(requester, wants, ruling=None):
         ):
             who += " (name not verified)"
         subject = chain[0] if chain else None
-        show = definition.show
+        text, show = definition.text, definition.show
         if show == SHOW_LABEL:
             subject = None
         elif show is not None:
@@ -317,7 +352,9 @@ def short(requester, wants, ruling=None):
             # The description has named it.
             named_only, subject = subject, None
     lines.append(f"{who} wants {wants}")
-    if subject is not None:
+    if text is not None:
+        lines.append(own_text(text, subject))
+    elif subject is not None:
         lines.append(what_for(subject))
     elif named_only is not None and named_only.args:
         words = argument_text(named_only)

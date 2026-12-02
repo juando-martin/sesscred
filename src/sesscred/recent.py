@@ -8,8 +8,9 @@ when, what was asked, by which processes, and the answer. sesscred's
 passwords are never recorded, but command lines are, and some programs
 take secrets there. So by default (``remember_requests = "saved"``) only
 the requests the user saves are recorded; with ``"all"``, every query
-that shows a dialog; and none unless ``$XDG_RUNTIME_DIR`` is in use and
-is a tmpfs.
+that shows a dialog, unless a requester covers its programs wholly
+(:attr:`sesscred.requester.Requester.defined`); and none unless
+``$XDG_RUNTIME_DIR`` is in use and is a tmpfs.
 """
 
 import json
@@ -83,6 +84,8 @@ class Seen:
     saved: bool = False
     #: Identifies a saved record.
     id: str = ""
+    #: True if saved with ``requester mark``, whatever the answers since.
+    marked: bool = False
 
 
 def _on_tmpfs(path):
@@ -144,6 +147,7 @@ def _decode(item):
             None if user is None else str(user), processes,
             str(item["words"]), str(item["answer"]),
             item.get("saved") is True, str(item.get("id", "")),
+            item.get("marked") is True or item["answer"] == MARKED,
         )  # fmt: skip
     except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
         return None
@@ -199,6 +203,7 @@ def _encode(s):
             for p in s.processes
         ],
         **({"saved": True, "id": s.id} if s.saved else {}),
+        **({"marked": True} if s.marked else {}),
     }  # fmt: skip
 
 
@@ -307,7 +312,8 @@ def recordable(requester):
 
 
 def record(domain, user, requester, answer):
-    """Remember a request that showed a dialog. Failures are ignored.
+    """Remember a request that showed a dialog, instead of an earlier one
+    by the same processes for the same credential. Failures are ignored.
 
     Args:
         domain: The domain.
@@ -321,7 +327,13 @@ def record(domain, user, requester, answer):
             return
         seen = _seen(domain, user, requester, answer)
         with _locked(path):
-            kept = [seen, *_read(path)[0]]
+            kept = []
+            for s in _read(path)[0]:
+                if not _same(s, seen):
+                    kept.append(s)
+                elif s.saved:  # it stays so, with the last answer
+                    seen = replace(seen, saved=True, id=s.id, marked=s.marked)
+            kept = [seen, *kept]
             others = [s for s in kept if not s.saved][MAX_RECORDS:]
             _write(path, [s for s in kept if s not in others])
     except (SesscredError, OSError, ValueError) as e:
@@ -344,7 +356,8 @@ def _same(a, b):
 
 def save(domain, user, requester, unsaved=True, answer=UNANSWERED):
     """Save a request until logout (the user asked for it), instead of
-    an earlier one by the same processes for the same credential.
+    earlier ones, saved or not, by the same processes for the same
+    credential.
 
     Args:
         domain: The domain, ``""`` if none.
@@ -368,12 +381,16 @@ def save(domain, user, requester, unsaved=True, answer=UNANSWERED):
         _seen(domain, user, requester, answer),
         saved=True,
         id=secrets.token_hex(8),
+        marked=answer == MARKED,
     )
     try:
         with _locked(path):
-            kept = [
-                s for s in _read(path)[0] if not (s.saved and _same(s, seen))
-            ]
+            kept = []
+            for s in _read(path)[0]:
+                if not _same(s, seen):
+                    kept.append(s)
+                elif s.marked:
+                    seen = replace(seen, marked=True)
             if sum(s.saved for s in kept) >= MAX_SAVED:
                 raise SessionError(
                     f"there are already {MAX_SAVED}; erase them with "
@@ -385,6 +402,55 @@ def save(domain, user, requester, unsaved=True, answer=UNANSWERED):
     except (OSError, ValueError) as e:
         raise SessionError(f"cannot write the file: {e}") from None
     return seen.id
+
+
+def _find(record, kept):
+    """The indexes in ``kept`` of a record loaded before.
+
+    That very one, if it is there; else those it became: it may have been
+    seen or saved again since, with another time, answer or id. But one
+    that was not saved then, and is now, is another: the user did not see
+    that it was.
+    """
+    if record.saved and record.id:
+        found = [
+            i for i, s in enumerate(kept) if s.saved and s.id == record.id
+        ]
+    else:
+        found = [i for i, s in enumerate(kept) if s == record]
+    return found or [
+        i
+        for i, s in enumerate(kept)
+        if s.saved == record.saved and _same(record, s)
+    ]
+
+
+def remove(records):
+    """Erase some records.
+
+    Args:
+        records: :class:`Seen` objects, as loaded.
+
+    Returns:
+        list: Those of ``records`` that were not found: erased, expired
+        or saved meanwhile.
+
+    Raises:
+        sesscred.errors.SesscredError: They may still be there, and why.
+    """
+    path = _path()
+    if path is None or not path.exists():
+        return list(records)
+    try:
+        with _locked(path):
+            kept, stale = _read(path)
+            found = [_find(r, kept) for r in records]
+            gone = {i for indexes in found for i in indexes}
+            if stale or gone:
+                _write(path, [s for i, s in enumerate(kept) if i not in gone])
+    except (OSError, ValueError) as e:
+        raise SessionError(f"cannot erase it: {e}") from None
+    return [r for r, indexes in zip(records, found) if not indexes]
 
 
 def answer(record_id, text):
