@@ -275,6 +275,38 @@ class Model:
             out.append(Item(d.name, d.priority, path, reason, final))
         return sorted(out, key=lambda i: (-i.priority, i.name))
 
+    def related_requesters(self, seen):
+        """Requester names matching a recorded request.
+
+        Returns ``(matching, deciding)``. ``deciding`` is the requester
+        that the policy says decides, if any.
+        """
+        if self.cfg is None:
+            return (), None
+        matched = matching(self.cfg.definitions, seen.processes)
+        deciding = ruling(self.cfg, seen).requester if seen.domain else None
+        # A requester with a chain match but no target for this domain is
+        # still a useful relation. Only a verdict/blocked/trusted ruling can
+        # be the deciding requester.
+        return tuple(d.name for d in matched), (
+            deciding.name if deciding is not None else None
+        )
+
+    def related_requests(self, item):
+        """Indexes of recorded requests whose chain matches ``item``."""
+        if self.cfg is None:
+            return ()
+        definition = next(
+            (d for d in self.cfg.definitions if d.name == item.name), None
+        )
+        if definition is None:
+            return ()
+        return tuple(
+            i
+            for i, seen in enumerate(self.seen)
+            if definition.match(seen.processes)
+        )
+
     def _file(self, name, path):
         """Return (text, table, why it cannot be changed or "")."""
         try:
@@ -836,6 +868,12 @@ class Draft:
         policy = after.resolve(seen.domain, seen.user).policy
         decided = decide(policy, matched, seen.domain, seen.user)
         return short(Requester(chain, matched), what, decided)
+
+    def summary(self):
+        """What it changes, in words (:func:`.summary.changes`)."""
+        from .summary import changes
+
+        return changes(self.old_text, self.toml())
 
     def diff(self):
         """The change to the file, as lines of a diff."""

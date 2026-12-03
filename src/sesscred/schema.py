@@ -161,6 +161,7 @@ def integer(low, high):
         return value
 
     check.kind = "int"
+    check.low, check.high = low, high
     return check
 
 

@@ -13,7 +13,8 @@ from ..define import Refused
 from ..values import display
 from . import general as G
 from . import help as H
-from .view import _scroll, _why, message
+from .labels import GENERAL, SECTIONS, setting as setting_label
+from .view import OrderedChoices, _choice_width, _scroll, _why, message
 
 #: Milliseconds after the last change before the meaning is updated.
 DELAY = 300
@@ -36,6 +37,7 @@ class GeneralPage:
         self.draft, self.original = None, None
         self.pending, self.loading = None, False
         self.vars = {}
+        self.folds = {}
 
     @property
     def model(self):
@@ -96,10 +98,21 @@ class GeneralPage:
         canvas.pack(side="left", fill="both", expand=True)
         inner = ttk.Frame(canvas)
         window = canvas.create_window(0, 0, window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda event: canvas.configure(
-            scrollregion=canvas.bbox("all")))  # fmt: skip
-        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(
-            window, width=event.width))  # fmt: skip
+        last = {"scroll": None, "width": None}
+
+        def scroll_region(event):
+            region = canvas.bbox("all")
+            if region is not None and region != last["scroll"]:
+                last["scroll"] = region
+                canvas.configure(scrollregion=region)
+
+        def fit(event):
+            if event.width != last["width"]:
+                last["width"] = event.width
+                canvas.itemconfigure(window, width=event.width)
+
+        inner.bind("<Configure>", scroll_region)
+        canvas.bind("<Configure>", fit)
 
         inside = str(outer)
 
@@ -166,8 +179,46 @@ class GeneralPage:
                 self.window.tips.add(b, H.GENERAL["keep_store"])
                 return row + 1
         row += 1
-        for key, setting in section.schema.items():
-            row = self._field(form, row, section, key, setting)
+        detail = SECTIONS.get(section.where)
+        if detail:
+            ttk.Label(
+                form, text=display(detail[1], 200), foreground="#666",
+                wraplength=760, justify="left",
+            ).grid(row=row, column=0, columnspan=3, sticky="w",
+                   padx=(12, 0), pady=(0, 4))  # fmt: skip
+            row += 1
+        advanced = {
+            "blocked",
+            "input",
+            "allow_session",
+        } & section.schema.keys()
+        for key, field_setting in section.schema.items():
+            if key not in advanced:
+                row = self._field(form, row, section, key, field_setting)
+        if advanced:
+            button = ttk.Button(
+                form,
+                text="",
+                command=lambda w=section.where: self._toggle_fold(w),
+            )
+            button.grid(row=row, column=0, columnspan=3, sticky="w",
+                        padx=(12, 0), pady=(8, 2))  # fmt: skip
+            body = ttk.Frame(form)
+            body.columnconfigure(1, weight=1)
+            body.grid(row=row + 1, column=0, columnspan=3, sticky="ew")
+            open_ = any(
+                self.draft.old(section.where, key) is not None
+                for key in advanced
+            )
+            self.folds[section.where] = [open_, button, body]
+            advanced_row = 0
+            for key in section.schema:
+                if key in advanced:
+                    advanced_row = self._field(
+                        body, advanced_row, section, key, section.schema[key]
+                    )
+            self._fold(section.where)
+            row += 2
         return row
 
     def _field(self, form, row, section, key, setting):
@@ -175,38 +226,89 @@ class GeneralPage:
         var = tk.StringVar(value=self.draft.fields.get((where, key), ""))
         var.trace_add("write", self._changed)
         self.vars[where, key] = var
-        name = key + (f" {H.MARK}" if setting.dangerous else "")
+        name = setting_label(key, where)
+        name += f" {H.MARK}" if setting.dangerous else ""
         label = ttk.Label(form, text=name)
         if setting.dangerous:
             label["foreground"] = H.RED
         label.grid(row=row, column=0, sticky="w", padx=(12, 0), pady=1)
         k = G.kind(setting)
-        if k in ("bool", "choice"):
+        item = getattr(setting.check, "item", None)
+        if where == ("defaults",) and key in (
+            "stores",
+            "trusted",
+            "blocked",
+            "save",
+        ):
+            selected = None if var.get() else setting.default
+            widget = OrderedChoices(
+                form,
+                var,
+                self._list_options(key),
+                ordered=key == "stores",
+                selected=selected,
+            )
+        elif k == "list" and getattr(item, "kind", "") == "choice":
+            selected = None if var.get() else setting.default
+            widget = OrderedChoices(form, var, item.options, selected=selected)
+        elif k in ("bool", "choice"):
+            values = ("", *G.options(setting))
             widget = ttk.Combobox(form, textvariable=var, width=30,
-                                  values=("", *G.options(setting)),
+                                  values=values,
                                   state="readonly")  # fmt: skip
         elif k == "cache":
+            values = CACHE
             widget = ttk.Combobox(form, textvariable=var, width=30,
-                                  values=CACHE)  # fmt: skip
+                                  values=values)  # fmt: skip
+        elif k == "int":
+            widget = ttk.Spinbox(
+                form,
+                textvariable=var,
+                from_=getattr(setting.check, "low", 0),
+                to=getattr(setting.check, "high", 1000000),
+                width=8,
+            )
         else:
             widget = ttk.Entry(form, textvariable=var, width=32)
-        widget.grid(row=row, column=1, sticky="ew", padx=6)
         if isinstance(widget, ttk.Combobox):
+            widget.configure(width=_choice_width(values, 8))
+        sticky = "ew" if type(widget) is ttk.Entry else "w"
+        widget.grid(row=row, column=1, sticky=sticky, padx=6)
+        if isinstance(widget, (ttk.Combobox, ttk.Spinbox)):
             # The wheel scrolls the form; it must not change the value.
             for name in WHEEL:
                 widget.bind(name, lambda e: (self.wheel(e), "break")[1])
-        hint = "not set: " + G.default_text(setting)
-        item = getattr(setting.check, "item", None)
+        hint = "Default: " + G.default_words(setting)
         if k == "list" and getattr(item, "kind", "") == "choice":
             hint = "of: " + ", ".join(item.options) + "; " + hint
         hint = ttk.Label(form, text=display(hint, 70), foreground="#666")
         hint.grid(row=row, column=2, sticky="w")
-        text = H.setting(setting)
+        text = f"{key}: " + H.setting(setting)
         for w in (label, widget, hint):
             self.window.tips.add(w, text)
         if setting.dangerous:
             self.window.guard(widget)
         return row + 1
+
+    def _fold(self, where):
+        open_, button, body = self.folds[where]
+        button["text"] = "[-] Advanced" if open_ else "[+] Advanced"
+        if open_:
+            body.grid()
+        else:
+            body.grid_remove()
+
+    def _toggle_fold(self, where):
+        self.folds[where][0] = not self.folds[where][0]
+        self._fold(where)
+
+    def _list_options(self, key):
+        if key in ("stores", "save"):
+            options = [name for name, _, _ in self.model.cfg.store_instances()]
+            if key == "save":
+                options.append("*")
+            return options
+        return [definition.name for definition in self.model.cfg.definitions]
 
     def _buttons(self, bottom):
         ttk.Label(bottom, text="New store").pack(side="left")
@@ -223,7 +325,7 @@ class GeneralPage:
         add = ttk.Button(bottom, text="Add", command=self._add_store)
         add.pack(side="left", padx=4)
         self.window.tips.add(add, H.GENERAL["add_store"])
-        self.save = ttk.Button(bottom, text="Save…", command=self._save)
+        self.save = ttk.Button(bottom, text="Save...", command=self._save)
         self.save.pack(side="right")
         self.window.tips.add(self.save, H.GENERAL["save"])
         discard = ttk.Button(bottom, text="Discard", command=self._discard)
@@ -275,17 +377,16 @@ class GeneralPage:
                 if before.decision is not after.decision
             ]
             if changed:
-                out.append(("head", "Recorded requests, before → after"))
-                from .credentials import who
+                out.append(("head", "Recorded requests whose permission "
+                            "changes"))  # fmt: skip
+                from .credentials import permission_change
 
                 for s, before, after in changed:
-                    out.append(("", f"{display(s.domain, 60)} {who(s)}: "
-                                f"{before.decision.value} → "
-                                f"{after.decision.value}"))  # fmt: skip
-            diff = change.diff()[2:]
-            if diff:
-                out.append(("head", "The change"))
-                out += [("code", line) for line in diff]
+                    out.append(("", permission_change(s, before, after)))
+            summary = change.summary()
+            if summary:
+                out.append(("head", "What changes"))
+                out += [("", line) for line in summary]
             else:
                 out.append(("", "No change yet."))
         except Refused as e:
@@ -361,7 +462,9 @@ class GeneralPage:
             notes = (
                 ("It gives more than now:", *loose, H.SAMPLED) if loose else ()
             )
-            if not self.window._confirm(change.diff(), notes):
+            if not self.window._confirm(
+                change.summary(), notes, change.diff()
+            ):
                 return
             change.save()
         except Refused as e:

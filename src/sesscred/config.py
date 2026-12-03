@@ -152,6 +152,10 @@ def _remember(value):
     return S.choice("saved", "all", "none")(value)
 
 
+_remember.kind, _remember.options = "choice", ("saved", "all", "none")
+_remember.legacy_booleans = True
+
+
 #: Settings of the ``[prompt]`` table.
 PROMPT = {
     "ui": Setting(
@@ -360,6 +364,7 @@ TOP = {
     "credential": "Per-domain blocks; the first match is used.",
     "requester": "Named requester definitions.",
     "store": "Settings of each password store.",
+    "look": "Appearance of the graphical interface.",
 }
 
 
@@ -374,6 +379,33 @@ TOP_SETTINGS = {
     "requester_dir": Setting(
         S.nonempty_string, None, TOP["requester_dir"], dangerous=True
     ),
+}
+
+
+def _font(value):
+    """Check ``Family 12``: a Tk font family and point size 8..24."""
+    if not isinstance(value, str) or value != value.strip():
+        raise ValueError('expected "Family 12"')
+    try:
+        family, size = value.rsplit(None, 1)
+        points = int(size)
+    except (ValueError, TypeError):
+        raise ValueError('expected "Family 12"') from None
+    if not family or not family.isprintable():
+        raise ValueError('expected "Family 12"')
+    if not 8 <= points <= 24:
+        raise ValueError("font size must be between 8 and 24")
+    return f"{family} {points}"
+
+
+_font.kind = "text"
+
+
+#: The shared look of the Tk interface. More settings will be added with UI.
+LOOK = {
+    "font": Setting(
+        _font, None, 'Font family and point size, such as "Ubuntu 12".'
+    )
 }
 
 
@@ -508,6 +540,8 @@ class Config:
     details: bool = False
     #: ``prompt.remember_requests``.
     remember_requests: str = "saved"
+    #: Shared Tk look, as ``[look] font``; None uses the desktop defaults.
+    font: Optional[str] = None
     #: Policy settings present in ``[defaults]``.
     defaults: dict = field(default_factory=dict)
     #: The ``[[credential]]`` blocks (:class:`Block`), in file order.
@@ -971,6 +1005,8 @@ def _build(data, path=None, requester_files=False, replace=None):
     cfg.timeout = prompt.get("timeout", 120)
     cfg.details = prompt.get("details", False)
     cfg.remember_requests = prompt.get("remember_requests", "saved")
+    look = check_table(data.get("look", {}), LOOK, "[look]", problems)
+    cfg.font = look.get("font")
 
     cfg.defaults = check_table(
         data.get("defaults", {}), POLICY, "[defaults]", problems, False

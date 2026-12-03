@@ -453,6 +453,9 @@ dialog and the file. Recorded requests can be deleted there. Nothing is allowed 
 change and asks. It needs tkinter (``python3-tk`` in Debian). **Reload** reads the files again, for example after you
 edited one. Requester files with comments or several requesters can be
 seen but not changed there; in the main file, comments are kept.
+Selecting a recorded request highlights the requester definitions that
+match its recorded process chain, with the one that decides it shown
+stronger. Selecting a requester highlights its recorded requests.
 
 Its **Credentials** page lists your ``[[credential]]`` blocks, in the
 order they are tried (those that can never match in grey), and adds,
@@ -462,9 +465,21 @@ comes from ``[defaults]``. As you type it shows why the change cannot be
 saved, if it cannot, and what it would give that is not given now (in
 red: a laxer ``otherwise``, a requester trusted, caching for longer...).
 That is looked for in the blocks' own domains and your recorded requests
-only, so read the change, which is always shown before it is written.
+only, so read **What changes**, which lists every setting, block and
+table the change adds, removes or changes, in words. Saving shows it
+again and asks; **Show the file change** there shows exactly what will
+be written to the file.
 **Try a domain** shows which block, and what policy, a request would get,
 as ``sesscred config explain``.
+Finite settings use controls rather than raw TOML: store and requester
+names use checklists, ordered lists have Up/Down buttons, a user is Any /
+This / No user, and a known lookup such as KeePassXC is separate URL,
+title and login fields. Unknown plug-in values can still be entered as
+TOML.
+The editor uses plain-language labels and shows defaults in words. The
+uncommon **input**, **allow_session** and **blocked** settings are under
+**Advanced**, and the fold opens by itself when the file already sets one.
+Resting on a field still identifies its TOML key.
 
 The **General** page has every other setting: ``[defaults]``,
 ``[prompt]``, ``[session]``, each store's ``[store.NAME]`` (add one with
@@ -472,6 +487,8 @@ a name and a type, or remove it), and ``wrappers``, ``scope_limits`` and
 ``requester_dir``. Settings marked (!) can release credentials without
 asking or run programs: tick **Allow dangerous changes** to change them.
 It is off each time the window opens.
+Finite choices are drop-downs or checklists and numeric settings are
+spinboxes; the values written remain ordinary TOML.
 
 The **Cached** page lists what is cached in the session, by domain and
 user (no password is read), and forgets the selected entries, or all.
@@ -480,6 +497,9 @@ user (no password is read), and forgets the selected entries, or all.
 Rest the pointer on a field or button, or move to it with Tab, to see
 what it is for: in a tooltip, and in the line at the bottom of the
 window.
+The **Aa** button opens a font chooser, and Ctrl+plus/minus changes the
+size. The editor asks before saving the family and size in
+``[look] font = "Family 12"``; they are used again the next time it opens.
 
 Saving what you type: ``save``
 ------------------------------

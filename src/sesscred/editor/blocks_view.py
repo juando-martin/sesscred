@@ -14,8 +14,17 @@ from ..define import Refused
 from ..values import display
 from . import credentials as C
 from . import help as H
+from .labels import POLICY as POLICY_LABELS
 from .mainfile import MainFile
-from .view import _scroll, _why, display_lines, message
+from .view import (
+    OrderedChoices,
+    UserChoice,
+    _choice_width,
+    _scroll,
+    _why,
+    display_lines,
+    message,
+)
 
 #: Milliseconds after the last change before the right side is updated.
 DELAY = 250
@@ -41,7 +50,7 @@ class BlocksPage:
         panes.pack(fill="both", expand=True, padx=8, pady=8)
         left, self.right = ttk.Frame(panes), ttk.Frame(panes)
         panes.add(left, weight=1)
-        panes.add(self.right, weight=3)
+        panes.add(self.right, weight=4)
         self._list(left)
 
     @property
@@ -60,12 +69,12 @@ class BlocksPage:
         row.pack(fill="x", pady=(6, 0))
         self.buttons = {}
         for name, text, command in (
-            ("add", "Add", self._add), ("remove", "Remove…", self._remove),
+            ("add", "Add", self._add), ("remove", "Remove...", self._remove),
             ("up", "Up", lambda: self._move(-1)),
             ("down", "Down", lambda: self._move(1)),
             ("reload", "Reload", self._discard),
         ):  # fmt: skip
-            b = ttk.Button(row, text=text, command=command, width=8)
+            b = ttk.Button(row, text=text, command=command)
             b.pack(side="left", padx=(0, 4))
             self.buttons[name] = b
             self._help(b, name)
@@ -231,7 +240,9 @@ class BlocksPage:
             change = make()
             change.config()
             loose = change.loosened()
-            if not self.window._confirm(change.diff(), _notes(loose)):
+            if not self.window._confirm(
+                change.summary(), _notes(loose), change.diff()
+            ):
                 return
             change.save()
         except Refused as e:
@@ -265,15 +276,44 @@ class BlocksPage:
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 6)
         )
         row = 1
-        row = self._field(form, row, "domain", "Domains", draft.domain,
-                          "comma-separated; * is any text")  # fmt: skip
-        row = self._field(form, row, "user", "User", draft.user,
-                          'empty: any; "": none')  # fmt: skip
+        row = self._field(
+            form, row, "domain", "Domains", draft.domain,
+            "comma-separated; * is any text",
+        )  # fmt: skip
+        row = self._field(form, row, "user", "User", draft.user, "")
+        advanced = ("blocked", "input", "allow_session")
         for key in POLICY:
+            if key in advanced:
+                continue
             row = self._field(
-                form, row, key, key, draft.policy[key],
-                "not set: " + draft.default(key), CHOICES.get(key),
+                form, row, key, POLICY_LABELS[key], draft.policy[key],
+                "Default: " + draft.default(key), CHOICES.get(key),
             )  # fmt: skip
+        self.advanced_open = any(draft.policy[key] for key in advanced)
+        self.advanced_button = ttk.Button(
+            form, text="", command=self._toggle_advanced
+        )
+        self.advanced_button.grid(
+            row=row, column=0, columnspan=3, sticky="w", pady=(8, 2)
+        )
+        self.advanced_frame = ttk.Frame(form)
+        self.advanced_frame.columnconfigure(1, weight=1)
+        self.advanced_frame.grid(
+            row=row + 1, column=0, columnspan=3, sticky="ew"
+        )
+        advanced_row = 0
+        for key in advanced:
+            advanced_row = self._field(
+                self.advanced_frame,
+                advanced_row,
+                key,
+                POLICY_LABELS[key],
+                draft.policy[key],
+                "Default: " + draft.default(key),
+                CHOICES.get(key),
+            )
+        self._advanced()
+        row += 2
         stores = draft.stores()
         if stores:
             ttk.Label(form, text="Where to look it up", font=self.window.bold
@@ -281,10 +321,14 @@ class BlocksPage:
                              pady=(8, 2))  # fmt: skip
             row += 1
         for name in stores:
-            row = self._field(
-                form, row, ("lookup", name), name, draft.lookups[name],
-                "text, or { key = \"value\" }",
-            )  # fmt: skip
+            keys = draft.lookup_keys(name)
+            if keys:
+                row = self._lookup(form, row, name, keys)
+            else:
+                row = self._field(
+                    form, row, ("lookup", name), name, draft.lookups[name],
+                    'text, or { key = "value" }',
+                )  # fmt: skip
         buttons = ttk.Frame(self.right)
         buttons.pack(side="bottom", fill="x", padx=(12, 0))
         frame = ttk.Frame(self.right)
@@ -297,7 +341,7 @@ class BlocksPage:
         self.info.tag_configure("problem", foreground="#b00020")
         self.info.tag_configure("head", font=self.window.bold, spacing1=6)
         self.info.tag_configure("code", font="TkFixedFont")
-        self.save = ttk.Button(buttons, text="Save…", command=self._save)
+        self.save = ttk.Button(buttons, text="Save...", command=self._save)
         self._help(self.save, "save")
         self.save.pack(side="right")
         discard = ttk.Button(buttons, text="Discard", command=self._discard)
@@ -313,14 +357,23 @@ class BlocksPage:
         self.vars[key] = var
         label = ttk.Label(form, text=label)
         label.grid(row=row, column=0, sticky="w", pady=1)
-        if choices is not None:
-            widget = ttk.Combobox(form, textvariable=var, values=choices,
-                                  width=30)  # fmt: skip
+        if key == "user":
+            widget = UserChoice(form, var)
+        elif key in C.LISTS:
+            widget = OrderedChoices(
+                form, var, self._list_options(key), ordered=key == "stores"
+            )
+        elif choices is not None:
+            width = _choice_width(choices, 8)
+            widget = ttk.Combobox(
+                form, textvariable=var, values=choices, width=width
+            )
             if key != "cache":
                 widget.state(["readonly"])
         else:
             widget = ttk.Entry(form, textvariable=var, width=32)
-        widget.grid(row=row, column=1, sticky="ew", padx=6)
+        sticky = "ew" if type(widget) is ttk.Entry else "w"
+        widget.grid(row=row, column=1, sticky=sticky, padx=6)
         hint = ttk.Label(form, text=display(hint, 80), foreground="#666")
         hint.grid(row=row, column=2, sticky="w")
         if isinstance(key, tuple):
@@ -336,6 +389,56 @@ class BlocksPage:
             label["foreground"] = H.RED
             self.window.guard(widget)
         return row + 1
+
+    def _advanced(self):
+        self.advanced_button["text"] = (
+            "[-] Advanced" if self.advanced_open else "[+] Advanced"
+        )
+        if self.advanced_open:
+            self.advanced_frame.grid()
+        else:
+            self.advanced_frame.grid_remove()
+
+    def _toggle_advanced(self):
+        self.advanced_open = not self.advanced_open
+        self._advanced()
+
+    def _list_options(self, key):
+        if key in ("stores", "save"):
+            options = [name for name, _, _ in self.model.cfg.store_instances()]
+            if key == "save":
+                options.append("*")
+            return options
+        return [definition.name for definition in self.model.cfg.definitions]
+
+    def _lookup(self, form, row, name, keys):
+        ttk.Label(form, text=name, font=self.window.bold).grid(
+            row=row, column=0, sticky="w", pady=(4, 1)
+        )
+        old = self.draft.base.get(name)
+        values = (
+            old
+            if isinstance(old, dict)
+            else {keys[0]: old} if isinstance(old, str) else {}
+        )
+        self.lookup_original = getattr(self, "lookup_original", {})
+        self.lookup_original[name] = dict(values)
+        row += 1
+        for key in keys:
+            var = tk.StringVar(value=values.get(key, ""))
+            var.trace_add("write", self._changed)
+            self.vars["lookup", name, key] = var
+            label = ttk.Label(form, text=key.title())
+            label.grid(row=row, column=0, sticky="w", padx=(12, 0), pady=1)
+            entry = ttk.Entry(form, textvariable=var, width=32)
+            entry.grid(row=row, column=1, sticky="ew", padx=6)
+            hint = ttk.Label(form, foreground="#666", text="optional")
+            hint.grid(row=row, column=2, sticky="w")
+            text = H.lookup(display(name, 60))
+            for widget in (label, entry, hint):
+                self.window.tips.add(widget, f"{key.title()}: {text}")
+            row += 1
+        return row
 
     def _help(self, widget, key):
         """Give a widget the help of a key of
@@ -364,7 +467,21 @@ class BlocksPage:
         for key in POLICY:
             d.policy[key] = self.vars[key].get()
         for name in d.lookups:
-            d.lookups[name] = self.vars["lookup", name].get()
+            raw = self.vars.get(("lookup", name))
+            if raw is not None:
+                d.lookups[name] = raw.get()
+                continue
+            values = {
+                key: self.vars["lookup", name, key].get()
+                for key in d.lookup_keys(name)
+            }
+            values = {key: value for key, value in values.items() if value}
+            if values == self.lookup_original.get(name):
+                d.lookups[name] = C.value_text(self.draft.base.get(name, ""))
+            elif values:
+                d.lookups[name] = C.toml_value(values)
+            else:
+                d.lookups[name] = ""
 
     def update(self):
         """Show what the form means."""
@@ -395,15 +512,14 @@ class BlocksPage:
                 if before.decision is not after.decision
             ]
             if changed:
-                out.append(("head", "Recorded requests, before → after"))
+                out.append(("head", "Recorded requests whose permission "
+                            "changes"))  # fmt: skip
                 for s, before, after in changed:
-                    out.append(("", f"{display(s.domain, 60)} {C.who(s)}: "
-                                f"{before.decision.value} → "
-                                f"{after.decision.value}"))  # fmt: skip
-            diff = change.diff()[2:]
-            if diff:
-                out.append(("head", "The change"))
-                out += [("code", line) for line in diff]
+                    out.append(("", C.permission_change(s, before, after)))
+            summary = change.summary()
+            if summary:
+                out.append(("head", "What changes"))
+                out += [("", line) for line in summary]
         except Refused as e:
             problem = _why(e, 4000)
             out.append(("problem", "Cannot be saved: " + problem))

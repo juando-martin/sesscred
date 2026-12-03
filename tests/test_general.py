@@ -33,6 +33,12 @@ stores = ["keepassxc"]
 [prompt]
 timeout = 60
 
+[store.mycmd]
+type = "command"
+get = ["pass", "show", "{lookup}"]
+save = ["pass", "insert", "-m", "{lookup}"]
+not_found = { exit = [1], message = "missing" }
+
 [[credential]]
 domain = "nas"
 otherwise = "deny"
@@ -69,7 +75,7 @@ def m(isolated_env):
         (PROMPT["ui"], "zenity, tty", ["zenity", "tty"]),
         (PROMPT["ui"], '["zenity"]', ["zenity"]),
         (PROMPT["ui"], "[]", []),
-        (PROMPT["remember_requests"], "all", "all"),  # no kind: TOML or text
+        (PROMPT["remember_requests"], "all", "all"),
         (PROMPT["remember_requests"], "false", False),
         (POLICY["cache"], "8h", "8h"),
         (POLICY["cache"], "3600", 3600),
@@ -124,7 +130,8 @@ def test_kinds():
     assert G.options(SESSION["backend"]) == ("keyring",)
     assert G.kind(PROMPT["ui"]) == "list"
     assert G.kind(POLICY["cache"]) == "cache"
-    assert G.kind(PROMPT["remember_requests"]) == "toml"
+    assert G.kind(PROMPT["remember_requests"]) == "choice"
+    assert G.options(PROMPT["remember_requests"]) == ("saved", "all", "none")
     assert S.list_of(S.boolean).item is S.boolean
 
 
@@ -152,15 +159,19 @@ def test_the_form(m):
     titles = [s.title for s in d.sections()]
     assert titles[:4] == [
         "Programs and files",
-        "[defaults]: for every domain without its own setting",
-        "[prompt]: dialogs",
-        "[session]: the cache",
+        "Defaults for every credential",
+        "Dialogs",
+        "Cache",
     ]
     assert d.fields[(), "wrappers"] == "mywrap"
     assert d.fields[("defaults",), "otherwise"] == "ask"
     assert d.fields[("prompt",), "timeout"] == "60"
     assert d.fields[("session",), "name"] == ""
     assert d.unchanged()
+    assert (
+        G.default_words(TOP_SETTINGS["requester_dir"])
+        == "requesters.d beside the default file"
+    )
 
 
 def test_change_settings_keeping_comments(m):
@@ -184,7 +195,10 @@ def test_change_settings_keeping_comments(m):
 def test_loosening_defaults_is_said(m):
     d = G.GeneralDraft.of(m)
     d.fields[("defaults",), "otherwise"] = "allow"
-    assert any("otherwise ask → allow" in x for x in d.change().loosened())
+    assert any(
+        "when no requester decides, given without asking (was: asks you)" in x
+        for x in d.change().loosened()
+    )
 
 
 def test_a_wrong_value_is_refused_by_the_check(m):
@@ -244,7 +258,9 @@ def test_widening_a_trusting_block_is_said(write_config):
     )
     before = load(write_config(text % "github.com", "a.toml"))
     after = load(write_config(text % "*", "b.toml"))
-    assert any("trusts git" in x for x in loosened(before, after, []))
+    assert any(
+        "git gets it without asking" in x for x in loosened(before, after, [])
+    )
 
 
 def test_a_store_in_use_cannot_be_removed(m):
@@ -332,6 +348,85 @@ w.pages.select(2)
 root.update()
 g = w.general
 assert "disabled" in g.save.state()
+assert g.folds[("defaults",)][1].cget("text") == "[+] Advanced"
+assert not g.folds[("defaults",)][2].grid_info()
+inner = g.canvas.winfo_children()[0]
+def descendants(parent):
+    out = list(parent.winfo_children())
+    for child in list(out):
+        out += descendants(child)
+    return out
+widgets = descendants(inner)
+assert any(isinstance(x, view.ttk.Spinbox) for x in widgets)
+ui = next(
+    x for x in widgets
+    if isinstance(x, view.OrderedChoices)
+    and x.variable is g.vars[("prompt",), "ui"]
+)
+assert set(ui.options) == {"zenity", "kdialog", "yad", "tty"}
+assert ui.chosen == set(ui.options)
+assert "tree" in tuple(map(str, ui.tree.cget("show")))
+assert ui.tree.cget("yscrollcommand")
+canvas_before = g.canvas.yview()
+ui.tree.event_generate("<Button-5>")
+root.update()
+assert g.canvas.yview() == canvas_before
+many = view.OrderedChoices(
+    root, view.tk.StringVar(value="extra"), [str(i) for i in range(8)]
+)
+assert int(many.tree.cget("height")) == 7
+many.destroy()
+mark = ui.tree.bbox("tty", "#0")
+assert mark
+ui.tree.event_generate("<Button-1>", x=mark[0] + 2, y=mark[1] + 2)
+root.update()
+assert "tty" not in ui.chosen
+ui.tree.selection_set("tty")
+ui.tree.event_generate("<space>")
+root.update()
+assert "tty" in ui.chosen
+ui.tree.selection_set("tty")
+ui._toggle()
+assert "tty" not in g.vars[("prompt",), "ui"].get()
+ui._toggle()
+assert g.vars[("prompt",), "ui"].get() == ""
+for key in ("stores", "trusted", "blocked", "save"):
+    assert any(
+        isinstance(x, view.OrderedChoices)
+        and x.variable is g.vars[("defaults",), key]
+        for x in widgets
+    ), key
+command_save = g.vars[("store", "mycmd"), "save"]
+command_save_widget = next(
+    x for x in widgets
+    if isinstance(x, view.ttk.Entry)
+    and str(x.cget("textvariable")) == str(command_save)
+)
+assert isinstance(command_save_widget, view.ttk.Entry)
+assert not isinstance(command_save_widget, view.OrderedChoices)
+assert command_save.get() == '["pass", "insert", "-m", "{lookup}"]'
+command_label = next(
+    x for x in widgets
+    if x.winfo_class() == "TLabel" and x.cget("text") == "Save command (!)"
+)
+assert command_label
+remember = next(
+    x for x in widgets
+    if isinstance(x, view.ttk.Combobox)
+    and str(x.cget("textvariable")) == str(
+        g.vars[("prompt",), "remember_requests"]
+    )
+)
+assert tuple(remember["values"]) == ("", "saved", "all", "none")
+timeout = next(
+    x for x in widgets
+    if isinstance(x, view.ttk.Spinbox)
+    and str(x.cget("textvariable")) == str(g.vars[("prompt",), "timeout"])
+)
+assert timeout.grid_info()["sticky"] == "w"
+timeout.event_generate("<Button-5>")
+root.update()
+assert g.vars[("prompt",), "timeout"].get() == "60"
 # Dangerous fields are off until allowed.
 otherwise = [x for x in w.guarded if x.winfo_exists()]
 assert otherwise and all("disabled" in x.state() for x in otherwise)
@@ -341,8 +436,11 @@ w.dangerous.set(False)
 g.vars[("prompt",), "timeout"].set("90")
 g.update()
 assert "disabled" not in g.save.state()
-assert "+timeout = 90" in g.info.get("1.0", "end")
-def confirm(diff, notes=()):
+assert "Dialogs: Dialog timeout (seconds) 60 → 90" in g.info.get(
+    "1.0", "end"
+)
+def confirm(summary, notes=(), diff=()):
+    assert "+timeout = 90" in diff
     return True
 w._confirm = confirm
 g._save()

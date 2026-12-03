@@ -1,5 +1,36 @@
 # Changes
 
+## 0.9.0
+
+- The editor opens with more room for its forms, gives choices only the
+  width they need, and keeps the full action labels readable instead of
+  squeezing them into fixed-width buttons. Disabled button labels have
+  stronger contrast and use an ASCII ellipsis that renders correctly on
+  all fonts. Long process paths are cut in the middle, with the full path
+  in the tooltip.
+- Finite configuration values are choices instead of typed lists: store
+  and requester lists are checklists (with Up/Down where order matters),
+  the user of a credential is Any/This/No user, numbers are spinboxes,
+  and known store lookups have separate fields. Selecting a recorded
+  request highlights the requesters that match it, with the one that
+  decides it stronger; selecting a requester highlights its requests.
+  The Relation column also says “Matches” or “Decides” explicitly.
+- Forms use plain-language setting and section labels, show "Default:"
+  values in words, and fold uncommon advanced settings away unless the
+  file already sets one. Tooltips retain the TOML key, and change
+  summaries use the same labels as the form.
+- The editor has an **Aa** font chooser and Ctrl+plus/minus shortcuts.
+  Its family and size are saved as `[look] font`, after the usual change
+  preview and confirmation, and applied again on the next launch.
+  Font families unavailable to Tk use a scalable sans-serif fallback
+  instead of its unantialiased bitmap `fixed` font.
+- The editor shows a change in words before writing it: **What changes**
+  lists each setting, block and table added, removed or changed ("Block
+  #1 (nas, user bob): user alice → bob", "Dialogs: timeout 60 → 90"), and
+  what it gives that was not given reads "nas for alice: cached until
+  logout (was: not cached)". The exact change to the file is one click
+  away, **Show the file change**, in the dialog that asks before writing.
+
 ## 0.8.0
 
 The first release since 0.4.0: it also contains the changes listed under

@@ -647,6 +647,11 @@ exit 3, pointing to `define`.
   processes, since it may have been recorded again meanwhile; one saved
   meanwhile is kept.
   It says how many were not found, and reads the records again.
+- Selecting a recorded request highlights the requester definitions its
+  recorded chain matches; the policy's deciding requester is stronger.
+  Selecting a requester highlights the recorded requests its chain
+  matches. This uses the same process matcher and policy ruling as the
+  engine, without selecting or changing the other list.
 - *Reload* and *Discard* read everything again, as after a file changed.
 - Removing a requester shows the records whose permission changes, and is
   refused if the configuration would be invalid.
@@ -654,6 +659,17 @@ exit 3, pointing to `define`.
   with which any program on the display could run code in it.
 - With an invalid configuration it only shows the error: a bad file stops
   sesscred, and must not be added to.
+- The window opens large enough for the forms (up to 1180 by 760 pixels);
+  the Requesters and Credentials forms get most of their panes. Finite
+  choices and numbers take the width they need; free text stretches. Long
+  process paths are cut in the middle, with the whole safe path in a tooltip.
+- **Aa** opens Tk's font chooser; Ctrl+plus/minus changes the point size.
+  Only family and size are applied to the standard Tk named fonts
+  (`TkFixedFont` keeps its family). A confirmed choice is stored as
+  `[look] font = "Family 12"` and marked as a cosmetic-only change; Cancel
+  restores the previous font. Unsetting it restores the desktop defaults.
+  If the Tk build cannot resolve the configured family, it uses Helvetica's
+  scalable Xft fallback rather than Tk's bitmap `fixed` family.
 
 `define` writes such a file too when a directory is in use; otherwise the
 main file.
@@ -690,6 +706,10 @@ through §8.9. `editor/credentials.py` decides, without a toolkit;
 - A form: domains, user, each policy setting (empty: not set, with what
   applies then and where it comes from), and a lookup for each configured
   store (text, or an inline table).
+- Store, requester and writer lists are checklists; ordered lists have
+  Up/Down controls. User is Any / This user / No user. Known lookup
+  shapes have separate fields (such as KeePassXC URL, title and login);
+  unknown plug-in lookups remain text or raw TOML.
 - Shown live: why it cannot be saved, what it gives that was not given,
   the permission of each recorded request before and after, the change.
 - *What it gives* compares the policy before and after for sample
@@ -704,8 +724,11 @@ through §8.9. `editor/credentials.py` decides, without a toolkit;
   empty user (only requests with none). Unchanged fields keep their value.
   A lookup starting with `{` must be a valid inline table. Save is off
   while the block would be written as it is.
-- Add (last), remove, up, down and reload; every change shows the whole diff and
-  asks, the default no.
+- Forms use human labels for the settings; tooltips retain their TOML
+  keys. The uncommon `input`, `allow_session` and `blocked` settings are
+  in an Advanced fold, opened automatically when one is explicitly set.
+- Add (last), remove, up, down and reload; every change is shown (§8.12)
+  and asked, the default no.
 - *Try a domain* shows the block and policy that would apply
   (`config explain`).
 - Help (`editor/help.py`, both pages): each field and button has a text,
@@ -728,7 +751,11 @@ installed types with no table yet.
   how its value is typed (`kind`: bool, text, int, choice with its
   options, list, cache), else the value is typed as TOML. A new setting,
   or a store plug-in's, appears by itself, with its description as help.
+- Finite choices and name lists use drop-downs or checklists; integer
+  settings use spinboxes.
 - Empty is not set; beside each field is what applies then.
+- Sections have one-line explanations and human titles; defaults are
+  said in words. Uncommon settings use the same Advanced fold.
 - Stores can be added (a name and a type: `[store.NAME]` with `type`) and
   removed; removing one still in use is refused by the configuration's
   check.
@@ -778,6 +805,32 @@ done
 
 ## 10. Configuration
 
+
+### 8.12 Showing a change
+
+Every page shows a change the same way (`editor/summary.py`), in the
+pane under its form as it is typed, and in the dialog that asks before
+writing, whose default is no:
+
+1. What it gives that was not given (§8.10), in red, in words: "nas for
+   alice: cached until logout (was: not cached)", "mount gets it without
+   asking", "when no requester decides, given without asking (was: asks
+   you)".
+2. The recorded requests whose permission changes: "nas (alice) words:
+   given without asking (was: asks you)".
+3. **What changes**, one line per setting, block or table: the file
+   before and after are parsed and compared, so comments and layout do
+   not count. Tables are named by what they are for (Defaults, Dialogs,
+   Cache, Requester "x", Store "y"); blocks by number, domains and user;
+   added, removed and moved blocks are found by content ("Block #1 (b):
+   moved from #2"), a block whose settings changed by its domains. Values
+   longer than 200 characters are cut.
+4. **The change to the file**, the exact diff with the file named once,
+   one click away (*Show the file change*) in the dialog: what is
+   written, for whoever audits it.
+
+The words are a reading of the change, not the change: the exact text is
+always one click away before writing.
 ### 10.1 Goals
 
 The configuration must be easy to read and to write by hand, and later

@@ -516,6 +516,37 @@ def item(m, name="one"):
     return next(i for i in m.items() if i.name == name)
 
 
+def test_related_requesters_and_requests(home):
+    put(
+        home / "config.toml",
+        """
+[requester.mount]
+chain = ["mount-nas.sh", "sudo"]
+priority = 20
+allow = ["nas"]
+
+[requester.any_mount]
+chain = ["...", "mount-nas.sh", "sudo"]
+priority = 10
+ask = ["nas"]
+
+[requester.other]
+chain = ["other"]
+""",
+    )
+    m = Model()
+    records = [
+        seen(processes=CHAIN[:2]),
+        seen(domain="web", processes=(SUDO, MOUNT)),
+    ]
+    m.seen = records
+    matching, deciding = m.related_requesters(records[0])
+    assert set(matching) == {"mount", "any_mount"}
+    assert deciding == "mount"
+    assert m.related_requests(item(m, "mount")) == (0, 1)
+    assert m.related_requests(item(m, "other")) == ()
+
+
 def test_items(home):
     put(home / "config.toml", '[requester.main]\nchain = ["x"]\n')
     d = home / "requesters.d"
@@ -888,7 +919,7 @@ def test_window(home, tmp_path):
     code = """
 import tkinter as tk
 from sesscred.editor import model, view
-from test_editor import seen
+from test_editor import SeenProcess, seen
 import os, pathlib, subprocess, sys
 for name in (".victim.py", ".victim.tcl", ".Victim.py", ".Tk.py", ".Tk.tcl"):
     pathlib.Path(os.environ["HOME"], name).write_text("error ran")
@@ -907,16 +938,51 @@ while client.poll() is None:
 assert client.returncode == 7, client.returncode  # refused
 assert not int(root.tk.call("info", "exists", "::ran"))
 m = model.Model()
-m.seen = [seen()]
+matching = seen(processes=(
+    SeenProcess("sudo", "a.sh", False, False, ("a.sh",)),
+    SeenProcess("a.sh", "", False, False, ()),
+))
+m.seen = [matching]
 w = view.Window(root, m)
 root.update()
+assert root.winfo_width() >= 1000 and root.winfo_height() >= 650
+style = view.ttk.Style(root)
+assert style.lookup("TButton", "foreground", ["disabled"]) == "#595959"
 w.requests.selection_set("0")
 root.update()
+assert w.save.cget("text") == "Save..."
 assert "disabled" in w.save.state()  # no name yet
+priority = next(
+    x for x in w.right.winfo_children()[0].winfo_children()
+    if isinstance(x, view.ttk.Spinbox)
+    and str(x.cget("textvariable")) == str(w.vars["priority"])
+)
+before_priority = w.vars["priority"].get()
+priority.event_generate("<Button-5>")
+root.update()
+assert w.vars["priority"].get() == before_priority
+assert w.font_button.cget("text") == "Aa"
+assert root.bind_all("<Control-plus>")
+assert root.bind_all("<Control-minus>")
+assert "decides" in w.items.item("0", "tags")
+assert w.items.item("0", "values")[-1] == "Decides"
+w.help_line.set("unchanged help")
+w.requests.selection_set(())
+root.update()
+assert w.help_line.get() == "unchanged help"
+assert not w.items.item("0", "tags")
+w.requests.selection_set("0")
+root.update()
+w.items.selection_set("0")
+root.update()
+assert "related" in w.requests.item("0", "tags")
+assert w.requests.item("0", "values")[-1] == "Matches"
+w.requests.selection_set("0")
+root.update()
 w.vars["name"].set("mount")
 w.update()
 assert "disabled" not in w.save.state()
-w._confirm = lambda diff: True
+w._confirm = lambda summary, notes, diff: True
 w._save()
 assert "mount" in m.cfg.requesters
 root.update()
@@ -971,6 +1037,50 @@ view.messagebox.showwarning = lambda title, text, **kw: said.append(text)
 w._delete()  # it is not in the file
 assert m.seen == [] and "disabled" in w.delete_all.state()
 assert len(said) == 1 and said[0].startswith("Not found: 1 of 1")
+from sesscred.editor import fonts
+old_font, old_text = fonts.current(root), pathlib.Path(m.path).read_text()
+chosen = []
+original_write_font = w._write_font
+w._write_font = lambda spec: chosen.append(spec)
+w._font_chosen("{DejaVu Sans} 15")
+assert chosen == ["DejaVu Sans 15"], chosen
+w._font_chosen("{DejaVu Sans} 12")
+w._font_chosen("{DejaVu Sans} 12 bold")
+assert chosen[-2:] == ["DejaVu Sans 12", "DejaVu Sans 12"], chosen
+w._font_chosen("Cantarell 11")
+assert chosen[-1] == "Cantarell 11"
+errors = []
+view.messagebox.showerror = lambda title, text, **kw: errors.append(text)
+w._font_chosen("not-a-font")
+assert errors and "not a Tk font description" in errors[-1]
+w._write_font = original_write_font
+w._confirm = lambda *a: (_ for _ in ()).throw(AssertionError("no change"))
+w._write_font(old_font)
+w._confirm = lambda *a: False
+w._write_font("DejaVu Sans 17")
+assert fonts.current(root) == old_font
+assert pathlib.Path(m.path).read_text() == old_text
+w._confirm = lambda summary, notes, diff: (
+    "Appearance only" in notes[0]
+    and any('font = "DejaVu Sans 17"' in line for line in diff)
+)
+w._write_font("DejaVu Sans 17")
+assert m.cfg.font == "DejaVu Sans 17", m.cfg.font
+assert fonts.current(root).rsplit(None, 1)[1] == "17"
+assert "fixed" not in fonts.font.nametofont("TkDefaultFont").actual()["family"]
+root.destroy()
+root = view.Root(className="victim")
+again = view.Window(root, model.Model())
+root.update()
+assert fonts.current(root).rsplit(None, 1)[1] == "17"
+assert "fixed" not in fonts.font.nametofont("TkDefaultFont").actual()["family"]
+from sesscred.editor.mainfile import MainFile
+file = MainFile(again.model.text)
+file.unset(("look",), "font")
+file.save(again.model.path)
+again._reload()
+assert again.model.cfg.font is None
+assert fonts.current(root) == old_font, fonts.current(root)
 root.destroy()
 """
     display = f":{90 + os.getpid() % 100}"

@@ -34,8 +34,8 @@ class CachedPage:
         row.pack(side="bottom", fill="x", pady=(6, 0))
         self.buttons = {}
         for key, text, command in (
-            ("forget", "Forget…", self._forget),
-            ("forget_all", "Forget all…", self._forget_all),
+            ("forget", "Forget...", self._forget),
+            ("forget_all", "Forget all...", self._forget_all),
             ("reload", "Reload", self.refresh),
         ):
             b = ttk.Button(row, text=text, command=command)

@@ -7,6 +7,8 @@ It decides nothing: what can be done, and what it would mean, is asked to
 :func:`~sesscred.values.display`; Tk does not interpret any markup.
 """
 
+import os
+import re
 import time
 import tkinter as tk
 from tkinter import font, messagebox, ttk
@@ -14,6 +16,7 @@ from tkinter import font, messagebox, ttk
 from ..define import ANY_ARGS, EXACT, Changed, Refused, no_requests
 from ..requester import argument_text
 from ..values import display
+from . import fonts as look_fonts
 from .model import Model, who
 
 #: Milliseconds after the last change before the right side is updated.
@@ -28,6 +31,21 @@ ROWS = 5
 NOT_SET = "(not set)"
 #: Choices of the permission; none by default.
 PERMISSIONS = {"": "none", "deny": "Deny", "ask": "Ask", "allow": "Allow"}
+
+
+def _choice_width(values, minimum=6, maximum=24):
+    """A Tk width which fits a finite set of choices without dominating."""
+    return min(maximum, max(minimum, *(len(str(v)) for v in values)))
+
+
+def _middle(text, limit=70):
+    """Keep both ends of a long path, without changing display safety."""
+    text = display(str(text), 1000)
+    if len(text) <= limit:
+        return text
+    end = (limit - 1) // 2
+    start = limit - 1 - end
+    return text[:start] + "…" + text[-end:]
 
 
 def _key(choices, text):
@@ -51,6 +69,245 @@ class Root(tk.Tk):
         """Run no profile files."""
 
 
+def _names(text):
+    text = text.strip()
+    return (
+        []
+        if text in ("", "[]", "-")
+        else [name.strip() for name in text.split(",") if name.strip()]
+    )
+
+
+class OrderedChoices(ttk.Frame):
+    """A finite checklist, with optional ordering controls."""
+
+    def __init__(self, parent, variable, options, ordered=True, selected=None):
+        super().__init__(parent)
+        self.variable, self.options, self.ordered = (
+            variable,
+            list(options),
+            ordered,
+        )
+        self.disabled = False
+        chosen = list(_names(variable.get()) if selected is None else selected)
+        self.original_text = variable.get()
+        self.original_choices = list(chosen)
+        self.options = list(dict.fromkeys([*chosen, *self.options]))
+        self.chosen = set(chosen)
+        self.tree = ttk.Treeview(
+            self,
+            columns=("name",),
+            show="tree headings",
+            height=max(1, min(7, len(self.options))),
+        )
+        self.tree.heading("#0", text="Use")
+        self.tree.heading("name", text="Name")
+        self.tree.column("#0", width=38, stretch=False)
+        self.tree.column("name", width=150)
+        bar = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=bar.set)
+        self.tree.pack(side="left", fill="x", expand=True)
+        bar.pack(side="left", fill="y")
+        self.tree.bind("<Button-1>", self._click)
+        self.tree.bind("<space>", lambda event: self._toggle())
+        for name in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
+            self.tree.bind(name, self._wheel)
+        buttons = ttk.Frame(self)
+        buttons.pack(side="left", padx=(6, 0))
+        self.up = ttk.Button(
+            buttons, text="Up", width=5, command=lambda: self._move(-1)
+        )
+        self.down = ttk.Button(
+            buttons, text="Down", width=5, command=lambda: self._move(1)
+        )
+        self.up.pack()
+        self.down.pack()
+        if not ordered:
+            self.up.pack_forget()
+            self.down.pack_forget()
+        self._draw()
+
+    def _draw(self):
+        selected = self.tree.selection()
+        selected_name = selected[0] if selected else None
+        self.tree.delete(*self.tree.get_children())
+        chosen = [name for name in self.options if name in self.chosen]
+        unchosen = [name for name in self.options if name not in self.chosen]
+        for name in [*chosen, *unchosen]:
+            self.tree.insert(
+                "",
+                "end",
+                iid=name,
+                text="[x]" if name in self.chosen else "[ ]",
+                values=(display(name, 120),),
+            )
+        if selected_name in self.tree.get_children():
+            self.tree.selection_set(selected_name)
+        self._buttons()
+
+    def _row(self, event=None):
+        if event is None:
+            chosen = self.tree.selection()
+            return chosen[0] if chosen else None
+        row = self.tree.identify_row(event.y)
+        if row:
+            self.tree.selection_set(row)
+        return row
+
+    def _click(self, event):
+        row = self._row(event)
+        if row and self.tree.identify_column(event.x) == "#0":
+            self._toggle()
+
+    def _wheel(self, event):
+        delta = getattr(event, "delta", 0)
+        if event.num == 4 or delta > 0:
+            self.tree.yview_scroll(-3, "units")
+        elif event.num == 5 or delta < 0:
+            self.tree.yview_scroll(3, "units")
+        return "break"
+
+    def _toggle(self, event=None):
+        if self.disabled:
+            return "break"
+        row = self._row(event)
+        if not row:
+            return
+        if row in self.chosen:
+            self.chosen.remove(row)
+        else:
+            self.chosen.add(row)
+        self.options.remove(row)
+        index = sum(1 for name in self.options if name in self.chosen)
+        self.options.insert(index, row)
+        self._write()
+        self._draw()
+        return "break"
+
+    def _move(self, step):
+        row = self._row()
+        if self.disabled or not row or row not in self.chosen:
+            return
+        selected = [name for name in self.options if name in self.chosen]
+        index = selected.index(row)
+        target = index + step
+        if not 0 <= target < len(selected):
+            return
+        selected[index], selected[target] = selected[target], selected[index]
+        self.options = [
+            *selected,
+            *[n for n in self.options if n not in self.chosen],
+        ]
+        self._write()
+        self._draw()
+        self.tree.selection_set(row)
+
+    def _write(self):
+        selected = [n for n in self.options if n in self.chosen]
+        if selected == self.original_choices:
+            text = self.original_text
+        else:
+            text = ", ".join(selected) if selected else "[]"
+        self.variable.set(text)
+
+    def _buttons(self):
+        selected = self.tree.selection()
+        chosen = [name for name in self.options if name in self.chosen]
+        index = (
+            chosen.index(selected[0])
+            if selected and selected[0] in chosen
+            else -1
+        )
+        for button, on in (
+            (self.up, index > 0),
+            (self.down, 0 <= index < len(chosen) - 1),
+        ):
+            button.state(
+                ["!disabled" if on and not self.disabled else "disabled"]
+            )
+
+    def state(self, states=None):
+        if states is None:
+            return ("disabled",) if self.disabled else ("!disabled",)
+        if "disabled" in states:
+            self.disabled = True
+            self.tree.state(["disabled"])
+        elif "!disabled" in states:
+            self.disabled = False
+            self.tree.state(["!disabled"])
+        self._buttons()
+
+
+class UserChoice(ttk.Frame):
+    """The three user modes: any, one name, or no user."""
+
+    def __init__(self, parent, variable):
+        super().__init__(parent)
+        self.variable = variable
+        current = variable.get()
+        mode = (
+            "any" if current == "" else "none" if current == '""' else "this"
+        )
+        self.mode = tk.StringVar(value=mode)
+        self.user = tk.StringVar(value=current if mode == "this" else "")
+        self.any = ttk.Radiobutton(
+            self,
+            text="Any user",
+            value="any",
+            variable=self.mode,
+            command=self._changed,
+        )
+        self.this = ttk.Radiobutton(
+            self,
+            text="This user",
+            value="this",
+            variable=self.mode,
+            command=self._changed,
+        )
+        self.entry = ttk.Entry(self, textvariable=self.user, width=18)
+        self.none = ttk.Radiobutton(
+            self,
+            text="No user",
+            value="none",
+            variable=self.mode,
+            command=self._changed,
+        )
+        self.any.grid(row=0, column=0, sticky="w")
+        self.this.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.entry.grid(row=0, column=2, sticky="w", padx=4)
+        self.none.grid(row=0, column=3, sticky="w", padx=(8, 0))
+        self.user.trace_add("write", self._typed)
+        self._changed()
+
+    def _changed(self):
+        if self.mode.get() == "any":
+            self.variable.set("")
+            self.entry.state(["disabled"])
+        elif self.mode.get() == "none":
+            self.variable.set('""')
+            self.entry.state(["disabled"])
+        else:
+            self.entry.state(["!disabled"])
+            self.variable.set(self.user.get())
+
+    def _typed(self, *args):
+        if self.mode.get() == "this":
+            self.variable.set(self.user.get())
+
+    def state(self, states=None):
+        if states is None:
+            disabled = "disabled" in self.any.state()
+            return ("disabled",) if disabled else ("!disabled",)
+        if "disabled" in states:
+            for widget in (self.any, self.this, self.none, self.entry):
+                widget.state(["disabled"])
+        elif "!disabled" in states:
+            for widget in (self.any, self.this, self.none):
+                widget.state(["!disabled"])
+            if self.mode.get() == "this":
+                self.entry.state(["!disabled"])
+
+
 class Window:
     """The editor's window."""
 
@@ -67,15 +324,29 @@ class Window:
         self.pending = None
         self.loading = False
         root.title("sesscred: configuration")
+        self.system_fonts = look_fonts.snapshot(root)
+        self.look_font_applied = bool(
+            model.cfg is not None and model.cfg.font is not None
+        )
+        look_fonts.apply(
+            root, model.cfg.font if model.cfg is not None else None
+        )
         style = ttk.Style(root)
         if "clam" in style.theme_names():
             style.theme_use("clam")  # the default looks its age
+        style.configure("TButton", padding=(8, 3))
+        style.map("TButton", foreground=[("disabled", "#595959")])
         # A field that cannot be changed must look so.
         style.map("TEntry", fieldbackground=[("disabled", "#e4e2de")])
         root.configure(background=style.lookup("TFrame", "background"))
         self.bold = font.nametofont("TkDefaultFont").copy()
         self.bold.configure(weight="bold")
-        root.minsize(900, 560)
+        screen_width = root.winfo_screenwidth()
+        screen_height = root.winfo_screenheight()
+        width = max(200, min(1180, screen_width - 40))
+        height = max(200, min(760, screen_height - 40))
+        root.minsize(min(1000, width), min(650, height))
+        root.geometry(f"{width}x{height}")
         from .help import Tips
 
         self.help_line = tk.StringVar()
@@ -87,20 +358,33 @@ class Window:
         toggle = ttk.Checkbutton(bar, text="Allow dangerous changes (!)",
                                  variable=self.dangerous)  # fmt: skip
         toggle.pack(side="right", anchor="n")
+        self.font_button = ttk.Button(
+            bar, text="Aa", width=3, command=self._choose_font
+        )
+        self.font_button.pack(side="right", anchor="n", padx=(0, 8))
         self.dangerous.trace_add("write", lambda *a: self._guard_all())
         line = tk.Label(
             bar, textvariable=self.help_line, anchor="nw", justify="left",
             height=3, background=root["background"], wraplength=700,
         )  # fmt: skip
         line.pack(side="left", fill="x", expand=True)
-        line.bind(
-            "<Configure>",
-            lambda event: line.configure(wraplength=event.width - 4),
-        )
+
+        def wrap_help(event):
+            width = event.width - 4
+            if int(line.cget("wraplength")) != width:
+                line.configure(wraplength=width)
+
+        line.bind("<Configure>", wrap_help)
         self.tips = Tips(root, self.help_line)
         from .help import GENERAL
 
         self.tips.add(toggle, GENERAL["dangerous"])
+        self.tips.add(
+            self.font_button,
+            "Choose the font family and size for this window. The choice is "
+            "written to [look] font after confirmation. Ctrl+plus and "
+            "Ctrl+minus change only the size.",
+        )
         self.pages = ttk.Notebook(root)
         self.pages.pack(fill="both", expand=True, padx=4, pady=4)
         page = ttk.Frame(self.pages)
@@ -109,7 +393,7 @@ class Window:
         panes.pack(fill="both", expand=True, padx=8, pady=8)
         left, right = ttk.Frame(panes), ttk.Frame(panes)
         panes.add(left, weight=1)
-        panes.add(right, weight=3)
+        panes.add(right, weight=4)
         self._lists(left)
         self.right = right
         page = ttk.Frame(self.pages)
@@ -129,7 +413,107 @@ class Window:
         self.shown = 0
         self.pages.bind("<<NotebookTabChanged>>", self._page_changed)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind_all("<Control-plus>", lambda event: self._font_step(1))
+        root.bind_all("<Control-equal>", lambda event: self._font_step(1))
+        root.bind_all("<Control-minus>", lambda event: self._font_step(-1))
+        root.bind_all("<Control-KP_Add>", lambda event: self._font_step(1))
+        root.bind_all(
+            "<Control-KP_Subtract>", lambda event: self._font_step(-1)
+        )
         self.refresh()
+
+    def _choose_font(self):
+        """Open Tk's font chooser, saving a confirmed choice."""
+        try:
+            self.root.tk.call(
+                "tk",
+                "fontchooser",
+                "configure",
+                "-parent",
+                str(self.root),
+                "-font",
+                look_fonts.current(self.root),
+                "-command",
+                self.root.register(self._font_chosen),
+            )
+            self.root.tk.call("tk", "fontchooser", "show")
+        except tk.TclError as e:
+            messagebox.showerror(
+                "Choose font",
+                f"The Tk font chooser is unavailable: {e}",
+                parent=self.root,
+            )
+
+    def _font_chosen(self, chosen=None):
+        # Tk 8.6 passes the selected font to the command; Tk 9 may instead
+        # require reading it back from the chooser.
+        if chosen is None:
+            chosen = self.root.tk.call(
+                "tk", "fontchooser", "configure", "-font"
+            )
+        try:
+            self._write_font(look_fonts.from_tk(self.root, chosen))
+        except ValueError as e:
+            messagebox.showerror("Choose font", str(e), parent=self.root)
+
+    def _font_step(self, step):
+        self._write_font(look_fonts.resized(self.root, step))
+        return "break"
+
+    def _apply_font(self, spec):
+        look_fonts.apply(self.root, spec)
+        self._update_bold_font()
+
+    def _restore_system_font(self):
+        look_fonts.restore(self.root, self.system_fonts)
+        self.look_font_applied = False
+        self._update_bold_font()
+
+    def _write_font(self, spec):
+        """Apply and offer to write one font choice."""
+        if self.model.cfg is None:
+            messagebox.showerror(
+                "Choose font",
+                "The configuration has a problem; fix it before saving "
+                "a font.",
+                parent=self.root,
+            )
+            return
+        if look_fonts.current(self.root) == spec:
+            return
+        if not self._page(self.shown).may_discard():
+            return
+        from .credentials import Change
+
+        before = look_fonts.current(self.root)
+        was_applied = self.look_font_applied
+        self._apply_font(spec)
+        self.look_font_applied = True
+        try:
+            change = Change(
+                self.model,
+                lambda file: file.set(("look",), "font", spec),
+            )
+            change.config()
+            if not self._confirm(
+                change.summary(),
+                ("Appearance only: this changes no credential permission.",),
+                change.diff(),
+            ):
+                if was_applied:
+                    self._apply_font(before)
+                else:
+                    self._restore_system_font()
+                return
+            change.save()
+        except (Refused, Changed) as e:
+            if was_applied:
+                self._apply_font(before)
+            else:
+                self._restore_system_font()
+            messagebox.showerror("Choose font", _why(e), parent=self.root)
+            return
+        self._reload()
 
     def _page_changed(self, event=None):
         """Leaving a page with changes asks first: one change at a time."""
@@ -210,11 +594,14 @@ class Window:
         frame = ttk.Frame(parent)
         frame.pack(fill="both", expand=True)
         self.requests = ttk.Treeview(
-            frame, columns=("what", "answer"), show="tree headings", height=8
+            frame,
+            columns=("what", "answer", "relation"),
+            show="tree headings",
+            height=8,
         )
         for column, text, width in (
             ("#0", "When", 110), ("what", "What", 200),
-            ("answer", "Answer", 110),
+            ("answer", "Answer", 110), ("relation", "Relation", 70),
         ):  # fmt: skip
             self.requests.heading(column, text=text)
             self.requests.column(column, width=width, minwidth=60)
@@ -222,10 +609,10 @@ class Window:
         self._help(self.requests, "requests")
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=(6, 0))
-        self.delete = ttk.Button(row, text="Delete…", command=self._delete)
+        self.delete = ttk.Button(row, text="Delete...", command=self._delete)
         self.delete.pack(side="left")
         self.delete_all = ttk.Button(
-            row, text="Delete all…", command=lambda: self._delete(True)
+            row, text="Delete all...", command=lambda: self._delete(True)
         )
         self.delete_all.pack(side="left", padx=6)
         self._help(self.delete, "delete")
@@ -234,11 +621,14 @@ class Window:
         frame = ttk.Frame(parent)
         frame.pack(fill="both", expand=True)
         self.items = ttk.Treeview(
-            frame, columns=("name", "where"), show="tree headings", height=8
+            frame,
+            columns=("name", "where", "relation"),
+            show="tree headings",
+            height=8,
         )
         for column, text, width in (
             ("#0", "Priority", 70), ("name", "Name", 180),
-            ("where", "File", 170),
+            ("where", "File", 170), ("relation", "Relation", 70),
         ):  # fmt: skip
             self.items.heading(column, text=text)
             self.items.column(column, width=width, minwidth=60)
@@ -246,7 +636,7 @@ class Window:
         self._help(self.items, "items")
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=(6, 0))
-        self.remove = ttk.Button(row, text="Remove…", command=self._remove)
+        self.remove = ttk.Button(row, text="Remove...", command=self._remove)
         self.remove.pack(side="left")
         self._help(self.remove, "remove")
         reload = ttk.Button(row, text="Reload", command=self._discard)
@@ -254,6 +644,21 @@ class Window:
         self._help(reload, "reload")
         self.requests.bind("<<TreeviewSelect>>", self._request_selected)
         self.items.bind("<<TreeviewSelect>>", self._item_selected)
+        self.requests.tag_configure(
+            "related", background="#dbeafe", foreground="#102a43"
+        )
+        self.requests.tag_configure(
+            "decides", background="#93c5fd", foreground="#102a43"
+        )
+        self.items.tag_configure(
+            "related", background="#dbeafe", foreground="#102a43"
+        )
+        self.items.tag_configure(
+            "decides",
+            background="#93c5fd",
+            foreground="#102a43",
+            font=self.bold,
+        )
 
     def refresh(self):
         """Show the model's lists, and no draft."""
@@ -268,14 +673,14 @@ class Window:
             what = f"{display(s.domain, 60) or '(no domain)'} {who(s)}"
             self.requests.insert(
                 "", "end", iid=str(i), text=star + when,
-                values=(what, display(s.answer, 40)),
+                values=(what, display(s.answer, 40), ""),
             )  # fmt: skip
         for i, item in enumerate(self.model.items()):
             where = display(item.path.name, 60) if item.path else "(main file)"
             name = item.name + ("  final" if item.final else "")
             self.items.insert(
                 "", "end", iid=str(i), text=str(item.priority),
-                values=(name, where),
+                values=(name, where, ""),
             )  # fmt: skip
         self.remove.state(["disabled"])
         self.delete.state(["disabled"])
@@ -289,7 +694,12 @@ class Window:
     def _request_selected(self, event=None):
         chosen = self.requests.selection()
         self.delete.state(["!disabled" if chosen else "disabled"])
+        if not chosen:
+            if not self.items.selection():
+                self._clear_relations()
+            return
         if len(chosen) != 1:
+            self._relate_requests(chosen)
             return  # several: to delete them
         if not self._may_discard():
             self._unselect(self.requests)
@@ -297,15 +707,19 @@ class Window:
         self._unselect(self.items)
         self.remove.state(["disabled"])
         self._show(self.model.from_request(self.model.seen[int(chosen[0])]))
+        self._relate_requests(chosen)
 
     def _item_selected(self, event=None):
         chosen = self.items.selection()
         if not chosen:
+            if not self.requests.selection():
+                self._clear_relations()
             return
         if not self._may_discard():
             self._unselect(self.items)
             return
         self._unselect(self.requests)
+        self._relate_item(chosen[0])
         item = self.model.items()[int(chosen[0])]
         if item.read_only:
             self.remove.state(["disabled"])
@@ -315,6 +729,7 @@ class Window:
                 f"{item.read_only}.\n\nEdit the file:\n"
                 + display(str(item.path or self.model.path), 300)
             )
+            self._relate_item(chosen[0])
             return
         self.remove.state(["!disabled"])
         try:
@@ -323,6 +738,75 @@ class Window:
             self.draft = None
             self.remove.state(["disabled"])
             self._message(_why(e))
+        self._relate_item(chosen[0])
+
+    def _clear_relations(self):
+        self._tags(self.requests, set())
+        self._tags(self.items, set())
+
+    @staticmethod
+    def _tags(tree, related, decisive=None):
+        for row in tree.get_children():
+            tags = []
+            if row in related:
+                tags.append("decides" if row == decisive else "related")
+            tree.item(row, tags=tags)
+            values = list(tree.item(row, "values"))
+            while len(values) < 3:
+                values.append("")
+            values[-1] = (
+                "Decides"
+                if row == decisive
+                else "Matches" if row in related else ""
+            )
+            tree.item(row, values=values)
+
+    def _relate_requests(self, chosen):
+        self._tags(self.requests, set())
+        matching, deciding = set(), set()
+        for row in chosen:
+            names, winner = self.model.related_requesters(
+                self.model.seen[int(row)]
+            )
+            matching.update(names)
+            if len(chosen) == 1 and winner is not None:
+                deciding.add(winner)
+        items = self.model.items()
+        related = {
+            str(index)
+            for index, item in enumerate(items)
+            if item.name in matching
+        }
+        winner = next(
+            (
+                str(index)
+                for index, item in enumerate(items)
+                if item.name in deciding
+            ),
+            None,
+        )
+        self._tags(self.items, related, winner)
+        count = len(related)
+        decision = (
+            f"; {display(next(iter(deciding)), 60)} decides"
+            if deciding
+            else ""
+        )
+        self.help_line.set(
+            f"{count} requester{'s' if count != 1 else ''} match"
+            f" the selected request{decision}."
+        )
+
+    def _relate_item(self, row):
+        self._tags(self.items, set())
+        item = self.model.items()[int(row)]
+        related = {str(index) for index in self.model.related_requests(item)}
+        self._tags(self.requests, related)
+        count = len(related)
+        self.help_line.set(
+            f"{count} recorded request{'s' if count != 1 else ''} match "
+            f"{display(item.name, 60)}."
+        )
 
     @staticmethod
     def _unselect(tree):
@@ -401,7 +885,22 @@ class Window:
 
     def _reload(self):
         self.model.reload()
+        if self.model.cfg is not None:
+            if self.model.cfg.font is None:
+                if self.look_font_applied:
+                    self._restore_system_font()
+            else:
+                look_fonts.apply(self.root, self.model.cfg.font)
+                self.look_font_applied = True
+                self._update_bold_font()
         self.refresh()
+
+    def _update_bold_font(self):
+        if hasattr(self, "bold"):
+            self.bold.configure(
+                family=look_fonts.current(self.root).rsplit(None, 1)[0],
+                size=int(look_fonts.current(self.root).rsplit(None, 1)[1]),
+            )
 
     # The form ---------------------------------------------------------
 
@@ -432,12 +931,13 @@ class Window:
                    "label")  # fmt: skip
         self._processes(form, draft)
         self._permission(form, draft)
-        self._help(
-            self._entry(form, 4, 0, "Priority", "priority", draft.priority),
-            "priority",
+        priority = self._spin(
+            form, 4, 0, "Priority", "priority", draft.priority, 0, 100
         )
-        self.show = self._combo(form, 4, 2, "Show", "show",
-                                draft.show or NOT_SET, ())  # fmt: skip
+        self._help(priority, "priority")
+        self.show = self._combo(
+            form, 4, 2, "Show", "show", draft.show or NOT_SET, ()
+        )
         self._help(self.show, "show")
         own = self._entry(form, 5, 0, "Text", "text", draft.text)
         self._help(own, "text")
@@ -457,7 +957,7 @@ class Window:
         self.info.tag_configure("code", font="TkFixedFont")
         buttons = ttk.Frame(self.right)
         buttons.pack(fill="x", padx=(12, 0))
-        self.save = ttk.Button(buttons, text="Save…", command=self._save)
+        self.save = ttk.Button(buttons, text="Save...", command=self._save)
         self.save.pack(side="right")
         self._help(self.save, "save")
         discard = ttk.Button(buttons, text="Discard", command=self._discard)
@@ -483,20 +983,42 @@ class Window:
         if label is not None:
             self.tips.add(label, REQUESTERS[key])
 
-    def _entry(self, form, row, column, label, key, value):
+    def _entry(self, form, row, column, label, key, value, width=None):
         label = ttk.Label(form, text=label)
         label.grid(row=row, column=column, sticky="w", pady=3)
-        entry = ttk.Entry(form, textvariable=self._var(key, value))
-        entry.grid(row=row, column=column + 1, sticky="ew", padx=6)
+        entry = ttk.Entry(
+            form, textvariable=self._var(key, value), width=width
+        )
+        sticky = "ew" if width is None else "w"
+        entry.grid(row=row, column=column + 1, sticky=sticky, padx=6)
         entry.label = label
         return entry
 
     def _combo(self, form, row, column, label, key, value, values):
         label = ttk.Label(form, text=label)
         label.grid(row=row, column=column, sticky="w", pady=3)
-        box = ttk.Combobox(form, textvariable=self._var(key, value),
-                           values=list(values), state="readonly")  # fmt: skip
-        box.grid(row=row, column=column + 1, sticky="ew", padx=6)
+        values = list(values)
+        box = ttk.Combobox(
+            form, textvariable=self._var(key, value), values=values,
+            state="readonly", width=_choice_width([value, *values], 9),
+        )  # fmt: skip
+        box.grid(row=row, column=column + 1, sticky="w", padx=6)
+        box.label = label
+        return box
+
+    def _spin(self, form, row, column, label, key, value, low, high):
+        label = ttk.Label(form, text=label)
+        label.grid(row=row, column=column, sticky="w", pady=3)
+        box = ttk.Spinbox(
+            form,
+            textvariable=self._var(key, value),
+            from_=low,
+            to=high,
+            width=8,
+        )
+        box.grid(row=row, column=column + 1, sticky="w", padx=6)
+        for name in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
+            box.bind(name, lambda event: "break")
         box.label = label
         return box
 
@@ -522,12 +1044,14 @@ class Window:
             self.vars["tick", i] = tick
             mark = "✓ path" if p.verified else "by name only"
             words = display(argument_text(p), 90) if p.args else ""
+            path = display(p.path, 4096)
             check = ttk.Checkbutton(
-                box, variable=tick,
-                text=f"{display(p.path, 70)}  ({mark})",
-            )  # fmt: skip
+                box, variable=tick, text=f"{_middle(path)}  ({mark})"
+            )
             check.grid(row=2 * n, column=0, columnspan=2, sticky="w")
-            self._help(check, "processes")
+            from .help import REQUESTERS
+
+            self.tips.add(check, path + "\n\n" + REQUESTERS["processes"])
             args = self._var(("args", i), CHOICES[EXACT])
             combo = ttk.Combobox(
                 box, textvariable=args, values=list(CHOICES.values()),
@@ -666,6 +1190,9 @@ class Window:
         self._store()
         draft = self.draft
         self.show["values"] = [s or NOT_SET for s in draft.shows()]
+        self.show.configure(
+            width=_choice_width([self.show.get(), *self.show["values"]], 9)
+        )
         out = []
         problem, meaning = "", []
         try:
@@ -739,7 +1266,7 @@ class Window:
                 default="no", icon="warning", parent=self.root,
             ):  # fmt: skip
                 return
-            if not self._confirm(draft.diff()):
+            if not self._confirm(draft.summary(), (), draft.diff()):
                 return
             path = draft.save()
         except Refused as e:
@@ -750,28 +1277,38 @@ class Window:
         if not self.model.error:
             self._message(f"Written: {display(str(path), 300)}")
 
-    def _confirm(self, diff, notes=()):
-        """Show the change and ask; the default is no.
+    def _confirm(self, summary, notes=(), diff=()):
+        """Show what a change does and ask; the default is no. The exact
+        change to the file is one click away.
 
         Args:
-            diff: The lines of the change.
+            summary: What it changes, in words, as lines.
             notes: Lines shown first, in red: what it loosens.
+            diff: The lines of the change to the file.
         """
         top = tk.Toplevel(self.root)
         top.title("Write this?")
         top.transient(self.root)
-        # Every line must be seen, wrapped ones included: a change could
-        # hide below the edge.
-        height = sum(1 + len(line) // WIDTH for line in (*notes, *diff))
         frame = ttk.Frame(top)
         frame.pack(fill="both", expand=True, padx=10, pady=10)
-        text = tk.Text(frame, width=WIDTH, height=min(30, height), wrap="char",
-                       font="TkFixedFont")  # fmt: skip
+        lines = [*notes, "", "What changes", *(summary or ["Nothing."])]
+        # Every line must be seen, wrapped ones included: a change could
+        # hide below the edge.
+        height = sum(1 + len(line) // WIDTH for line in lines)
+        text = tk.Text(frame, width=WIDTH, height=min(24, height),
+                       wrap="word", relief="flat", padx=8, pady=6,
+                       font="TkDefaultFont")  # fmt: skip
         _scroll(frame, text)
         text.tag_configure("problem", foreground="#b00020")
+        text.tag_configure("head", font=self.bold, spacing1=4)
+        text.tag_configure("code", font="TkFixedFont", wrap="char")
+        text.tag_configure("removed", foreground="#b00020")
+        text.tag_configure("added", foreground="#1a7f37")
         if notes:
-            text.insert("end", "\n".join(notes) + "\n\n", "problem")
-        text.insert("end", "\n".join(diff))
+            text.insert("end", notes[0] + "\n", ("problem", "head"))
+            text.insert("end", "\n".join(notes[1:]) + "\n\n", "problem")
+        text.insert("end", "What changes\n", "head")
+        text.insert("end", "\n".join(summary or ["Nothing."]) + "\n")
         text["state"] = "disabled"
         answer = tk.BooleanVar(value=False)
 
@@ -779,8 +1316,23 @@ class Window:
             answer.set(value)
             top.destroy()
 
+        def show_file():
+            text["state"] = "normal"
+            text.insert("end", "\nThe change to the file\n", "head")
+            for line in _file_lines(diff):
+                tag = DIFF_TAGS.get(line[:1], ())
+                text.insert("end", line + "\n", ("code", *tag))
+            text["state"] = "disabled"
+            text.configure(height=24)
+            text.see("end")
+            file.state(["disabled"])
+
         row = ttk.Frame(top)
         row.pack(fill="x", padx=10, pady=(0, 10))
+        file = ttk.Button(row, text="Show the file change", command=show_file)
+        file.pack(side="left")
+        if not diff:
+            file.state(["disabled"])
         ttk.Button(row, text="Write", command=lambda: done(True)).pack(
             side="right"
         )
@@ -803,12 +1355,39 @@ class Window:
             self.root.destroy()
 
 
+#: The tags of the lines of a diff, by their first character.
+DIFF_TAGS = {"-": ("removed",), "+": ("added",)}
+
+
+def _file_lines(diff):
+    """The lines of a diff as the save dialog shows them: the file named
+    once, without the two header lines."""
+    if len(diff) < 2 or not diff[1].startswith("+++ "):
+        return list(diff)
+    name = diff[1][4:]
+    home = os.path.expanduser("~")
+    if name.startswith(home + "/"):
+        name = "~" + name[len(home) :]
+    if diff[0] == "--- (no file)":
+        name += " (new file)"
+    out = [f"File: {name}"]
+    for line in diff[2:]:
+        hunk = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        out.append(f"Near line {hunk.group(1)}:" if hunk else line)
+    return out
+
+
 def message(parent, text):
     """Show a text that wraps to the width it is given."""
     label = ttk.Label(parent, text=text, wraplength=520, justify="left")
     label.pack(anchor="nw", fill="x", padx=12, pady=12)
-    label.bind("<Configure>", lambda event: label.configure(
-        wraplength=max(200, event.width - 4)))  # fmt: skip
+
+    def wrap(event):
+        width = max(200, event.width - 4)
+        if int(label.cget("wraplength")) != width:
+            label.configure(wraplength=width)
+
+    label.bind("<Configure>", wrap)
     return label
 
 

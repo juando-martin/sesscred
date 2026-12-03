@@ -46,7 +46,12 @@ _POLICY_MORE = {
 
 def policy(key):
     """The help of a policy setting of a credential block."""
-    text = POLICY[key].help + _POLICY_MORE.get(key, "") + _EMPTY
+    text = (
+        POLICY[key].help
+        + _POLICY_MORE.get(key, "")
+        + _EMPTY
+        + f" File key: {key}."
+    )
     return text + (DANGEROUS if POLICY[key].dangerous else "")
 
 
@@ -64,7 +69,7 @@ def lookup(store):
 #: Said with what a change loosens.
 SAMPLED = (
     "Looked for in the domains of the blocks and of the recorded requests "
-    "only: read the whole change before writing it."
+    "only: read What changes before writing it."
 )
 #: How a dangerous setting's label is marked.
 MARK = "(!)"
@@ -103,9 +108,10 @@ def setting(s):
 GENERAL = {
     "info": "What the change means: why it cannot be saved, what it would "
     "give that is not given now (red), how the permissions of recorded "
-    "requests would change, and the change to the file.",
-    "save": "Write the changes to the file, after showing them whole and "
-    "asking. The file's comments are kept.",
+    "requests would change, and what changes, setting by setting.",
+    "save": "Write the changes to the file, after showing what they change "
+    "and asking; the exact change to the file is one click away. The "
+    "file's comments are kept.",
     "discard": "Forget the changes on this page and read the "
     "configuration again.",
     "new_name": "The name of a new store: what stores, save and lookups "
@@ -174,9 +180,10 @@ BLOCKS = {
     "only requests naming no user, as for a password alone.",
     "info": "What the change means: why it cannot be saved, what it would "
     "give that is not given now (red), how the permissions of recorded "
-    "requests would change, and the change to the file.",
-    "save": "Write the change to the file, after showing it whole and "
-    "asking. The file's comments are kept.",
+    "requests would change, and what changes, setting by setting.",
+    "save": "Write the change to the file, after showing what it changes "
+    "and asking; the exact change to the file is one click away. The "
+    "file's comments are kept.",
     "discard": "Forget the changes in this form and read the "
     "configuration again.",
 }
@@ -186,10 +193,12 @@ REQUESTERS = {
     "requests": "Requests sesscred recorded: those saved from a dialog "
     "(More… > Save request) or with sesscred requester mark, and with "
     'remember_requests = "all" the last ones that showed a dialog. '
-    "Select one to define a requester from it.",
+    "Select one to define a requester from it. Matching requesters are "
+    "marked in the Relation column; the one that decides is stronger.",
     "items": "The requester definitions: which programs they match, by "
     "priority. Select one to change it. Those in requester files with "
-    "comments, or with several requesters, can only be read here.",
+    "comments, or with several requesters, can only be read here. "
+    "Matching recorded requests are marked in the Relation column.",
     "delete": "Erase the selected recorded request.",
     "delete_all": "Erase every recorded request.",
     "remove": "Remove the selected requester, after showing how the "

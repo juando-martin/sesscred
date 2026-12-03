@@ -17,6 +17,7 @@ from ..config import POLICY, PROMPT, SESSION, TOP_SETTINGS
 from ..define import Refused
 from ..values import format_duration
 from .credentials import OLD_NAMES, Change, _names, policy_value
+from .labels import SECTIONS
 from .mainfile import MainFile, same, toml_value
 
 
@@ -106,6 +107,9 @@ def value_of(setting, text, old=None):
         return None
     k = kind(setting)
     stripped = text.strip()
+    if getattr(setting.check, "legacy_booleans", False):
+        if stripped in ("true", "false"):
+            return stripped == "true"
     if k == "bool" or (k == "cache" and stripped in ("true", "false")):
         return {"true": True, "false": False}.get(stripped, stripped)
     if k in ("int", "cache") and re.fullmatch("-?[0-9]+", stripped):
@@ -149,6 +153,23 @@ def default_text(setting):
         return "(see the manual)"
 
 
+def default_words(setting):
+    """The default in words for a hint beside a form control."""
+    if setting is TOP_SETTINGS["requester_dir"]:
+        return default_text(setting)
+    value = setting.default
+    if kind(setting) == "cache":
+        if value is True:
+            return "until logout"
+        if value is False:
+            return "never"
+    if isinstance(value, (list, tuple)) and not value:
+        return "none"
+    if value is None:
+        return "nothing"
+    return default_text(setting)
+
+
 def sections(cfg, data, added=()):
     """The sections of the page.
 
@@ -158,14 +179,10 @@ def sections(cfg, data, added=()):
         added: (name, type) of stores being added.
     """
     out = [
-        Section("Programs and files", (), TOP_SETTINGS),
-        Section(
-            "[defaults]: for every domain without its own setting",
-            ("defaults",),
-            POLICY,
-        ),
-        Section("[prompt]: dialogs", ("prompt",), PROMPT),
-        Section("[session]: the cache", ("session",), SESSION),
+        Section(SECTIONS[()][0], (), TOP_SETTINGS),
+        Section(SECTIONS[("defaults",)][0], ("defaults",), POLICY),
+        Section(SECTIONS[("prompt",)][0], ("prompt",), PROMPT),
+        Section(SECTIONS[("session",)][0], ("session",), SESSION),
     ]
     stores = list(cfg.store_instances())
     seen = {name for name, _, _ in stores}

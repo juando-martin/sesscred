@@ -53,6 +53,7 @@ def test_good_config():
     assert [w.text for w in cfg.wrappers] == ["chronic"]
     assert set(cfg.requesters) == {"typer", "mount"}
     assert cfg.store_settings("keepassxc")["unlock"] is False
+    assert cfg.font is None
 
     r = cfg.resolve("myhost[sudo]")
     assert r.user == "alice" and r.user_origin == "block"
@@ -81,6 +82,20 @@ def test_empty_config_is_defaults():
     p = cfg.resolve("x").policy
     assert (p.cache, p.otherwise, p.input) == (True, "ask", True)
     assert p.stores == () and p.origins["otherwise"] == "built-in"
+
+
+def test_font_look_setting():
+    cfg = parse('[look]\nfont = "DejaVu Sans 11"\n')
+    assert cfg.font == "DejaVu Sans 11"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ['"Ubuntu 7"', '"Ubuntu 25"', '"Ubuntu"', '" Ubuntu 12"', '""'],
+)
+def test_bad_font_look_setting(value):
+    with pytest.raises(ConfigError, match="font"):
+        parse(f"[look]\nfont = {value}\n")
 
 
 @pytest.mark.parametrize(

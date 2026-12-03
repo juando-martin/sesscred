@@ -22,7 +22,7 @@ Importing the package has no side effects beyond defining names.
 
 import logging
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 from .cache import EntryInfo  # noqa: E402
 from .engine import Credential  # noqa: E402

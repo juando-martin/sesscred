@@ -77,6 +77,7 @@ class KeePassXCStore(Reader, Writer):
 
     type = "keepassxc"
     name = "keepassxc"
+    LOOKUP_KEYS = LOOKUP_KEYS
     SETTINGS = {
         "socket": Setting(
             S.nonempty_string,

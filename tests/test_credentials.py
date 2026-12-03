@@ -113,7 +113,7 @@ def test_the_form_of_a_block(m):
     assert (d.domain, d.user) == ("nas", "alice")
     assert d.policy["cache"] == "8h" and d.policy["otherwise"] == ""
     assert d.default("otherwise") == "ask ([defaults])"
-    assert d.default("stores") == "[] (built-in)"
+    assert d.default("stores") == "none (built-in)"
     assert d.table() == {"domain": "nas", "user": "alice", "cache": "8h"}
     d = C.BlockDraft.of(m, 1)
     assert d.domain == "*.example.com, example.com"
@@ -241,7 +241,7 @@ def test_a_new_block_with_no_user(m):
 def test_saving_typed_ones_is_loosening(m):
     d = C.BlockDraft.of(m, 0)
     d.policy["save"] = "keepassxc"
-    assert any("may save typed ones in keepassxc" in x
+    assert any("what you type may be saved in keepassxc" in x
                for x in d.change().loosened())  # fmt: skip
 
 
@@ -253,7 +253,10 @@ def test_change_a_block(m):
     assert change.config().blocks[0].settings == {"otherwise": "allow"}
     assert '+otherwise = "allow"' in change.diff()
     assert '-cache = "8h"' in change.diff()
-    assert any("otherwise ask → allow" in x for x in change.loosened())
+    assert any(
+        "when no requester decides, given without asking (was: asks you)" in x
+        for x in change.loosened()
+    )
     change.save()
     m.reload()
     assert m.cfg.blocks[0].settings == {"otherwise": "allow"}
@@ -295,17 +298,20 @@ def test_loosened(m):
     d.policy["trusted"] = "mount"
     d.policy["cache"] = ""  # longer: until logout
     lines = d.change().loosened()
-    assert any("trusts mount" in x for x in lines)
-    assert any("cached longer (8h → until logout)" in x for x in lines)
-    assert any(x.startswith("nas (alice) words: ask → allow") for x in lines)
+    assert any("mount gets it without asking" in x for x in lines)
+    assert any("cached until logout (was: cached for 8h)" in x for x in lines)
+    assert any(
+        x.startswith("nas (alice) words: given without asking (was: asks you)")
+        for x in lines
+    )
 
 
 def test_remove_and_move(m):
     change = C.removal(m, 0)
     # The third block takes over, without its cache setting.
     assert change.loosened() == [
-        "nas: cached longer (8h → until logout)",
-        "nas (alice): cached longer (8h → until logout)",
+        "nas: cached until logout (was: cached for 8h)",
+        "nas for alice: cached until logout (was: cached for 8h)",
     ]
     change.save()
     m.reload()
@@ -357,6 +363,7 @@ m = model.Model()
 w = view.Window(root, m)
 root.update()
 p = w.blocks
+assert all(button.cget("width") == "" for button in p.buttons.values())
 assert [p.tree.item(i, "values")[0] for i in p.tree.get_children()] == [
     "nas  (alice)", "*.example.com, example.com", "nas  (alice)  (never used)"
 ]
@@ -365,6 +372,34 @@ root.update()
 p.tree.selection_set("0")
 root.update()
 assert p.draft.index == 0 and "disabled" in p.save.state()  # unchanged
+assert p.advanced_button.cget("text") == "[+] Advanced"
+assert not p.advanced_frame.grid_info()
+form = p.right.winfo_children()[0]
+cache_widget = next(
+    w for w in form.winfo_children()
+    if isinstance(w, view.ttk.Combobox)
+    and str(w.cget("textvariable")) == str(p.vars["cache"])
+)
+assert cache_widget.grid_info()["sticky"] == "w"
+users = [w for w in form.winfo_children()
+         if isinstance(w, view.UserChoice)]
+assert len(users) == 1
+users[0].mode.set("none")
+users[0]._changed()
+assert p.vars["user"].get() == '""'
+users[0].mode.set("this")
+users[0].user.set("alice")
+assert p.vars["user"].get() == "alice"
+choices = [w for w in form.winfo_children()
+           if isinstance(w, view.OrderedChoices)]
+assert choices and any(w.variable is p.vars["stores"] for w in choices)
+p.tree.selection_set("1")
+root.update()
+assert p.vars["lookup", "keepassxc", "url"].get() == "https://example.com"
+assert p.vars["lookup", "keepassxc", "title"].get() == "Example"
+assert ("lookup", "keepassxc", "login") in p.vars
+p.tree.selection_set("0")
+root.update()
 # The form comes back after trying a domain.
 p.try_domain.set("nas")
 p._try()
@@ -388,16 +423,22 @@ assert "dangerous" in p.info.get("1.0", "end")  # not allowed yet
 assert "disabled" in p.save.state()
 w.dangerous.set(True)
 info = p.info.get("1.0", "end")
-assert "It gives more than now" in info and "otherwise ask → allow" in info
+loose = "when no requester decides, given without asking (was: asks you)"
+assert "It gives more than now" in info and loose in info
 assert "Looked for in the domains" in info
+assert (
+    "Block #1 (nas, user alice): When no requester decides not set → allow"
+    in info
+)
 seen = []
-def confirm(diff, notes=()):
-    seen.append((diff, notes))
+def confirm(summary, notes=(), diff=()):
+    seen.append((summary, notes, diff))
     return True
 w._confirm = confirm
 p._save()
 assert m.cfg.blocks[0].settings["otherwise"] == "allow"
-assert "otherwise ask → allow" in "\\n".join(seen[-1][1])
+assert loose in "\\n".join(seen[-1][1])
+assert any(line.startswith("+otherwise") for line in seen[-1][2])
 w.dangerous.set(False)
 # Leaving a page with changes asks.
 p.tree.selection_set("1")

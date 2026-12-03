@@ -33,6 +33,32 @@ LISTS = ("stores", "trusted", "blocked", "save")
 #: How much a decision gives, from least to most.
 _RANK = {Decision.DENY: 0, Decision.ASK: 1, Decision.ALLOW: 2}
 _OTHERWISE = {"deny": 0, "ask": 1, "allow": 2}
+#: What each permission means for the user.
+MEANING = {
+    "allow": "given without asking",
+    "ask": "asks you",
+    "deny": "refused",
+}
+
+
+def meaning(decision):
+    """What a :class:`~sesscred.policy.Decision` (or ``otherwise``
+    value) means for the user."""
+    return MEANING[getattr(decision, "value", decision)]
+
+
+def permission_change(seen, old, new):
+    """A line saying how the permission of a recorded request changes.
+
+    Args:
+        seen: The request (:class:`~sesscred.recent.Seen`).
+        old: Its :class:`~sesscred.policy.Ruling` now.
+        new: The one after the change.
+    """
+    return (
+        f"{display(seen.domain, 60)} {who(seen)}: {meaning(new.decision)} "
+        f"(was: {meaning(old.decision)})"
+    )
 
 
 @dataclass(frozen=True)
@@ -184,51 +210,50 @@ def loosened(before, after, seen):
         b = after.resolve(domain, user).policy
         what = []
         if _OTHERWISE[b.otherwise] > _OTHERWISE[a.otherwise]:
-            what.append(f"otherwise {a.otherwise} → {b.otherwise}")
+            what.append(f"when no requester decides, {meaning(b.otherwise)} "
+                        f"(was: {meaning(a.otherwise)})")  # fmt: skip
         for name in sorted(set(b.trusted) - set(a.trusted)):
-            what.append(f"trusts {name}")
+            what.append(f"{display(name, 60)} gets it without asking")
         for name in sorted(set(a.blocked) - set(b.blocked)):
-            what.append(f"no longer blocks {name}")
+            what.append(f"{display(name, 60)} is no longer refused")
         if b.input and not a.input:
-            what.append("may ask you to type it")
+            what.append("you may be asked to type it")
         if b.allow_session and not a.allow_session:
-            what.append('offers "this session"')
+            what.append('dialogs offer "Allow for this session"')
         saved = set(before.writers(a.save))
         for name in after.writers(b.save):
             if name not in saved:
-                what.append(f"may save typed ones in {name}")
-        if a.cache is False and b.cache is not False:
-            what.append("is cached")
-        elif _seconds(b.cache) > _seconds(a.cache):
-            what.append(f"cached longer ({_cache(a)} → {_cache(b)})")
+                what.append(f"what you type may be saved in {name}")
+        if _seconds(b.cache) > _seconds(a.cache):
+            what.append(f"{_cached(b)} (was: {_cached(a)})")
         if what:
             name = display(domain, 60) + (
-                f" ({display(user, 40)})" if user else ""
+                f" for {display(user, 40)}" if user else ""
             )
-            out.append(f"{name}: {', '.join(what)}")
+            out.append(f"{name}: {'; '.join(what)}")
     for s in seen:
         if not s.domain:
             continue
         old, new = ruling(before, s), ruling(after, s)
         if _RANK[new.decision] > _RANK[old.decision]:
-            out.append(
-                f"{display(s.domain, 60)} {who(s)}: {old.decision.value} → "
-                f"{new.decision.value}"
-            )
+            out.append(permission_change(s, old, new))
     return list(dict.fromkeys(out))
+
+
+def _cached(policy):
+    """How long a credential is cached, in words."""
+    c = policy.cache
+    if c is False:
+        return "not cached"
+    if c is True:
+        return "cached until logout"
+    return f"cached for {format_duration(c)}"
 
 
 def _seconds(cache):
     if cache is True:
         return float("inf")
     return 0 if cache is False else cache
-
-
-def _cache(policy):
-    c = policy.cache
-    if isinstance(c, bool):
-        return "until logout" if c else "never"
-    return format_duration(c)
 
 
 def hidden(cfg):
@@ -309,6 +334,12 @@ class Change:
             if s.domain
         ]
 
+    def summary(self):
+        """What it changes, in words (:func:`.summary.changes`)."""
+        from .summary import changes
+
+        return changes(self.file.old, self.file.text)
+
     def diff(self):
         """The change, whole, as lines of a diff."""
         return self.file.diff(self.model.path)
@@ -371,6 +402,13 @@ class BlockDraft:
         ]
         return list(dict.fromkeys(names))
 
+    def lookup_keys(self, name):
+        """Known fields for a store lookup, or () for raw TOML/text."""
+        for store_name, _, cls in self.model.cfg.store_instances():
+            if store_name == name:
+                return tuple(getattr(cls, "LOOKUP_KEYS", ()))
+        return ()
+
     def default(self, key):
         """What a policy setting is when not set: ``[defaults]``'s, else
         the built-in one, as text."""
@@ -384,7 +422,17 @@ class BlockDraft:
             value = list(value)
         if isinstance(value, int) and not isinstance(value, bool):
             value = format_duration(value)
-        return f"{value_text(value)} ({where})"
+        if key == "cache" and value is True:
+            shown = "until logout"
+        elif key == "cache" and value is False:
+            shown = "never"
+        elif isinstance(value, list) and not value:
+            shown = "none"
+        elif isinstance(value, tuple) and not value:
+            shown = "none"
+        else:
+            shown = value_text(value)
+        return f"{shown} ({where})"
 
     def table(self):
         """The block's table, keys in the file's order, then new ones."""
