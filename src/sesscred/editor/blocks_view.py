@@ -24,6 +24,7 @@ from .view import (
     _why,
     display_lines,
     message,
+    no_wheel,
 )
 
 #: Milliseconds after the last change before the right side is updated.
@@ -370,6 +371,7 @@ class BlocksPage:
             )
             if key != "cache":
                 widget.state(["readonly"])
+            no_wheel(widget)
         else:
             widget = ttk.Entry(form, textvariable=var, width=32)
         sticky = "ew" if type(widget) is ttk.Entry else "w"

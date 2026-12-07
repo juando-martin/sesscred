@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
+import dataclasses
 import os
 import subprocess
 import sys
@@ -63,6 +64,22 @@ def test_zenity_known_user_and_cancel(fake):
     req = Request("t", "m", user="root", timeout=5)
     assert z.ask_credentials(req).password == "pw"
     assert z.ask_credentials(req) is None
+
+
+def test_an_ssh_key_asks_for_a_passphrase(fake):
+    rec = fake(*[(0, "pw\n")] * 6)
+    key = Request("t", "m", domain="/home/alice/.ssh/id_ed25519[ssh]",
+                  user="alice", timeout=5)  # fmt: skip
+    host = dataclasses.replace(key, domain="nas")
+    for req, word in ((key, "Passphrase"), (host, "Password")):
+        gui.ZenityPrompter().ask_credentials(req)
+        assert f"--add-password={word}" in rec.calls[-1]
+        gui.YadPrompter().ask_credentials(req)
+        assert f"--field={word}:H" in rec.calls[-1]
+        gui.KdialogPrompter().ask_credentials(req)
+        label = rec.calls[-1][-1]
+        assert ("Passphrase:" in label) == (word == "Passphrase")
+        assert ("Password for alice:" in label) == (word == "Password")
 
 
 @pytest.mark.parametrize(

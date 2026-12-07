@@ -232,6 +232,18 @@ def test_add_and_remove_a_store(m):
     assert "[store.pass]" not in m.text
 
 
+def test_a_store_start_command_is_dangerous(m):
+    d = G.GeneralDraft.of(m)
+    section = [s for s in d.sections() if s.store == "mycmd"][0]
+    assert section.schema["start"].dangerous
+    d.fields[("store", "mycmd"), "start"] = '["open-it", "--now"]'
+    assert d.dangerous_changes()
+    d.change().save()
+    m.reload()
+    assert 'start = ["open-it", "--now"]' in m.text
+    assert m.cfg.store_start("mycmd") == ("open-it", "--now")
+
+
 def test_a_store_removal_can_be_undone(m):
     d = G.GeneralDraft.of(m)
     d.add_store("pass", "command")
@@ -366,16 +378,44 @@ ui = next(
 assert set(ui.options) == {"zenity", "kdialog", "yad", "tty"}
 assert ui.chosen == set(ui.options)
 assert "tree" in tuple(map(str, ui.tree.cget("show")))
-assert ui.tree.cget("yscrollcommand")
+# All its rows are shown: no scroll bar, and the wheel scrolls the page.
+assert not ui.bar.winfo_manager()
+# Squeezed below its rows, it has one.
+ui.tree.configure(height=2)
+root.update()
+assert ui.bar.winfo_manager()
+ui.tree.configure(height=4)
+root.update()
+assert not ui.bar.winfo_manager()
+# A window half as tall as the page, whatever the fonts and screen.
+page = g.canvas.bbox("all")
+shown = g.canvas.winfo_height()
+root.geometry(f"{root.winfo_width()}x"
+              f"{root.winfo_height() - shown + (page[3] - page[1]) // 2}")
+root.update()
+g.canvas.yview_moveto(0)
+root.update()
 canvas_before = g.canvas.yview()
+assert canvas_before[1] < 1, canvas_before
 ui.tree.event_generate("<Button-5>")
 root.update()
-assert g.canvas.yview() == canvas_before
+assert g.canvas.yview() != canvas_before
 many = view.OrderedChoices(
     root, view.tk.StringVar(value="extra"), [str(i) for i in range(8)]
 )
+many.pack()
+root.update()
 assert int(many.tree.cget("height")) == 7
+assert many.bar.winfo_manager()
+# Longer than shown: the wheel scrolls the list, not the page.
+canvas_before = g.canvas.yview()
+many.tree.event_generate("<MouseWheel>", delta=-120)
+root.update()
+assert many.tree.yview()[0] > 0 and g.canvas.yview() == canvas_before
 many.destroy()
+root.geometry("")
+g.canvas.yview_moveto(0)
+root.update()
 mark = ui.tree.bbox("tty", "#0")
 assert mark
 ui.tree.event_generate("<Button-1>", x=mark[0] + 2, y=mark[1] + 2)
@@ -418,6 +458,15 @@ remember = next(
     )
 )
 assert tuple(remember["values"]) == ("", "saved", "all", "none")
+# The wheel does not change the type of a new store.
+types = next(
+    x for x in descendants(g.parent) if isinstance(x, view.ttk.Combobox)
+    and str(x.cget("textvariable")) == str(g.new_type)
+)
+for event, kw in (("<Button-5>", {}), ("<MouseWheel>", {"delta": -120})):
+    types.event_generate(event, **kw)
+    root.update()
+    assert g.new_type.get() == "command", g.new_type.get()
 timeout = next(
     x for x in widgets
     if isinstance(x, view.ttk.Spinbox)

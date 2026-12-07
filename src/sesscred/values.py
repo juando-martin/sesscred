@@ -18,6 +18,15 @@ import unicodedata
 
 from .errors import UsageError
 
+
+def secret_word(domain):
+    """What is typed for ``domain``: ``"passphrase"`` for an ssh key's
+    (``/path/to/key[ssh]``), else ``"password"``."""
+    if domain and domain.startswith("/") and domain.endswith("[ssh]"):
+        return "passphrase"
+    return "password"
+
+
 #: Maximum length of a domain or user, in UTF-8 bytes.
 MAX_FIELD_BYTES = 255
 

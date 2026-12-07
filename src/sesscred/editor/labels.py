@@ -40,6 +40,7 @@ GENERAL = {
 
 STORE = {
     "type": "type",
+    "start": "Start command",
     "get": "Get command",
     "save": "Save command",
     "format": "Output format",
@@ -47,7 +48,7 @@ STORE = {
     "json_user": "User field",
     "save_input": "Save input",
     "not_found": "Not-found result",
-    "timeout": "Command timeout (seconds)",
+    "timeout": "Timeout (seconds)",
 }
 
 FIELDS = {"domain": "Domains", "user": "User"}

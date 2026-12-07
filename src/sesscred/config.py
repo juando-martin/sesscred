@@ -553,6 +553,9 @@ class Config:
     #: Store instance name to its type name, for every ``[store.NAME]``
     #: table whose type is installed.
     store_types: dict = field(default_factory=dict)
+    #: Store instance name to its ``start`` command (a tuple), for the
+    #: tables that have one.
+    store_starts: dict = field(default_factory=dict)
     #: Names from before 0.6 used in the file, with their new names.
     old_names: dict = field(default_factory=dict)
 
@@ -604,6 +607,21 @@ class Config:
         has no ``type``, is of the type ``NAME``.
         """
         return self.store_types.get(name, name)
+
+    def store_start(self, name):
+        """The command that starts the store ``name`` (``start`` in its
+        ``[store.NAME]``), a tuple; None if it has none."""
+        return self.store_starts.get(name)
+
+    def store_title(self, name):
+        """The store ``name`` as said to the user: its type's
+        ``TITLE`` ("KeePassXC") if it has the type's own name, else the
+        name it was given."""
+        cls = self.store_class(name)
+        title = getattr(cls, "TITLE", "")
+        if isinstance(title, str) and title and name == self.store_type(name):
+            return title
+        return name
 
     def store_class(self, name):
         """Return the installed class of the instance ``name``, or None."""
@@ -970,7 +988,14 @@ def build(data, path=None):
 
 def _build(data, path=None, requester_files=False, replace=None):
     """:func:`build`, optionally with the requester files."""
-    from .stores import RESERVED, TYPE_KEY, capabilities, registry
+    from .stores import (
+        RESERVED,
+        START_KEY,
+        START_SETTING,
+        TYPE_KEY,
+        capabilities,
+        registry,
+    )
 
     problems = []
     data, old_names = _new_names(data, problems)
@@ -1116,10 +1141,14 @@ def _build(data, path=None, requester_files=False, replace=None):
         cls = stores[type_name].cls
         body = {k: v for k, v in table.items() if k != TYPE_KEY}
         cfg.store_tables[name] = check_table(
-            body, {TYPE_KEY: Setting(str, None, ""), **cls.SETTINGS},
+            body, {TYPE_KEY: Setting(str, None, ""),
+                   START_KEY: START_SETTING, **cls.SETTINGS},
             where, problems,
         )  # fmt: skip
         cfg.store_tables[name].pop(TYPE_KEY, None)
+        start = cfg.store_tables[name].pop(START_KEY, None)
+        if start:
+            cfg.store_starts[name] = tuple(start)
         try:
             cls.check_settings(cfg.store_tables[name])
         except ValueError as e:

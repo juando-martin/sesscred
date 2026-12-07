@@ -14,11 +14,21 @@ import select
 import termios
 import time
 
-from . import CHOICE, EXTRA, MORE, NO, YES, Answer, Prompter
+from . import ABORT, CHOICE, EXTRA, MORE, NO, YES, Answer, Prompter
 from ..values import display
 
 #: The controlling terminal device.
 TTY = "/dev/tty"
+
+
+def extra_key(label):
+    """The key of a third answer: ``s`` for "… this session", else the
+    label's first letter (``t`` for "Try again") when free, else ``s``.
+    """
+    first = label.strip()[:1].lower()
+    if "session" in label.lower() or not first.isalpha() or first in "ymn":
+        return "s"
+    return first
 
 
 class Cancelled(Exception):
@@ -138,7 +148,8 @@ class TtyPrompter(Prompter):
         term.write("\n" + "\n".join([f"[{req.title}]"] + req.lines()) + "\n")
 
     def ask_credentials(self, req):
-        """Ask ``User:`` (unless fixed) and ``Password:`` (no echo);
+        """Ask ``User:`` (unless fixed) and ``Password:`` (no echo;
+        ``Passphrase:`` for an ssh key);
         then, if offered, whether to allow it for this session."""
         term = _open(req)
         if term is None:
@@ -149,7 +160,7 @@ class TtyPrompter(Prompter):
             if user is None:
                 term.write("User: ")
                 user = term.readline(echo=True).strip()
-            term.write("Password: ")
+            term.write(f"{req.secret}: ")
             password = term.readline(echo=False)
             session = False
             if req.offer_session:
@@ -173,32 +184,37 @@ class TtyPrompter(Prompter):
         return self.choose(req) == YES
 
     def choose(self, req, extra=None, more=None):
-        """Ask ``Allow? [y/N]``, with ``s`` for the extra answer and
-        ``m`` for ``more``; pending input is discarded first."""
+        """Ask ``Allow? [y/N]``, with a key for the extra answer
+        (:func:`extra_key`) and ``m`` for ``more``; the default is
+        named when it is not Deny (``[y/c/N=Try again]``). Pending
+        input is discarded first. No terminal is no answer."""
         term = _open(req)
-        if term is None:
-            return NO
+        if term is None:  # the terminal went away: no answer
+            return ABORT
         try:
             self._header(term, req)
             term.flush_input()  # earlier keystrokes must not answer
             accept = display(req.accept, 40)
             keys = "y"
-            for key, label in (("s", extra), ("m", more)):
+            extra_letter = extra_key(extra) if extra else None
+            for key, label in ((extra_letter, extra), ("m", more)):
                 if label:
                     term.write(f"({key}: {display(label, 60)})\n")
                     keys += "/" + key
-            term.write(f"{accept}? [{keys}/N] ")
+            reject = display(req.reject, 40)
+            default = "N" if reject == "Deny" else f"N={reject}"
+            term.write(f"{accept}? [{keys}/{default}] ")
             answer = term.readline(echo=True).strip().lower()
             if answer in ("y", "yes"):
                 return YES
-            if extra and answer == "s":
+            if extra and answer == extra_letter:
                 return EXTRA
             if more and answer == "m":
                 return MORE
             return NO
         except _FAILED:
-            term.say("\nDenied.\n")
-            return NO
+            term.say("\nNo answer.\n")
+            return ABORT
         finally:
             term.close()
 

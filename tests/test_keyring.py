@@ -85,6 +85,15 @@ def test_clear(cache):
     assert cache.clear() == 3 and cache.entries() == []
 
 
+def test_secret_is_session_scoped_and_not_an_entry(cache):
+    other = kr.KeyringCache(cache.name)
+    secret = cache.secret()
+    assert other.secret() == secret and len(secret) == 32
+    assert cache.entries() == [] and cache.keys() == []
+    assert cache.clear() == 0
+    assert cache.secret() != secret
+
+
 def test_too_large(cache):
     from sesscred.errors import BackendError
 

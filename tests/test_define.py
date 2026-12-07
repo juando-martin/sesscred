@@ -987,7 +987,14 @@ def test_more_button_in_each_tool(monkeypatch):
     req, calls, replies = Request("t", "m"), [], []
     monkeypatch.setattr(gui._Tool, "run", lambda self, args, r: (
         calls.append(args), replies.pop(0))[1])  # fmt: skip
-    replies += [(1, "Define…\n"), (1, ""), (3, ""), (1, ""), (3, ""), (0, "")]
+    replies += [
+        (1, "Define…\n"),
+        (1, ""),
+        (3, ""),
+        (1, ""),
+        (3, ""),
+        (1, "winId: 7\n"),
+    ]
     z, y, k = gui.ZenityPrompter(), gui.YadPrompter(), gui.KdialogPrompter()
     assert z.choose(req, "S", "Define…") == MORE
     assert "--extra-button=Define…" in calls[0]
@@ -995,7 +1002,7 @@ def test_more_button_in_each_tool(monkeypatch):
     assert y.choose(req, "S", "Define…") == MORE
     assert y.choose(req, "S", "Define…") == NO
     assert y.choose(req, "S") == NO  # code 3 without that button
-    assert k.choose(req, None, "Define…") == YES
+    assert k.choose(req, None, "Define…") == YES  # kdialog's "no" (1)
     assert not any("Define" in a for a in calls[-1])
     master, slave = _os.openpty()
     monkeypatch.setattr(tty, "TTY", _os.ttyname(slave))

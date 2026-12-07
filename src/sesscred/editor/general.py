@@ -186,7 +186,7 @@ def sections(cfg, data, added=()):
     ]
     stores = list(cfg.store_instances())
     seen = {name for name, _, _ in stores}
-    from ..stores import registry
+    from ..stores import START_KEY, START_SETTING, registry
 
     for name, type_name in added:
         if name not in seen:
@@ -203,7 +203,8 @@ def sections(cfg, data, added=()):
         if type_name != name:
             title += f": a {type_name} store"
         resets = type_name == name and not cls.NEEDS_TABLE
-        out.append(Section(title, (table, name), cls.SETTINGS, name, resets))
+        schema = {**cls.SETTINGS, START_KEY: START_SETTING}  # any type's
+        out.append(Section(title, (table, name), schema, name, resets))
     return out
 
 

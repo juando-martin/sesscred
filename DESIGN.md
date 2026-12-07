@@ -313,7 +313,11 @@ and what it overrode. Both dialogs share one deadline; with under 5 s
 left the answer is Deny, with a warning. A dialog without room for the button (kdialog,
 a plug-in without `has_more`), `[prompt] details = true`, or a timeout
 under 15 s, shows it all
-at once. Typing dialogs have no More…, but `details` applies.
+at once. Typing dialogs have no More…, but `details` applies; without
+it they still show their notes (a store's password refused earlier,
+§9; a store not asked, §12.7). A retry's typing dialog says "The last password was refused." in
+any case. An ssh key's dialogs (domain `/path/to/key[ssh]`) ask for "the
+passphrase of the ssh key PATH", in a Passphrase field.
 
 ## 7a. Writing to stores
 
@@ -324,7 +328,7 @@ all after the user said yes in a sesscred dialog:
 | Flow | When | Dialog |
 | --- | --- | --- |
 | F2 save | the user typed a credential and the policy has `save` stores | with several usable ones, "Save to" (the first pre-selected); then that store's save form |
-| F3 update | a retry (§9) forgot an entry that came from a `save` store and names its item (`ref`), and the user typed a new password for the same user | "Update the password of USER for DOMAIN in STORE (ENTRY)?", Update / Keep, default Keep |
+| F3 update | a retry (§9) forgot an entry that came from a `save` store and names its item (`ref`), or found that item's password refused earlier (also when its cache entry was already gone: git `erase`, python-keyring `delete_password`), and the user typed a new password for the same user | "Update the password of USER for DOMAIN in STORE (ENTRY)?", Update / Keep, default Keep |
 | F4 explicit | `sesscred save DOMAIN [USER] [--to STORE]`, `save_credential()` | as F2, with the policy's `save` stores, else every store that can write (a pending save is committed without a dialog) |
 
 Never in the background, never from a store's lookup, never because
@@ -670,6 +674,20 @@ exit 3, pointing to `define`.
   restores the previous font. Unsetting it restores the desktop defaults.
   If the Tk build cannot resolve the configured family, it uses Helvetica's
   scalable Xft fallback rather than Tk's bitmap `fixed` family.
+  Ctrl+plus/minus keep the family written in `[look]`; a choice drawn
+  with the same face and size as `[look]`'s (Tk's chooser names the
+  face it renders) changes nothing and asks nothing.
+- The mouse wheel never changes a choice it passes over; on the General
+  page it scrolls the page, over a checklist whose rows all show too.
+  A checklist shows at most 7 rows, with a scroll bar only while some
+  are hidden.
+- A confirmation's text is as tall as what it says, once laid out, up
+  to 24 lines or what the screen leaves; up to there nothing is hidden,
+  and beyond it scrolls, with a scroll bar. A dialog that grows below
+  the screen's bottom moves up. "The screen" is the whole X screen,
+  which is all Tk knows: with monitors of different heights, a dialog
+  on the shorter one can still reach past its bottom (a known limit;
+  finding the monitor would need xrandr or Xlib).
 
 `define` writes such a file too when a directory is in use; otherwise the
 main file.
@@ -802,6 +820,79 @@ done
 ```
 
 `sesscred-askpass` does this automatically (§13.3).
+
+The typing dialog of a retry says why it asks ("The last password was
+refused.", or passphrase for an ssh key), with or without the details,
+and whether or not an entry was cached.
+
+### Guessing a retry
+
+The command and library also cover callers that cannot report failure.
+When the same direct caller (the command's parent, or the library
+process) asks for the same domain and user again within 60 seconds,
+sesscred asks whether the last password was wrong. It uses
+`Engine.asker`'s PID and process start time, not the broader requester
+chain, so parallel child jobs do not look like one caller. An explicit
+user must match; without one, a cached user or a single unambiguous
+hand-out must resolve the match. A subshell that starts a new parent is
+a known false negative.
+
+The question defaults to **It was right**. A refusal, close or timeout
+marks the hand-out as right for the rest of that process; "It was wrong"
+uses the normal retry path and may offer F3 even when the cache entry
+has already gone. With no usable dialog, sesscred gives the credential
+as before and logs that it may be wrong. Guessing is enabled only for
+`sesscred get` and the library, not askpass, git, python-keyring, or an
+explicit retry. It is asked also when nothing can be typed
+(`--no-input`, `input = false`): "It was wrong" then marks the password
+refused and the query fails saying so, so a script that keeps retrying
+does not get the wrong password again (it could lock the account). The
+question is a dialog like any
+other: it is shown under the session lock, one at a time. An answer of
+"right" that comes after the record expired is kept all the same; an
+answer that cannot be recorded still counts. If the cache meanwhile
+holds another password (another program retried), that one is given:
+it was not the one refused.
+
+`handed.json` holds one record per domain, user and asker identity:
+time, origin, item label and reference, a keyed digest, and whether the
+user said it was right. It never contains a password. Old records and
+dead processes are purged; a record marked right remains only while its
+process lives. The file has a short lock of its own, held only to read
+and write it, so a cache hit never waits behind another query's dialog.
+Recording a hand-out, or checking for one, never fails the query: if
+the file or its lock cannot be used, the credential is handed out as
+before.
+
+### Remembering refusals
+
+Before any retry removes a cached entry, sesscred records the refused
+password's keyed digest for its domain and user. This covers explicit
+retries, askpass, git `erase`, python-keyring `delete_password`, and a
+confirmed guessed retry. A later store result with a matching digest is
+skipped; other stores are still tried. If no good credential is found,
+the typing dialog names every skipped item whose password was refused
+earlier and offers the first of them, in chain order, for update (F3);
+the others are left to the user. A changed store
+password has a different digest and is used normally. A password the
+user types is no longer refused, even one refused before (the server
+failed once, or "It was wrong" was a slip), so the store's copy is used
+again. If the refusals cannot be checked (the cache has no key), a
+store's password is used as before; the key is made only once a
+refusal is recorded. When nothing can be typed (`--no-input`, `input =
+false`, no dialog), the query fails, saying that the store's password
+was refused earlier: handing it out again could lock the account. A
+user the requester is denied is denied before any of this.
+
+`refused.json` contains at most 64 `(domain, user, digest, time)`
+records. The digest is HMAC-SHA-256 of the UTF-8 password, using a
+random 32-byte key stored only in the session cache's kernel keyring.
+The key is never written to disk; clearing the cache removes it.
+python-keyring's repeated-get pattern is not guessed: its precise
+`delete_password` signal is consumed by its next lookup, within ten
+minutes. That signal also says where the password came from (store,
+item label and reference), since `delete_password` forgets the cache
+entry at once: the retry can still offer to update the store item.
 
 ## 10. Configuration
 
@@ -1122,6 +1213,9 @@ src/sesscred/
   prompt/__init__.py  Prompter interface, request, selection
   prompt/tty.py      terminal dialog
   prompt/gui.py      zenity, kdialog and yad dialogs
+  ui/__init__.py     ask() checks every answer; selection
+  ui/base.py         questions, Subject, Details, the UI interface
+  ui/lines.py        LineUI: a UI made of a Prompter
   engine.py        the query flow of §5
   askpass.py       sesscred-askpass
   cli.py           command line
@@ -1226,6 +1320,13 @@ save_credential(domain, user=None, *, to=None, config=None,
   prompt timeouts, plus 30 seconds.
 - Directory, lock and state-file errors are `SessionError` (exit 3).
 - Lock files contain nothing; stale ones are harmless.
+- `handed.json` records recent hand-outs for retry guessing;
+  `refused.json` stores keyed digests, and `git-erased.json` and
+  `keyring-deleted.json` mark explicit refusals by git and
+  python-keyring (one file each, so one never takes the other's
+  signal). All are mode 0600 and contain no passwords. Short locks,
+  held only to read and write them: `handed.lock`, `refused.lock`, and
+  `retry.lock` for the two signal files.
 
 ### 12.6 Process inspection
 
@@ -1288,7 +1389,67 @@ class Found:
 - A store is created only when a request needs it. `find()` returns
   `None` for "nothing here" and raises `StoreUnavailable(reason)`
   when it cannot be used now (not running, locked and not unlocked);
-  either way the next store is tried.
+  either way the next store is tried. When no store has it and one
+  could not be asked, the typing dialog says which and why ("Not
+  asked: keepassxc: KeePassXC is not running …"), as does the result
+  when nothing can be typed; a store that failed otherwise is named
+  with its error's type only. Without it nothing on the screen says
+  why the store was passed over (sudo's askpass shows no log).
+- A store that is not running (`StoreNotRunning`) or stayed locked
+  (`StoreLocked`) may do better if tried again. When nothing else gave
+  the credential and it could be typed, the user is asked first, once
+  for all such stores: "Try again" (the default), "Cancel" or "Type it"
+  (a `YesNo` with an `extra` button). Enter, Escape or closing the
+  dialog try again: a stray Enter meant for the store's unlock dialog
+  must never open a typing dialog, and should not cancel the command.
+  The exception is kdialog: Escape and closing press Cancel, and so
+  does Enter where Qt uses GNOME's button order (GNOME, XFCE, MATE),
+  so there a stray Enter cancels (it still types nothing). A click
+  on Cancel (`c` in a terminal), or no answer (its timeout, a dialog
+  that failed where its exit status tells, Ctrl-C: `None`) cancels the
+  query: trying again for nobody would wait for the store each time and
+  may show its unlock dialog again. When one that is not running has
+  `start`, a question comes before: "Open NAME" or "Not now" (the
+  default); only a click on "Open NAME" runs that command, never Enter
+  or the timeout (NAME is the type's `TITLE`, "KeePassXC", for an
+  instance of the type's own name). It runs in its own session, not
+  waited for, through a
+  shell that sets the umask, soft core limit and locale sesscred found
+  (`hardening.for_child`) and then becomes the store (`exec`): no Python
+  code runs between fork and exec (unsafe with threads), and no `&` (a
+  shell starts those with SIGINT and SIGQUIT ignored). A command that
+  cannot run or is killed (exit 126 or 127, or a signal, within a
+  second) is said in the next question, at once, and not offered
+  again. One that ends with another error may be a launcher that
+  handed over to a running KeePassXC, so the store is still waited for;
+  if it does not come, "Could not start NAME: ... failed (exit status
+  N)" is said instead of waiting for it again. Either way the note is
+  also in the typing dialog and in the final error, and the "finish
+  there first" hint is left out. Otherwise the store is tried again for
+  up to 30 s while it is still not running. A store just started is
+  tried again whatever its error, as its unlock dialog may already be
+  open. A retry connects to KeePassXC anew (it may have been restarted).
+  A `socket` set by hand that is missing counts as not running when it
+  has KeePassXC's socket name (or the one before 2.6) in a directory
+  that exists (KeePassXC removes the socket when it quits), else as a
+  wrong setting. With `unlock = false`, a locked database is
+  `StoreLocked` with `waited` false: no unlock dialog was asked for, so
+  no question (the typing dialog at once), and no "finish there first"
+  hint. `start` is a key of any `[store.NAME]` (like `type`; no type may
+  define it), a command as a list of words, dangerous for the editor. A
+  typing dialog opens only if the user chooses it: a store's own unlock
+  dialog may still be open (nothing can close KeePassXC's: no protocol
+  or D-Bus call), and a typing dialog could take the rest of a master
+  password and hand it to sudo or a remote server. After 3 rounds of
+  "Try again" the query fails, saying why (and any store password
+  refused earlier), without a typing dialog. The session lock wait
+  counts those rounds and starts. Other failures (not installed,
+  refused) go straight to the typing dialog with the note: trying again
+  would not help. A store still not running, locked or just started at
+  the end is not offered to save or update what is then typed: saving
+  there would fail, and it likely holds it already. A store failing
+  otherwise is (a save may ask again for a declined association), and so
+  is one that recovered after "Try again".
 - `Writer` methods are only called after the user said yes in a
   sesscred dialog (§7a); a writer never overwrites an item it did not
   create (`Conflict`), except the item `update()` is asked to fix.
@@ -1346,7 +1507,14 @@ Protocol client (`kpxc.py`), following KeePassXC's
   error 1 (database locked) never causes re-association.
 - Locked database with `unlock = true`: requests carry
   `triggerUnlock`, and sesscred waits for `database-unlocked` up to
-  `timeout`, then retries once.
+  `unlock_wait` seconds (default 30, at most `timeout`), then retries
+  once. The wait is short because KeePassXC sends nothing when its
+  unlock dialog is dismissed: with the dialog timeout, sudo looked
+  stuck for two minutes. A timeout set for the store, without
+  `unlock_wait`, is the unlock wait, as before `unlock_wait`. When the
+  wait runs out, the store raises `StoreLocked`; with no socket, or a
+  socket nobody listens on, `StoreNotRunning` (§12.7: the user is
+  asked before typing).
 - Error 15 (no logins) → `None`. When the user refuses KeePassXC's
   own access dialog, KeePassXC (2.7) answers with an empty entry list,
   which also gives `None`; error 6 (cancelled or denied) is treated the
@@ -1464,6 +1632,44 @@ stdin is not a terminal even without `-f`.
 
 ### 12.9 Prompts
 
+What sesscred asks goes through one interface, so that the toolkit
+showing it can be replaced (`sesscred.ui`, 0.10):
+
+```python
+class UI(abc.ABC):
+    name: str
+    def unusable(self) -> str             # "" if usable, else why
+    def ask(self, question) -> answer | None
+```
+
+A question describes what is asked and what may be answered: `Confirm`
+(DENY, ONCE or, if offered, SESSION; Save request as a callback called
+at most once), `Type` (a credential), `Form`, `YesNo`, `Text` (unknown
+askpass prompts) and `Notice`. Who asks is a `Subject` of separate
+fields (who, marks such as "name not verified", user, domain, what it
+is doing, who started it), so that every UI shows all of them; the rest
+is `Details` (origin, permission and why, what it overrides, the
+processes). All their text is sanitised and cut before a UI sees it.
+
+`ui.ask(ui, question)` is the only way a question is asked. Whatever the
+UI returns, the answer must be of the question's kind; SESSION only if
+offered (a typed credential's "this session" not offered is ignored, as
+before); form values must pass `finish_form` unchanged; free text at
+most 4096 characters without line breaks or NUL; and it must come
+within the time the UI says the question may take (`UI.seconds`): by
+default the timeout plus 30 s, plus 15 s after Save request; `LineUI`
+adds a timeout for each further dialog it may show (kdialog's user and
+password boxes, a form shown again up to 3 times, one kdialog box per
+field). An exception refuses, logged by its type only; one in Save
+request is said in the dialog ("Not saved: …"), which goes on. A
+question a UI does not know is answered None: refused. Confirm and Type
+cannot be built without a `Subject`.
+
+Today's UI is `LineUI`, made of the dialog tools below (`Prompter`): it
+holds the short confirmation, More…, Save request and their shared
+deadline (§7.2), and uses yad for forms when zenity was chosen. Another
+toolkit is another `UI` class; the engine does not change.
+
 ```python
 class Prompter(abc.ABC):
     def ask_credentials(self, req) -> tuple[str, str] | None
@@ -1501,9 +1707,28 @@ the requester description and the terminal.
   `--question --default-cancel --extra-button=LABEL` (the extra button
   prints its label and exits 1 like Deny, which prints nothing); yad
   buttons Deny:1, extra:2, Allow:0 (Escape and closing give other
-  codes; a second extra button is 3); kdialog `--warningyesnocancel` with Allow as "yes" (0), the
-  extra as "no" (1) and Deny as "cancel" (2, also closing the window);
-  tty `[y/s/d/N]`.
+  codes; a second extra button is 3); kdialog sets no default button,
+  and Qt focuses the first button in the desktop's order, which Enter
+  presses: "yes" in the KDE and Windows orders, "cancel" in GNOME's
+  (tried with PyQt5 under each), never "no", which sits between them;
+  so Deny is "yes" (0) and Allow "no" (1); Escape and closing give 2 ("cancel",
+  in kdialog's own message box since 20.12 and in KMessageBox's
+  before; a plain `--warningyesno` would give "no", Allow, in the
+  latter), so kdialog always shows `--warningyesnocancel`: the third
+  button is the extra one if it grants nothing (`extra_safe`, the
+  store question's Cancel), else a "Cancel" that says no (no "for
+  this session" with kdialog: once). Only a question that says so
+  (`YesNo.extra_safe`) has its extra button there. Exit 1 (Allow) is also what a
+  failing program gives, so it counts only after `--print-winid`
+  printed `winId: N`, which kdialog does when the dialog appears;
+  else it is no answer. A timeout, a failed dialog or Ctrl-C
+  answer `ABORT` (zenity 5, yad 70, kdialog killed; for all three, a
+  signal or 255; zenity's exit 1 when it cannot open the display is
+  not told from Deny: the store question then tries again, at most
+  three rounds), a no for the
+  confirmations, Cancel for the store question; tty `[y/s/d/N]`,
+  naming the default when it is not Deny (`[y/c/N=Try again]`); no
+  terminal is no answer.
 - Forms (`ask_form`): yad `--form` with pre-filled fields (values as
   extra arguments) and editable combos (`CBE`, items separated by an
   unprintable character); zenity `--forms`, which cannot pre-fill, with
@@ -1544,7 +1769,8 @@ as if started directly.
 user)` and `get_credential(service, user | None)` are
 `Engine.get(service, user)`, with the calling program as requester;
 `set_password` is `Engine.put` (cache it, offer to save it, as if typed);
-`delete_password` forgets the cache entry only, and raises
+`delete_password` forgets the cache entry only (the next lookup is a
+retry, §9), and raises
 `PasswordDeleteError` when there was none. Its priority is −1: keyring
 picks the highest-priority backend, or, with several above 0, a
 `ChainerBackend` that asks each of them in turn (checked in keyring
@@ -1632,9 +1858,28 @@ requester is git (the helper's parent).
   the next `get` for that domain and user, within 10 minutes, is a
   retry (§9): the cache entry is forgotten, the user asked, and the
   item it came from offered for update (§7a, F3). A record without a
-  user matches any user.
+  user matches any user, and a `get` without a user (git may send the
+  user with `erase` only) takes the latest record of the domain and is
+  a retry for its user; the other users' records stay. When `erase`
+  carries the cached password, that entry is remembered as refused and
+  forgotten at once, and the record says where it came from; the retry
+  then hands out a password cached since (another program's) instead
+  of forgetting it. If another password is cached already when `erase`
+  comes, it was cached after the refused one was given: no retry is
+  recorded. A `get` without a user also takes the records without one.
+  The signal is recorded even if the cache cannot be read.
+- python-keyring's `delete_password(service, user)` records a retry
+  signal of its own (`keyring-deleted.json`, with where the password
+  came from) and a keyed mark for the cached password before forgetting
+  it, without the session lock (a dialog may hold it); its next lookup,
+  within 10 minutes, is a retry (but a password cached since is handed
+  out), and python-keyring is not retry-guessed.
 - Unknown actions are ignored, as git requires of helpers; errors are
   logged and answer nothing.
+
+The shared refusal state also records a keyed digest before a cached
+credential is forgotten. Git's `erase` is therefore both a retry signal
+and a refusal mark; the shared mark file contains no password.
 
 ## 14. Security requirements
 
@@ -1646,6 +1891,10 @@ requester is git (the helper's parent).
   never put in a command line or environment variable, and never put in
   exception messages.
 - A credential is cached only when its policy allows.
+- Refused-password records use HMAC-SHA-256 with a random key kept in
+  the session cache; plain password hashes are never written. The key
+  never leaves the session keyring; keyed digests are kept only in the
+  private runtime directory.
 - Confirmation fails closed (§7); a refusal ends the query.
 - Text from requests and processes is sanitised before display (§12.9).
 - No core dumps from the command or the helper (§12.10).

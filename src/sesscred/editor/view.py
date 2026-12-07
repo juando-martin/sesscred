@@ -27,6 +27,10 @@ CHOICES = {EXACT: "exact", ANY_ARGS: "any", "": "pattern"}
 WIDTH = 100
 #: Most processes shown without scrolling.
 ROWS = 5
+#: Most rows a checklist shows; with more, it scrolls.
+ROWS_SHOWN = 7
+#: The events of a mouse wheel.
+WHEEL = ("<Button-4>", "<Button-5>", "<MouseWheel>")
 #: How an unset ``show`` is shown.
 NOT_SET = "(not set)"
 #: Choices of the permission; none by default.
@@ -78,8 +82,16 @@ def _names(text):
     )
 
 
+def _all_shown(first, last):
+    """Whether a widget's ``yview`` fractions show all its rows."""
+    return float(first) <= 0 and float(last) >= 1
+
+
 class OrderedChoices(ttk.Frame):
-    """A finite checklist, with optional ordering controls."""
+    """A finite checklist, with optional ordering controls. It shows at
+    most :data:`ROWS_SHOWN` rows, with a scroll bar only while some are
+    hidden; while all show, the wheel over it is left to the page (the
+    General page scrolls)."""
 
     def __init__(self, parent, variable, options, ordered=True, selected=None):
         super().__init__(parent)
@@ -98,16 +110,19 @@ class OrderedChoices(ttk.Frame):
             self,
             columns=("name",),
             show="tree headings",
-            height=max(1, min(7, len(self.options))),
+            height=max(1, min(ROWS_SHOWN, len(self.options))),
         )
         self.tree.heading("#0", text="Use")
         self.tree.heading("name", text="Name")
         self.tree.column("#0", width=38, stretch=False)
         self.tree.column("name", width=150)
-        bar = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=bar.set)
         self.tree.pack(side="left", fill="x", expand=True)
-        bar.pack(side="left", fill="y")
+        # Shown only while rows are out of sight (more than fit, or a
+        # list squeezed by a short window).
+        self.bar = ttk.Scrollbar(
+            self, orient="vertical", command=self.tree.yview
+        )
+        self.tree.configure(yscrollcommand=self._scrolled)
         self.tree.bind("<Button-1>", self._click)
         self.tree.bind("<space>", lambda event: self._toggle())
         for name in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
@@ -159,7 +174,17 @@ class OrderedChoices(ttk.Frame):
         if row and self.tree.identify_column(event.x) == "#0":
             self._toggle()
 
+    def _scrolled(self, first, last):
+        self.bar.set(first, last)
+        if _all_shown(first, last):
+            self.bar.pack_forget()
+        elif not self.bar.winfo_manager():
+            self.bar.pack(side="left", fill="y", after=self.tree)
+
     def _wheel(self, event):
+        first, last = self.tree.yview()
+        if _all_shown(first, last):
+            return None  # all shown: left to the page
         delta = getattr(event, "delta", 0)
         if event.num == 4 or delta > 0:
             self.tree.yview_scroll(-3, "units")
@@ -432,7 +457,7 @@ class Window:
                 "-parent",
                 str(self.root),
                 "-font",
-                look_fonts.current(self.root),
+                look_fonts.description(look_fonts.current(self.root)),
                 "-command",
                 self.root.register(self._font_chosen),
             )
@@ -447,17 +472,31 @@ class Window:
     def _font_chosen(self, chosen=None):
         # Tk 8.6 passes the selected font to the command; Tk 9 may instead
         # require reading it back from the chooser.
-        if chosen is None:
-            chosen = self.root.tk.call(
-                "tk", "fontchooser", "configure", "-font"
-            )
         try:
-            self._write_font(look_fonts.from_tk(self.root, chosen))
-        except ValueError as e:
+            if chosen is None:
+                chosen = self.root.tk.call(
+                    "tk", "fontchooser", "configure", "-font"
+                )
+            spec = look_fonts.from_tk(self.root, chosen)
+            # The chooser gives the family Tk renders, which differs from
+            # one written as an alias, in other case or not installed: the
+            # same face is no change.
+            now = (
+                self.model.cfg.font if self.model.cfg is not None else None
+            ) or look_fonts.current(self.root)
+            if look_fonts.rendered(self.root, spec) == look_fonts.rendered(
+                self.root, now
+            ):
+                return
+        except (ValueError, tk.TclError) as e:
             messagebox.showerror("Choose font", str(e), parent=self.root)
+            return
+        self._write_font(spec)
 
     def _font_step(self, step):
-        self._write_font(look_fonts.resized(self.root, step))
+        # The family as written in [look], not as Tk resolved it.
+        spec = self.model.cfg.font if self.model.cfg is not None else None
+        self._write_font(look_fonts.resized(self.root, step, spec))
         return "break"
 
     def _apply_font(self, spec):
@@ -479,7 +518,9 @@ class Window:
                 parent=self.root,
             )
             return
-        if look_fonts.current(self.root) == spec:
+        # [look]'s font, as written: the one shown may be a substitute.
+        now = self.model.cfg.font or look_fonts.current(self.root)
+        if now == spec:
             return
         if not self._page(self.shown).may_discard():
             return
@@ -1003,6 +1044,7 @@ class Window:
             state="readonly", width=_choice_width([value, *values], 9),
         )  # fmt: skip
         box.grid(row=row, column=column + 1, sticky="w", padx=6)
+        no_wheel(box)
         box.label = label
         return box
 
@@ -1017,8 +1059,7 @@ class Window:
             width=8,
         )
         box.grid(row=row, column=column + 1, sticky="w", padx=6)
-        for name in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
-            box.bind(name, lambda event: "break")
+        no_wheel(box)
         box.label = label
         return box
 
@@ -1058,6 +1099,7 @@ class Window:
                 state="readonly", width=8,
             )  # fmt: skip
             combo.grid(row=2 * n, column=2, padx=4)
+            no_wheel(combo)
             self._help(combo, "args")
             pattern = self._var(("pattern", i), "")
             entry = ttk.Entry(box, textvariable=pattern, width=22)
@@ -1078,6 +1120,7 @@ class Window:
                 values=draft.agents(), state="readonly", width=10,
             )  # fmt: skip
             agent.grid(row=99, column=1, sticky="w")
+            no_wheel(agent)
             self._help(agent, "agent")
 
     def _scrolled(self, parent):
@@ -1110,6 +1153,7 @@ class Window:
                                    PERMISSIONS[draft.permission]),
         )  # fmt: skip
         combo.pack(side="left", padx=6)
+        no_wheel(combo)
         self._help(combo, "permission")
         target = draft.target
         if draft.kept:
@@ -1306,7 +1350,8 @@ class Window:
         text.tag_configure("added", foreground="#1a7f37")
         if notes:
             text.insert("end", notes[0] + "\n", ("problem", "head"))
-            text.insert("end", "\n".join(notes[1:]) + "\n\n", "problem")
+            rest = "".join(note + "\n" for note in notes[1:])
+            text.insert("end", rest + "\n", "problem")  # then a blank line
         text.insert("end", "What changes\n", "head")
         text.insert("end", "\n".join(summary or ["Nothing."]) + "\n")
         text["state"] = "disabled"
@@ -1323,7 +1368,8 @@ class Window:
                 tag = DIFF_TAGS.get(line[:1], ())
                 text.insert("end", line + "\n", ("code", *tag))
             text["state"] = "disabled"
-            text.configure(height=24)
+            text.configure(height=_room(text, 24))
+            _on_screen(top)
             text.see("end")
             file.state(["disabled"])
 
@@ -1342,6 +1388,8 @@ class Window:
         top.bind("<Escape>", lambda event: done(False))
         no.focus_set()
         top.wait_visibility()
+        _fit_lines(text)
+        _on_screen(top)
         top.grab_set()
         self.root.wait_window(top)
         return answer.get()
@@ -1353,6 +1401,47 @@ class Window:
             self.blocks._cancel()
             self.general._cancel()
             self.root.destroy()
+
+
+def _fit_lines(text, most=24):
+    """Make a shown Text widget as tall as its text, laid out (wrapped
+    lines, blank ones, the headings' larger font and spacing), up to
+    ``most`` lines and to what the screen leaves; it scrolls beyond."""
+    text.update_idletasks()  # its width: before, every word wraps
+    # To the start of the empty line after the last newline: not it.
+    needed = int(text.tk.call(text, "count", "-update", "-ypixels",
+                              "1.0", "end - 1 chars"))  # fmt: skip
+    line = font.nametofont(text.cget("font")).metrics("linespace")
+    lines = max(1, min(_room(text, most), -(-needed // line)))
+    if lines != int(text.cget("height")):
+        text.configure(height=lines)
+
+
+def _room(text, most):
+    """The lines a Text widget may have, up to ``most``: what the screen
+    leaves beside the rest of its window."""
+    line = font.nametofont(text.cget("font")).metrics("linespace")
+    top = text.winfo_toplevel()
+    top.update_idletasks()
+    rest = top.winfo_reqheight() - text.winfo_reqheight()
+    return max(1, min(most, (text.winfo_screenheight() - rest
+                             - SCREEN_MARGIN) // line))  # fmt: skip
+
+
+#: The pixels a dialog leaves free on the screen, for panels and its title.
+SCREEN_MARGIN = 120
+
+
+def _on_screen(top):
+    """Move a shown window up if it grew below the screen's bottom."""
+    top.update_idletasks()
+    bottom = top.winfo_rooty() + top.winfo_reqheight()
+    over = bottom - (top.winfo_screenheight() - SCREEN_MARGIN // 2)
+    if over > 0:
+        # The frame's position (winfo_x/y), not the inside's: geometry
+        # places the frame, title bar included.
+        y = max(0, top.winfo_y() - over)
+        top.geometry(f"+{top.winfo_x()}+{y}")
 
 
 #: The tags of the lines of a diff, by their first character.
@@ -1389,6 +1478,13 @@ def message(parent, text):
 
     label.bind("<Configure>", wrap)
     return label
+
+
+def no_wheel(widget):
+    """The mouse wheel must not change a choice (the Permission, say)
+    when it passes over it."""
+    for name in WHEEL:
+        widget.bind(name, lambda event: "break")
 
 
 def _scroll(frame, widget):

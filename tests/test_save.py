@@ -116,7 +116,7 @@ ME = read_process(os.getpid())
 OTHER = Asker(ME.pid + 1, 1)
 
 
-def make(text=SAVE, cache=None, asker=None, **prompts):
+def make(text=SAVE, cache=None, asker=None, guess_retries=False, **prompts):
     prompter = FakePrompter(**prompts)
     e = Engine(
         parse(no_confirm(text)),
@@ -124,6 +124,7 @@ def make(text=SAVE, cache=None, asker=None, **prompts):
         prompter=prompter,
         requester=Requester((), ()),
         asker=asker or Asker(ME.pid, ME.start),
+        guess_retries=guess_retries,
     )
     return e, prompter
 
@@ -147,7 +148,8 @@ def test_save_needs_a_writer():
 def test_lock_wait_counts_the_save_dialogs():
     plain = make("[prompt]\ntimeout = 60\n")[0].lock_wait()
     saving = make('[prompt]\ntimeout = 60\n[defaults]\nsave = ["vault"]\n')[0]
-    assert saving.lock_wait() == plain + 3 * 60 + 4 * 60
+    # The store's waits, again after each of 3 rounds; 4 save dialogs.
+    assert saving.lock_wait() == plain + 3 * 60 * 4 + 4 * 60
 
 
 # Offering to save (F2) ------------------------------------------------------
@@ -359,6 +361,38 @@ def test_retry_offers_to_update_the_same_item():
     assert (hit.source, hit.ref) == ("vault", "r")
 
 
+def test_guessed_retry_updates_store_item_without_cache():
+    Vault.items["r"] = ("host", "alice", "old", {"label": "NAS"})
+    no_cache = SAVE + "cache = false\n"
+    asker = Asker(ME.pid, ME.start)
+    first, _ = make(no_cache, asker=asker, guess_retries=True)
+    assert first.get("host").credential.password == "old"
+    e, p = make(
+        no_cache,
+        asker=asker,
+        guess_retries=True,
+        answers=[Answer("alice", "new")],
+        confirms=[True, True],
+    )
+    assert e.get("host").credential.password == "new"
+    assert Vault.updates == [("r", "host", "alice", "new")]
+    questions = [req for kind, req in p.asked if kind == "confirm"]
+    assert questions[0].accept == "It was wrong"
+    assert questions[1].accept == "Update"
+
+
+def test_refused_then_retried_still_offers_the_update():
+    # python-keyring: delete_password forgets the entry before the retry.
+    e, p = stored_engine(confirms=[True])
+    hit = e.refuse("host", "alice")
+    assert e.cache.get("host") is None
+    where = (hit.source, hit.entry, hit.ref)
+    result = e.get("host", "alice", retry=True, refused_from=where)
+    assert result.credential == ("alice", "new")
+    assert Vault.updates == [("r", "host", "alice", "new")]
+    assert forms(p) == []
+
+
 def test_update_declined_offers_nothing_else():
     e, p = stored_engine(confirms=[False])
     assert e.get("host", retry=True).ok
@@ -516,3 +550,73 @@ def test_put_is_refused_for_a_blocked_requester():
                requester=Requester((), (cfg.requesters["evil"],)),
                asker=Asker(ME.pid, ME.start))  # fmt: skip
     assert e.put("host", "alice", "pw").status is Status.DENIED
+
+
+def test_a_store_not_asked_is_not_offered_to_save_in(monkeypatch, caplog):
+    from sesscred.errors import StoreNotRunning
+
+    def down(self, domain, user, lookup):
+        raise StoreNotRunning("not running")
+
+    monkeypatch.setattr(Vault, "find", down)
+    # "Type it" to the store question, then the password.
+    e, p = make(answers=[Answer("alice", "pw")], confirms=[True],
+                forms=[{"label": "mine", "when": "now"}])  # fmt: skip
+    caplog.set_level("DEBUG", logger="sesscred")
+    r = e.get("host")
+    assert r.ok and r.credential.password == "pw"
+    # It may hold the password already, and saving there fails anyway.
+    assert forms(p) == [] and Vault.saves == []
+    assert "not offered to save in (not running or locked): vault" in (
+        caplog.text
+    )
+
+
+def test_a_locked_store_not_waited_for_is_not_offered(monkeypatch):
+    from sesscred.errors import StoreLocked
+
+    def locked(self, domain, user, lookup):
+        raise StoreLocked("locked", waited=False)  # unlock = false
+
+    monkeypatch.setattr(Vault, "find", locked)
+    # No question: no unlock dialog to wait for; typed at once.
+    e, p = make(answers=[Answer("alice", "pw")],
+                forms=[{"label": "mine", "when": "now"}])  # fmt: skip
+    assert e.get("host").ok
+    assert [a[0] for a in p.asked] == ["credentials"]
+    assert Vault.saves == []
+
+
+def test_a_store_failing_otherwise_is_still_offered(monkeypatch):
+    def refused(self, domain, user, lookup):
+        raise StoreUnavailable("the connection was not approved")
+
+    monkeypatch.setattr(Vault, "find", refused)
+    # Saving may ask for the approval again: offered.
+    e, p = make(answers=[Answer("alice", "pw")],
+                forms=[{"label": "mine", "when": "now"}])  # fmt: skip
+    assert e.get("host").ok
+    assert [s[:3] for s in Vault.saves] == [("host", "alice", "pw")]
+
+
+def test_a_store_that_recovers_is_offered(monkeypatch):
+    from sesscred.errors import StoreLocked
+
+    errors = [StoreLocked("stayed locked")]
+
+    def find(self, domain, user, lookup):
+        if errors:
+            raise errors.pop(0)
+        return None  # unlocked now: not there
+
+    def broken(self, domain, user, lookup):
+        raise StoreUnavailable("broken")  # keeps the typing dialog's note
+
+    monkeypatch.setattr(Vault, "find", find)
+    monkeypatch.setattr(ReadOnly, "find", broken)
+    text = '[defaults]\nstores = ["vault", "readonly"]\nsave = ["vault"]\n'
+    # "Try again" (the default), then the password.
+    e, p = make(text, answers=[Answer("alice", "pw")], confirms=[False],
+                forms=[{"label": "mine", "when": "now"}])  # fmt: skip
+    assert e.get("host").ok
+    assert [s[:3] for s in Vault.saves] == [("host", "alice", "pw")]

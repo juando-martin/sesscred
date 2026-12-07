@@ -24,13 +24,17 @@ from .requester import (
     is_agent,
     short_path,
 )
-from .values import cut
+from .values import cut, secret_word
 
 #: Longest line of other programs' text, in characters.
 LINE = 100
 #: What is said when the program is unknown.
 UNKNOWN = "an unknown program"
 UNKNOWN_COMMAND = "(unknown)"
+#: The mark of a definition whose program names are not verified.
+NOT_VERIFIED = "name not verified"
+WITH_ARGUMENTS = "with arguments: "
+STARTED_BY = "started by: "
 
 
 class _Unclear(Exception):
@@ -304,22 +308,12 @@ def leading(matched, ruling=None):
     )
 
 
-def short(requester, wants, ruling=None):
-    """Return the lines of a short dialog.
-
-    Args:
-        requester: The :class:`~sesscred.requester.Requester`.
-        wants: What it wants, sanitised, e.g. ``the password of alice
-            for nas``.
-        ruling: The :class:`~sesscred.policy.Ruling`, if known.
-
-    Returns:
-        list: The lines, sanitised: who wants it, what for (unless the
-        definition hides it), and who started the program.
-    """
+def _parts(requester, ruling):
+    """The parts of a short dialog: (who, marks, doing, own_text,
+    started_by), as :class:`~sesscred.ui.base.Subject` has them."""
     chain = requester.processes
     definition = leading(requester.matched, ruling)
-    lines, named_only, text = [], None, None
+    marks, named_only, text = (), None, None
     if definition is not None:
         named = definition.named(chain)
         covered = named[-1] + 1 if named else 0
@@ -328,7 +322,7 @@ def short(requester, wants, ruling=None):
             not chain[i].name_verified and not is_agent(chain[i])
             for i in named
         ):
-            who += " (name not verified)"
+            marks = (NOT_VERIFIED,)
         subject = chain[0] if chain else None
         text, show = definition.text, definition.show
         if show == SHOW_LABEL:
@@ -351,15 +345,95 @@ def short(requester, wants, ruling=None):
         if subject is not None and covered == 1 and not is_agent(subject):
             # The description has named it.
             named_only, subject = subject, None
-    lines.append(f"{who} wants {wants}")
+    doing = own = started_by = None
     if text is not None:
-        lines.append(own_text(text, subject))
+        own = own_text(text, subject)
     elif subject is not None:
-        lines.append(what_for(subject))
+        doing = _doing(subject)
     elif named_only is not None and named_only.args:
         words = argument_text(named_only)
-        lines.append(cut(f"with arguments: {words}", LINE))
+        line = cut(f"{WITH_ARGUMENTS}{words}", LINE)
+        doing = (WITH_ARGUMENTS, line[len(WITH_ARGUMENTS) :])
     outer = requester.scoped[covered:]
     if outer:
-        lines.append(cut("started by: " + _actor(outer[0]), 2 * LINE))
-    return lines
+        line = cut(STARTED_BY + _actor(outer[0]), 2 * LINE)
+        started_by = line[len(STARTED_BY) :]
+    return who, marks, doing, own, started_by
+
+
+def short(requester, wants, ruling=None):
+    """Return the lines of a short dialog.
+
+    Args:
+        requester: The :class:`~sesscred.requester.Requester`.
+        wants: What it wants, sanitised, e.g. ``the password of alice
+            for nas``.
+        ruling: The :class:`~sesscred.policy.Ruling`, if known.
+
+    Returns:
+        list: The lines, sanitised: who wants it, what for (unless the
+        definition hides it), and who started the program.
+    """
+    return _lines(*_parts(requester, ruling), wants)
+
+
+def subject(requester, user, domain, ruling=None):
+    """Return who asks, and for what, as a
+    :class:`~sesscred.ui.base.Subject`.
+
+    Args:
+        requester: The :class:`~sesscred.requester.Requester`.
+        user: The user; None when the dialog asks for one.
+        domain: The domain.
+        ruling: The :class:`~sesscred.policy.Ruling`, if known.
+    """
+    from .ui.base import Subject
+
+    who, marks, doing, own, started_by = _parts(requester, ruling)
+    return Subject(
+        who=who,
+        user=None if user is None else cut(user, 60),
+        domain=cut(domain, 120),
+        marks=marks,
+        doing=doing,
+        own_text=own,
+        started_by=started_by,
+        secret=secret_word(domain),
+    )
+
+
+def wants(subject):
+    """Return what a :class:`~sesscred.ui.base.Subject` wants, e.g.
+    ``the password of alice for nas``, or ``the passphrase of the ssh
+    key /home/alice/.ssh/id_ed25519``."""
+    if subject.secret == "passphrase":
+        path = subject.domain
+        if path.endswith("[ssh]"):  # else cut
+            path = path[: -len("[ssh]")]
+        return "the passphrase of the ssh key " + path
+    if subject.user is None:
+        return f"a user and password for {subject.domain}"
+    if subject.user:
+        return f"the password of {subject.user} for {subject.domain}"
+    return f"the password for {subject.domain}"
+
+
+def lines(subject):
+    """Return the lines of a short dialog for a
+    :class:`~sesscred.ui.base.Subject`, as :func:`short` does."""
+    return _lines(
+        subject.who, subject.marks, subject.doing, subject.own_text,
+        subject.started_by, wants(subject),
+    )  # fmt: skip
+
+
+def _lines(who, marks, doing, own, started_by, wants):
+    """Join the parts of a short dialog into its lines."""
+    out = [who + "".join(f" ({m})" for m in marks) + f" wants {wants}"]
+    if own is not None:
+        out.append(own)
+    elif doing is not None:
+        out.append("".join(doing))
+    if started_by is not None:
+        out.append(STARTED_BY + started_by)
+    return out

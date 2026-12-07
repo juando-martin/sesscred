@@ -22,7 +22,7 @@ import textwrap
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..values import _has_control, display
+from ..values import _has_control, display, secret_word
 
 #: Most lines of a message shown (ssh's host-key question has several).
 MESSAGE_LINES = 20
@@ -65,6 +65,18 @@ class Request:
     #: allowed once or for this session (:attr:`Answer.session`). A
     #: dialog that cannot means once.
     offer_session: bool = False
+    #: The extra button of :meth:`Prompter.choose` grants nothing (a
+    #: "Cancel"): a dialog may put it where Escape lands.
+    extra_safe: bool = False
+    #: What is typed, ``"password"`` or ``"passphrase"``, when
+    #: :attr:`domain` is cut; None decides it from :attr:`domain`.
+    word: Optional[str] = None
+
+    @property
+    def secret(self):
+        """The label of the typed secret's field, ``Password``, or
+        ``Passphrase`` for an ssh key."""
+        return (self.word or secret_word(self.domain)).capitalize()
 
     def lines(self):
         """Return the message and details as sanitised display lines.
@@ -111,6 +123,10 @@ class Answer:
 #: button, no (the default, also for anything unclear), and the second
 #: extra button, which grants nothing.
 YES, EXTRA, NO, MORE = "yes", "extra", "no", "more"
+#: Also an answer of :meth:`Prompter.choose`: none was given (the
+#: dialog timed out or failed, or Ctrl-C in a terminal). A no for
+#: callers that need not tell it apart.
+ABORT = "abort"
 
 #: The kinds of a :class:`Field`, in order: free text; a value picked
 #: from ``choices`` (or typed, where the dialog allows); text shown but
@@ -234,8 +250,9 @@ class Prompter(abc.ABC):
                 no room for it leaves it out.
 
         Returns:
-            str: :data:`YES`, :data:`EXTRA`, :data:`MORE` or
-            :data:`NO`. The default implementation asks yes or no.
+            str: :data:`YES`, :data:`EXTRA`, :data:`MORE`, :data:`NO`,
+            or :data:`ABORT` when no answer was given (where the dialog
+            can tell). The default implementation asks yes or no.
         """
         return YES if self.confirm(req) else NO
 

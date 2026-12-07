@@ -70,7 +70,7 @@ def test_backend_is_never_chosen_on_its_own():
     )
 
 
-def test_backend_get_set_delete(backend):
+def test_backend_get_set_delete(backend, monkeypatch):
     from keyring.errors import PasswordDeleteError
 
     assert backend.get_password("pypi.example.com", "alice") is None
@@ -82,8 +82,37 @@ def test_backend_get_set_delete(backend):
     assert hit.password == "s3cret"
     backend.delete_password("pypi.example.com", "alice")
     assert cache().get("pypi.example.com", "alice") is None
+    from sesscred.refusals import contains, digest, take_retry
+
+    assert contains("pypi.example.com", "alice", digest(cache(), "s3cret"))
+    from sesscred.engine import Engine
+
+    original_get = Engine.get
+    retries = []
+
+    def get(engine, domain, user=None, *, retry=False, **kw):
+        retries.append((retry, kw["refused_from"]))
+        return original_get(engine, domain, user, retry=retry, **kw)
+
+    monkeypatch.setattr(Engine, "get", get)
+    assert backend.get_password("pypi.example.com", "alice") is None
+    # Where it came from goes with the retry, to offer the update (F3).
+    assert retries == [(True, ("prompt", None, None))]
+    assert not take_retry("keyring", "pypi.example.com", "alice")
     with pytest.raises(PasswordDeleteError):
         backend.delete_password("pypi.example.com", "alice")
+
+
+def test_git_and_keyring_signals_are_apart(isolated_env):
+    from sesscred.refusals import mark_retry, origin, take_retry
+
+    mark_retry("git", "d", "u", now=1000)
+    mark_retry("keyring", "d", "u", now=1000, origin=("vault", "NAS", "r"))
+    signal = take_retry("git", "d", "u", now=1001)
+    assert signal is not None and origin(signal) is None
+    assert take_retry("git", "d", "u", now=1001) is None
+    signal = take_retry("keyring", "d", "u", now=1001)
+    assert origin(signal) == ("vault", "NAS", "r")
 
 
 def test_backend_errors_are_keyring_errors(backend):
@@ -127,8 +156,11 @@ class FakeEngine:
     calls = []
     credential = ("alice", "pw")
 
-    def get(self, domain, user, retry=False):
+    cached = None  # what refuse() finds: an Entry, or None
+
+    def get(self, domain, user, retry=False, refused_from=None):
         FakeEngine.calls.append(("get", domain, user, retry))
+        FakeEngine.refused_from = refused_from
         from sesscred.engine import Credential, Result, Status
 
         if FakeEngine.credential is None:
@@ -138,11 +170,21 @@ class FakeEngine:
     def put(self, domain, user, password, works=False, known=False):
         FakeEngine.calls.append(("put", domain, user, password, works, known))
 
+    def refuse_given(self, domain, user, password):
+        FakeEngine.calls.append(("refuse", domain, user, password))
+        hit = FakeEngine.cached
+        if hit is None:
+            return None, False
+        if hit.password != password:
+            return None, True
+        return hit, False
+
 
 @pytest.fixture
 def fake_engine(isolated_env, monkeypatch):
     FakeEngine.calls = []
     FakeEngine.credential = ("alice", "pw")
+    FakeEngine.cached = None
     monkeypatch.setattr(gitcred, "_engine", FakeEngine)
     return FakeEngine
 
@@ -174,6 +216,65 @@ def test_erase_without_user_marks_any_user(fake_engine):
     answer("erase", "host=git.example.com\n\n")
     answer("get", "host=git.example.com\n\n")
     assert fake_engine.calls[-1] == ("get", "git.example.com", None, True)
+
+
+def test_get_without_user_after_erase_of_a_user(fake_engine):
+    # git may send erase with the user, then get with only the host.
+    answer("erase", "host=git.example.com\nusername=alice\n\n")
+    answer("get", "host=git.example.com\n\n")
+    # The retry is alice's, not whoever's password was cached last.
+    assert fake_engine.calls[-1] == ("get", "git.example.com", "alice", True)
+
+
+def test_a_retry_without_user_takes_one_users_signal(isolated_env):
+    from sesscred.refusals import mark_retry, signal_user, take_retry
+
+    mark_retry("keyring", "d", "alice", now=1000)
+    mark_retry("keyring", "d", "bob", now=1001)
+    signal = take_retry("keyring", "d", None, now=1002)
+    assert signal_user(signal, None) == "bob"
+    assert signal_user(take_retry("keyring", "d", "", now=1002), "") == "alice"
+    assert take_retry("keyring", "d", None, now=1002) is None
+    mark_retry("keyring", "d", "", now=1000)
+    assert (
+        signal_user(take_retry("keyring", "d", None, now=1002), None) is None
+    )
+    # One without a user goes with the user's taken after it.
+    mark_retry("keyring", "d", "", now=1000)
+    mark_retry("keyring", "d", "alice", now=1001)
+    signal = take_retry("keyring", "d", None, now=1002)
+    assert signal_user(signal, None) == "alice"
+    assert take_retry("keyring", "d", "bob", now=1002) is None
+
+
+def test_erase_of_the_cached_password_forgets_it_then(fake_engine):
+    from sesscred.cache import make_entry
+
+    FakeEngine.cached = make_entry("git.example.com", "alice", "pw",
+                                   "vault", "Git", ref="r")  # fmt: skip
+    answer("erase", "host=git.example.com\npassword=pw\n\n")
+    assert ("refuse", "git.example.com", None, "pw") in fake_engine.calls
+    answer("get", "host=git.example.com\n\n")
+    assert fake_engine.calls[-1] == ("get", "git.example.com", "alice", True)
+    assert FakeEngine.refused_from == ("vault", "Git", "r")
+    # Another password is cached since: the next get is no retry.
+    FakeEngine.cached = make_entry("git.example.com", "alice", "new", "git")
+    answer("erase", "host=git.example.com\nusername=alice\npassword=pw\n\n")
+    answer("get", "host=git.example.com\nusername=alice\n\n")
+    assert fake_engine.calls[-1] == ("get", "git.example.com", "alice", False)
+
+
+def test_erase_is_signalled_even_if_the_cache_fails(fake_engine):
+    def broken(self, domain, user, password):
+        raise OSError("no keyring")
+
+    FakeEngine.refuse_given = broken
+    try:
+        answer("erase", "host=git.example.com\nusername=a\npassword=p\n\n")
+    finally:
+        del FakeEngine.refuse_given
+    answer("get", "host=git.example.com\nusername=a\n\n")
+    assert fake_engine.calls[-1] == ("get", "git.example.com", "a", True)
 
 
 def test_erase_expires(fake_engine):

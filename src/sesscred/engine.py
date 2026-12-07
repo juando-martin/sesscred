@@ -6,10 +6,15 @@
 dialogs and the requester together and runs one query at a time:
 
 1. resolve the policy and identify the requester; stop at a deny;
-2. with ``retry``, forget the cached entry and ask the user;
-3. on a cache hit, decide for its user (perhaps ask) and return it;
-4. on a miss, under the session lock, ask each store in order, then
-   the user; confirm and cache as the policy says.
+2. with ``guess_retries`` (the command, the library), a request for
+   what the same caller got under 60 seconds ago asks the user whether
+   it was wrong; if so, it is a retry;
+3. with ``retry``, remember the cached password as refused, forget it
+   and ask the user;
+4. on a cache hit, decide for its user (perhaps ask) and return it;
+5. on a miss, under the session lock, ask each store in order (a
+   password refused earlier is skipped), then the user; confirm and
+   cache as the policy says.
 
 A refused confirmation ends the query: it never falls through to
 another store or to the password dialog. The public entry points are
@@ -19,16 +24,27 @@ the functions of :mod:`sesscred`; this class is internal.
 import dataclasses
 import enum
 import functools
+import hmac
+import json
 import time
 import logging
 import os
+import shutil
+import subprocess
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
 from . import prompt as prompts
+from . import ui as uis
 from . import recent
 from .cache import MAX_ALLOWED, make_entry, open_cache
-from .errors import BackendError, SesscredError, StoreUnavailable
+from .errors import (
+    BackendError,
+    SesscredError,
+    StoreLocked,
+    StoreNotRunning,
+    StoreUnavailable,
+)
 from .policy import Decision, decide
 from .process import (
     is_alive,
@@ -39,31 +55,30 @@ from .process import (
 )
 from .requester import Requester, matching
 from .runtime import FileLock, runtime_dir, store_state_dir
+from . import hardening, refusals
 from .config import ANY_WRITER
-from .prompt import CHOICE, EXTRA, MORE, NO, YES, Field
+from .prompt import CHOICE, EXTRA, NO, YES, Field
 from .stores import Conflict, StoreContext, capabilities
-from .values import check_domain, check_user, cut, display
-from .wording import short
+from .values import check_domain, check_user, cut, display, secret_word
+from .ui import Confirm, Details, Form, Type, YesNo
+from .ui.base import AFTER_SAVE, EXTRA as THIRD
+from .ui.lines import (  # noqa: F401 (here before 0.10)
+    MIN_DIALOG,
+    MORE_LABEL,
+    SAVE_LABEL,
+    SESSION_LABEL,
+)
+from .wording import subject
 
 log = logging.getLogger("sesscred")
 
 #: Title of every dialog.
 TITLE = "sesscred"
-#: The third button of confirmations (DESIGN §7.1).
-SESSION_LABEL = "Allow for this session"
-#: The fourth button, which shows the rest (DESIGN §7.2), and what takes
-#: its place there: it saves the request and asks again (§8.7).
-MORE_LABEL = "More…"
-SAVE_LABEL = "Save request"
-#: What is then said.
+#: What Save request says (DESIGN §8.7).
 SAVED = (
     "Saved, with its command lines, until you log out. To define a "
     "requester from it: sesscred requester define"
 )
-#: Fewest seconds left for which the second dialog is shown.
-MIN_DIALOG = 5
-#: Fewest seconds for the dialog after saving the request.
-AFTER_SAVE = 15
 #: Seconds added to the longest lock hold when waiting for the lock.
 LOCK_GRACE = 30
 #: Waits a store may make for its own user interface in one query
@@ -128,6 +143,10 @@ class Result:
         return self.status is Status.OK
 
 
+#: Seconds to wait for the lock of the hand-out records (held only to
+#: read and write a small file).
+HANDED_WAIT = 10
+
 _UNSET = object()
 #: What :meth:`Engine._offer_save` returns when nothing was written.
 _DECLINED, _FAILED = "declined", "failed"
@@ -188,6 +207,49 @@ def current_requester(config, start_pid):
     )
 
 
+#: How many times stores that could not be asked are tried again, at
+#: the user's choice, before the query fails without a typing dialog
+#: (the question's own timeout counts as "try again").
+STORE_ROUNDS = 3
+
+#: Seconds a store just started may take to be running.
+START_WAIT = 30
+
+#: Seconds to see whether its start command could run at all.
+START_SPAWN = 1
+
+#: The stores started (:meth:`Engine._start_store`) and still running,
+#: kept so that they are not reported as still running when collected;
+#: those that ended are reaped (waited for) at the next start.
+_STARTED = []
+
+#: What ``Engine._retry`` returns when the user cancels.
+CANCEL = object()
+
+
+def _refused_note(refused_in):
+    """Says which stores returned a password refused earlier."""
+    if len(refused_in) == 1:
+        return (
+            f"The password in {refused_in[0]} was refused earlier: it has "
+            "probably changed."
+        )
+    return (
+        f"The passwords in {', '.join(refused_in[:-1])} and "
+        f"{refused_in[-1]} were refused earlier: they have probably "
+        "changed."
+    )
+
+
+def _reason(error):
+    """Why a store could not be asked, as the user is told: a
+    StoreUnavailable's message, else only the error's type (its message
+    might hold secrets)."""
+    if isinstance(error, StoreUnavailable):
+        return cut(str(error), 160).rstrip(".")
+    return f"failed ({type(error).__name__})"
+
+
 class Engine:
     """Runs queries against one configuration and cache.
 
@@ -202,8 +264,11 @@ class Engine:
             the library (the default).
         cache: A :class:`~sesscred.cache.Cache` to use instead of
             opening the configured backend.
-        prompter: A :class:`~sesscred.prompt.Prompter`, or None for "no
-            dialog can be shown"; default: chosen from ``prompt.ui``.
+        ui: A :class:`~sesscred.ui.base.UI`, or None for "no dialog
+            can be shown"; default: chosen from ``prompt.ui``.
+        prompter: A :class:`~sesscred.prompt.Prompter`, used as the UI
+            (:func:`sesscred.ui.wrap`); or None as for ``ui``. Not with
+            ``ui``.
         requester: A :class:`~sesscred.requester.Requester` to use
             instead of reading ``/proc``.
         stores: Mapping of store name to class, instead of the
@@ -211,6 +276,10 @@ class Engine:
         asker: The :class:`Asker`, when the caller knows more than
             ``start_pid`` (the askpass helper); default ``start_pid``,
             not retrying.
+        guess_retries: Record what is handed out, and ask whether a
+            request from the same caller for the same credential within
+            60 seconds means the previous password was wrong (the
+            command and the library; DESIGN §9).
 
     An engine is not thread-safe; use one per query or per thread.
     """
@@ -223,21 +292,31 @@ class Engine:
         start_pid=None,
         cache=None,
         prompter=_UNSET,
+        ui=_UNSET,
         requester=None,
         stores=None,
         sources=None,
         asker=None,
+        guess_retries=False,
     ):
         self.config = config
         self.name = name or config.name
         self.start_pid = start_pid or os.getpid()
         self._cache = cache
+        if prompter is not _UNSET and ui is not _UNSET:
+            raise ValueError("give a ui or a prompter, not both")
         self._prompter = prompter
+        self._ui = ui
         self._requester = requester
         # sources is the old name (before 0.6)
         self._store_classes = sources if stores is None else stores
         self._stores = {}
+        # Store name to why its start command ended at once with an
+        # error (it was waited for anyway; said if it did not come).
+        self._start_ended = {}
         self._asker = asker
+        self.guess_retries = guess_retries
+        self._handout_entry = None
 
     # Collaborators -------------------------------------------------------
 
@@ -253,8 +332,23 @@ class Engine:
         return self._cache
 
     @property
+    def ui(self):
+        """The :class:`~sesscred.ui.base.UI`, chosen on first use; None
+        if none is usable. Unless one was given, it is made of
+        :attr:`prompter`."""
+        if self._ui is _UNSET:
+            self._ui = uis.wrap(
+                self.prompter, self.config.ui, self.config.details
+            )
+        return self._ui
+
+    @property
     def prompter(self):
-        """The dialog to use, chosen on first use; None if none is usable."""
+        """The :class:`~sesscred.prompt.Prompter` the UI is made of,
+        chosen on first use; None if none is usable, or if the UI given
+        is not made of one."""
+        if self._ui is not _UNSET:
+            return getattr(self._ui, "prompter", None)
         if self._prompter is _UNSET:
             self._prompter = prompts.select(self.config.ui)
             log.debug(
@@ -262,6 +356,11 @@ class Engine:
                 self._prompter.name if self._prompter else "none usable",
             )
         return self._prompter
+
+    def ask(self, question):
+        """Ask through the UI (:func:`sesscred.ui.ask`)."""
+        recent.purge(mode=self.config.remember_requests)
+        return uis.ask(self.ui, question)
 
     @property
     def requester(self):
@@ -330,10 +429,14 @@ class Engine:
 
         Another query may hold it while each of its stores waits for
         its own user interface (:data:`STORE_WAITS` times the store's
-        ``timeout`` setting, else the dialog timeout) and then through
-        :data:`LOCK_DIALOGS` dialogs, plus :data:`SAVE_DIALOGS` when
-        the configuration can offer to save. Its policy is unknown, so
-        every store the configuration names counts.
+        ``timeout`` setting, else the dialog timeout), again after each
+        of :data:`STORE_ROUNDS` rounds of questions (open it?, try it
+        again?) about a closed or locked store (and :data:`START_WAIT`
+        for one it starts), and then through :data:`LOCK_DIALOGS`
+        dialogs, plus
+        :data:`SAVE_DIALOGS` when the configuration can offer to save.
+        Its policy is unknown, so every store the configuration names
+        counts.
         """
         cfg = self.config
         names = set(cfg.defaults.get("stores", ()))
@@ -342,13 +445,18 @@ class Engine:
             names.update(block.settings.get("stores", ()))
             saving.update(block.settings.get("save", ()))
         names |= saving
-        dialogs = LOCK_DIALOGS + (SAVE_DIALOGS if saving else 0)
+        # A store closed or locked may be tried again STORE_ROUNDS times,
+        # each after a question, and started, if it has a command.
+        dialogs = LOCK_DIALOGS + 2 * STORE_ROUNDS  # open?, try again?
+        dialogs += SAVE_DIALOGS if saving else 0
         waits = 0
         for name in names:
             timeout = cfg.store_settings(name).get("timeout")
             if not isinstance(timeout, int) or timeout <= 0:
                 timeout = cfg.timeout
-            waits += STORE_WAITS * timeout
+            waits += STORE_WAITS * timeout * (1 + STORE_ROUNDS)
+            if cfg.store_start(name):
+                waits += (START_SPAWN + START_WAIT) * STORE_ROUNDS
         return waits + dialogs * cfg.timeout + AFTER_SAVE + LOCK_GRACE
 
     def lock(self):
@@ -373,47 +481,13 @@ class Engine:
 
     # Dialog requests ---------------------------------------------------------
 
-    def _request(self, message, details=(), user=None, domain=None,
-                 full=True, whole=False, **kw):  # fmt: skip
-        """Build a dialog request that, if ``full``, also shows the
-        processes asking."""
-        recent.purge(mode=self.config.remember_requests)
-        return prompts.Request(
-            title=TITLE,
-            message=message,
-            domain=domain,
-            user=user,
-            details=tuple(details)
-            + (tuple(self.requester.describe(whole)) if full else ()),
-            timeout=self.config.timeout,
-            **kw,
-        )
-
-    def _form_prompter(self):
-        """The dialog for a save form: yad, which can pre-fill fields,
-        when zenity was chosen and yad is configured and usable."""
-        prompter = self.prompter
-        if (
-            prompter is not None
-            and prompter.name == "zenity"
-            and "yad" in self.config.ui
-        ):
-            yad = prompts.prompter_classes()["yad"]
-            if yad.usable():
-                return yad()
-        return prompter
-
-    def _reasons(self, ruling):
-        """Lines saying why the permission is what it is."""
-        lines = [f"Permission: {ruling.decision.value} ({ruling.explain()})"]
-        if ruling.overridden:
-            names = ", ".join(d.name for d in ruling.overridden)
-            lines.append(f"It overrides: {names}")
-        return lines
+    def _details(self, whole=False, **kw):
+        """The :class:`~sesscred.ui.base.Details` of a question: ``kw``
+        and the processes asking."""
+        return Details(processes=tuple(self.requester.describe(whole)), **kw)
 
     def _confirm(self, domain, user, origin, ruling, session=False):
-        """Ask whether to release a credential, in a short dialog whose
-        "More…" shows the whole of it (DESIGN §7.2).
+        """Ask whether to release a credential (DESIGN §7.2).
 
         Args:
             ruling: Why it is asked.
@@ -425,8 +499,7 @@ class Engine:
             :data:`~sesscred.prompt.NO`, also when no dialog can be
             shown.
         """
-        prompter = self.prompter
-        if prompter is None:
+        if self.ui is None:
             log.warning("confirmation required but no dialog can be shown")
             return NO
         can_save = (
@@ -434,51 +507,34 @@ class Engine:
             and self.config.timeout >= AFTER_SAVE
             and recent.recordable(self.requester)
         )
-        what = f"the password for {cut(domain, 120)}"
-        if user:
-            what = f"the password of {cut(user, 60)} for {cut(domain, 120)}"
-        message = "\n".join(short(self.requester, what, ruling))
-        extra = SESSION_LABEL if session else None
-        deadline = time.monotonic() + self.config.timeout
-        full = (
-            self.config.details
-            or not prompter.has_more
-            or self.config.timeout < AFTER_SAVE  # no time for two
-        )
-        answer = MORE
-        if not full:
-            req = self._request(message, full=False)
-            answer = prompter.choose(req, extra, MORE_LABEL)
-        details = [f"From: {origin}", *self._reasons(ruling)]
-        saved, note, first = None, "", full
-        while answer == MORE:
-            left = deadline - time.monotonic()
-            if note:  # saved just now: ask again, whatever it takes
-                left = max(left, AFTER_SAVE)
-            if not first and left < MIN_DIALOG:
-                log.warning("no time left to show more: refused")
-                answer = NO
-                break
-            req = self._request(message, details, whole=True)
-            req = dataclasses.replace(req, timeout=max(1, round(left)))
-            first = False
-            answer = prompter.choose(
-                req, extra, SAVE_LABEL if can_save else None
-            )
-            if answer == MORE and not can_save:
-                answer = NO
-            elif answer == MORE:
-                can_save = False
-                saved, note = self._save_request(domain, user)
-                details = [note, *details]
-        if answer not in (YES, EXTRA) or (answer == EXTRA and not session):
-            answer = NO
+        saved = []
+
+        def save():
+            request, note = self._save_request(domain, user)
+            saved.append(request)
+            return note
+
+        answer = self.ask(Confirm(
+            title=TITLE,
+            timeout=self.config.timeout,
+            subject=subject(self.requester, user or "", domain, ruling),
+            details=self._details(
+                True,
+                origin=origin,
+                permission=ruling.decision.value,
+                reason=ruling.explain(),
+                overridden=tuple(d.name for d in ruling.overridden),
+            ),
+            sessions=session,
+            save=save if can_save else None,
+        ))  # fmt: skip
+        answer = {uis.ONCE: YES, uis.SESSION: EXTRA}.get(answer, NO)
         text = {YES: "allowed", EXTRA: "allowed for this session"}.get(
             answer, "refused"
         )
         log.debug("confirmation: %s", text)
-        if saved is not None:
-            recent.answer(saved, text)
+        if saved and saved[0] is not None:
+            recent.answer(saved[0], text)
         else:
             self._remember(domain, user, text)
         return answer
@@ -499,6 +555,9 @@ class Engine:
             )  # fmt: skip
         except SesscredError as e:
             return None, f"Not saved: {e}"
+        except Exception as e:  # shown in the dialog, which goes on
+            log.warning("request not saved: %s", type(e).__name__)
+            return None, f"Not saved: {type(e).__name__}"
 
     def _remember(self, domain, user, answer):
         """Record a request that showed a dialog (DESIGN §8.7)."""
@@ -548,7 +607,15 @@ class Engine:
 
     # Query -------------------------------------------------------------------
 
-    def get(self, domain, user=None, *, retry=False, interactive=True):
+    def get(
+        self,
+        domain,
+        user=None,
+        *,
+        retry=False,
+        interactive=True,
+        refused_from=None,
+    ):
         """Run the query flow for one credential.
 
         May read ``/proc``, the cache and the configured stores, and
@@ -557,10 +624,20 @@ class Engine:
         Args:
             domain: The domain (``str`` or UTF-8 ``bytes``).
             user: The user, or None.
-            retry: The previous credential was wrong: forget it, skip
-                the stores and ask the user.
+            retry: The previous credential was wrong: remember it as
+                refused, forget it, skip the stores and ask the user.
             interactive: False forbids asking the user to type it;
-                confirmations the policy requires are still asked.
+                confirmations the policy requires are still asked, and
+                so is whether the last password was wrong (a quick
+                repeat; "It was wrong" then fails the query). A store's
+                password refused earlier is then not handed out: the
+                result says why.
+            refused_from: With ``retry``, ``(source, entry, ref)`` of the
+                refused credential when its cache entry is already gone
+                (python-keyring's ``delete_password``, git's ``erase``):
+                the store item it came from is still offered for update.
+                A password cached since, not the refused one, is then
+                handed out instead: another program cached it.
 
         Returns:
             Result: Never raises for "no credential"; see
@@ -574,11 +651,15 @@ class Engine:
         domain = check_domain(domain)
         user = check_user(user)
         try:
-            return self._get(domain, user, retry, interactive)
+            self._handout_entry = None
+            result = self._get(domain, user, retry, interactive, refused_from)
+            if result.ok and self.guess_retries:
+                self._record_handed(result)
+            return result
         finally:
             self.close()
 
-    def _get(self, domain, user, retry, interactive):
+    def _get(self, domain, user, retry, interactive, refused_from=None):
         """:meth:`get` after argument checks."""
         res = self.config.resolve(domain, user)
         policy = res.policy
@@ -599,18 +680,84 @@ class Engine:
             return self._denied(ruling)
 
         cache = self.cache
+        guessed = None
+        # Asked also when nothing can be typed: "It was wrong" then makes
+        # the query fail, instead of handing out the wrong password again
+        # (a script retrying could lock the account).
+        if self.guess_retries and not retry:
+            try:
+                guessed = self._guess_retry(domain, user)
+            except (SesscredError, OSError) as e:
+                # Only a guess: the query goes on as if none was made.
+                log.warning(
+                    "could not check for a quick retry: %s", type(e).__name__
+                )
+            if guessed is not None:
+                retry = True
+                self._remember_refusal(
+                    domain, guessed["user"], mark=guessed["mark"]
+                )
+                refused_from = (
+                    guessed["origin"],
+                    guessed["entry"],
+                    guessed["ref"],
+                )
         self._settle()
         if retry:
-            old = cache.get(domain, user)
+            # The guessed retry is about the user it was given to.
+            whose = user if guessed is None else guessed["user"]
+            old = cache.get(domain, whose)
+        else:
+            old = None
+        if (
+            guessed is not None
+            and old is not None
+            and not self._is_mark(old.password, guessed["mark"])
+        ):
+            # Another query cached a new password meanwhile: that one
+            # was not refused.
+            log.info("the cached password changed since it was given")
+            retry = False
+        elif (
+            guessed is None
+            and refused_from is not None
+            and old is not None
+            and not self._was_refused(old.domain, old.user, old.password)
+        ):
+            # The refused entry was forgotten when it was refused: this
+            # one was cached since.
+            log.info("a password was cached since the refusal")
+            retry = False
+        if retry:
             if old is not None:
                 ruling = self._decide(policy, old.domain, old.user)
                 if ruling.decision is Decision.DENY:
                     return self._denied(ruling)
+                if guessed is None:
+                    self._remember_refusal(old.domain, old.user, old.password)
                 cache.remove(old.domain, old.user)
                 user = old.user
                 log.debug("retry: forgot the cached entry")
+            elif refused_from is not None:
+                # Forgotten already: where it came from, for F3.
+                if guessed is not None:
+                    user = guessed["user"]
+                if user is not None:
+                    source, entry, ref = refused_from
+                    old = make_entry(domain, user, "", source, entry, ref=ref)
+            note = None
+            if guessed is not None and not (interactive and policy.input):
+                word = secret_word(domain)
+                note = f"The {word} given last was marked wrong."
             with self.lock():
-                return self._ask_user(res, user, interactive, previous=old)
+                return self._ask_user(
+                    res,
+                    user,
+                    interactive,
+                    previous=old,
+                    note=note,
+                    retry=True,
+                )
 
         hit = cache.get(domain, user)
         if hit is None:
@@ -625,7 +772,7 @@ class Engine:
             hit = cache.get(domain, user)
             if hit is not None:
                 return self._release_cached(hit, res, locked=True)
-            result = self._from_stores(res, user)
+            result = self._from_stores(res, user, interactive)
             if result is not None:
                 return result
             return self._ask_user(res, user, interactive)
@@ -648,7 +795,7 @@ class Engine:
         if decision is Decision.ASK and fp is not None and fp in hit.allowed:
             log.debug("allowed for this session: not asking")
         elif decision is Decision.ASK:
-            if not locked and self.prompter is not None:
+            if not locked and self.ui is not None:
                 return None
             origin = "the session cache"
             if hit.entry:
@@ -676,69 +823,375 @@ class Engine:
             else:
                 with self.lock():
                     self._commit(hit)
+        self._handout_entry = hit
         return Result(
             Status.OK, Credential(hit.user, hit.password), source="cache"
         )
 
-    def _from_stores(self, res, user):
+    def _from_stores(self, res, user, interactive=True):
         """Ask the policy's stores in order; None if none had it.
 
         A store's failure is logged and the next one is asked; a
-        refused confirmation returns a DENIED result at once.
+        refused confirmation returns a DENIED result at once. If a
+        store could not be asked, the user chooses (:meth:`_retry`):
+        to start it or try it again, to type the password, with a note
+        saying which store and why, or to cancel (the result says why
+        when nothing can be typed). A store not running or locked is
+        not offered to save what is typed.
         """
         policy = res.policy
-        for name in policy.stores:
-            try:
-                src = self._open_store(name)
-                if "read" not in capabilities(type(src), src.settings):
-                    raise StoreUnavailable("this store cannot read")
-                found = src.find(res.domain, user, res.lookups.get(name))
-            except StoreUnavailable as e:
-                log.warning("%s: %s", name, e)
-                continue
-            except Exception as e:  # a broken plug-in must not stop us
-                # Not its message, which might contain secrets.
-                log.warning("%s failed: %s", name, type(e).__name__)
-                continue
-            if found is None:
-                log.debug("%s: nothing found", name)
-                continue
-            try:
-                if not isinstance(found.user, str):
-                    raise ValueError("not a string")
-                found_user = check_user(found.user)
-            except ValueError:
-                log.warning("%s returned an invalid user name", name)
-                continue
-            if not isinstance(found.password, str):
-                log.warning("%s returned an invalid password", name)
-                continue
-            log.debug("%s: found %s", name, found.entry or "an entry")
-            allowed = ()
-            ruling = self._decide(policy, res.domain, found_user)
-            if ruling.decision is Decision.DENY:
-                return self._denied(ruling)
-            if ruling.decision is Decision.ASK:
-                origin = name + (f": {found.entry}" if found.entry else "")
-                session = self._session_ok(policy)
-                answer = self._confirm(
-                    res.domain, found_user, origin, ruling, session
+        refused = None  # the first store's: the one offered for update
+        refused_in = []
+        names = list(policy.stores)
+        started = set()
+        held = set()  # not running or locked: may hold it, not saved in
+        start_errors = {}  # store: why its start command did not run
+        kept = {}  # passed over in an earlier round, not tried again
+        for round_ in range(STORE_ROUNDS + 1):
+            missed = {}  # stores that could not be asked: the error
+            for name in names:
+                try:
+                    src = self._open_store(name)
+                    if "read" not in capabilities(type(src), src.settings):
+                        raise StoreUnavailable("this store cannot read")
+                    found = self._find(src, name, res, user, name in started)
+                except StoreUnavailable as e:
+                    log.warning("%s: %s", name, e)
+                    missed[name] = e
+                    continue
+                except Exception as e:  # a broken plug-in must not stop us
+                    # Not its message, which might contain secrets.
+                    log.warning("%s failed: %s", name, type(e).__name__)
+                    missed[name] = e
+                    continue
+                if found is None:
+                    log.debug("%s: nothing found", name)
+                    continue
+                try:
+                    if not isinstance(found.user, str):
+                        raise ValueError("not a string")
+                    found_user = check_user(found.user)
+                except ValueError:
+                    log.warning("%s returned an invalid user name", name)
+                    continue
+                if not isinstance(found.password, str):
+                    log.warning("%s returned an invalid password", name)
+                    continue
+                ref = found.ref if isinstance(found.ref, str) else None
+                ruling = self._decide(policy, res.domain, found_user)
+                if ruling.decision is Decision.DENY:
+                    return self._denied(ruling)
+                if self._was_refused(res.domain, found_user, found.password):
+                    log.info("%s returned a password refused earlier", name)
+                    if refused is None:
+                        refused = make_entry(
+                            res.domain,
+                            found_user,
+                            found.password,
+                            name,
+                            found.entry,
+                            ref=ref,
+                        )
+                    refused_in.append(
+                        name + (f" ({found.entry})" if found.entry else "")
+                    )
+                    continue
+                log.debug("%s: found %s", name, found.entry or "an entry")
+                allowed = ()
+                if ruling.decision is Decision.ASK:
+                    origin = name + (f": {found.entry}" if found.entry else "")
+                    session = self._session_ok(policy)
+                    answer = self._confirm(
+                        res.domain, found_user, origin, ruling, session
+                    )
+                    if answer == NO:
+                        return Result(Status.DENIED, message="refused")
+                    if answer == EXTRA:
+                        allowed = (self.requester.fingerprint,)
+                self._handout_entry = make_entry(
+                    res.domain,
+                    found_user,
+                    found.password,
+                    name,
+                    found.entry,
+                    ref=ref,
                 )
-                if answer == NO:
-                    return Result(Status.DENIED, message="refused")
-                if answer == EXTRA:
-                    allowed = (self.requester.fingerprint,)
-            ref = found.ref if isinstance(found.ref, str) else None
-            self._put_entry(
-                res, found_user, found.password, name, found.entry, ref,
-                allowed=allowed,
+                self._put_entry(
+                    res, found_user, found.password, name, found.entry, ref,
+                    allowed=allowed,
+                )  # fmt: skip
+                return Result(
+                    Status.OK,
+                    Credential(found_user, found.password),
+                    source=name,
+                )
+            # A start command that ended with an error was waited for in
+            # case it handed over; the store did not come: that was why.
+            # Said, not offered again, and no longer waited for.
+            for n in list(started):
+                why = self._start_ended.pop(n, None)
+                if why and isinstance(missed.get(n), StoreNotRunning):
+                    start_errors[n] = why
+                    started.discard(n)
+            # Only a store closed or locked may do better if tried again.
+            waiting = [
+                n
+                for n, e in missed.items()
+                # One just started may fail otherwise while it starts,
+                # its unlock dialog already open.
+                if isinstance(e, StoreNotRunning)
+                or (isinstance(e, StoreLocked) and e.waited)
+                or n in started
+            ]
+            held.update(waiting)
+            held.update(n for n, e in missed.items()
+                        if isinstance(e, StoreLocked))  # fmt: skip
+            if not waiting:
+                break
+            unused = self._not_asked(missed, start_errors)
+            if not (interactive and policy.input) or self.ui is None:
+                break  # nothing to choose: said in the result
+            if round_ == STORE_ROUNDS:
+                # Never chose to type: keystrokes meant for a store's
+                # own dialog could land in a typing dialog.
+                unused = self._not_asked({**kept, **missed}, start_errors)
+                if refused is not None:
+                    unused = _refused_note(refused_in) + " " + unused
+                return Result(
+                    Status.NOT_FOUND,
+                    message=f"not found. {unused} Not typed: you did "
+                    "not choose to.",
+                )
+            chosen = self._retry(res, user, missed, unused, start_errors,
+                                 started)  # fmt: skip
+            if chosen is CANCEL:
+                return Result(Status.CANCELLED, message="cancelled")
+            if chosen is None:
+                break  # type it
+            started |= chosen
+            names = [n for n in policy.stores if n in waiting]
+            # The others stay passed over: said in the typing dialog.
+            for n in missed:
+                if n not in waiting:
+                    kept[n] = missed[n]
+        # Said in the typing dialog, or in the result when it cannot be
+        # typed: else nothing shows why the store was passed over.
+        missed = {**kept, **missed}
+        # Not saved in: those still not running or locked at the end (one
+        # that recovered after "Try again" may be updated or saved in).
+        still = tuple(n for n in held if n in missed)
+        unused = None
+        if missed:
+            unused = self._not_asked(missed, start_errors)
+        if refused is not None:
+            note = _refused_note(refused_in)
+            if unused:
+                note += " " + unused
+            return self._ask_user(
+                res, refused.user, interactive, previous=refused, note=note,
+                unreachable=still,
             )  # fmt: skip
-            return Result(
-                Status.OK, Credential(found_user, found.password), source=name
-            )
+        if unused:
+            return self._ask_user(res, user, interactive, note=unused,
+                                  unreachable=still)  # fmt: skip
         return None
 
-    def _ask_user(self, res, user, interactive, previous=None):
+    def _not_asked(self, missed, start_errors=None):
+        """Say why stores were passed over: "Not asked: NAME: why", the
+        store named as in the Open question; a reason that already
+        names it ("KeePassXC is not running") is said alone. Then why
+        a ``start`` command did not start its store, if it did not."""
+        parts = []
+        for n, e in missed.items():
+            title, why = self.config.store_title(n), _reason(e)
+            # Only a store of the type's own name, its title followed by
+            # a non-word character ("KeePassXC is", "KeePassXC:"); a
+            # name the user gave is always said.
+            rest = why[len(title) : len(title) + 1]
+            named = (self.config.store_type(n) == n and why.startswith(title)
+                     and not (rest.isalnum() or rest == "_"))  # fmt: skip
+            parts.append(why if named else f"{display(title, 60)}: {why}")
+        note = "Not asked: " + "; ".join(parts) + "."
+        for n, why in (start_errors or {}).items():
+            title = display(self.config.store_title(n), 60)
+            note += f" Could not start {title}: {why}."
+        return note
+
+    def _retry(self, res, user, missed, unused, start_errors, started=()):
+        """Ask what to do about stores that could not be asked: first,
+        if some are not running and have a ``start`` command, whether to
+        open them ("Not now" is the default: only a click runs it); then
+        whether to try them again (the default: Enter, and Escape or
+        closing it except with kdialog), type it, or cancel; no answer
+        (the timeout) cancels. Enter never opens a typing dialog, which
+        could take the rest of a master password typed into a store's
+        unlock dialog. Nor does it cancel, except with kdialog where Qt
+        uses GNOME's button order (GNOME, XFCE, MATE): Enter presses
+        the first button, Cancel there.
+
+        Args:
+            start_errors: Store name to why its ``start`` command did
+                not run; said, and not offered again. Updated.
+            started: The stores started in an earlier round: their
+                unlock dialog may be open.
+
+        Returns:
+            set: The stores started, possibly none: try again. None:
+            type it. :data:`CANCEL`: the user clicked Cancel.
+        """
+        startable = [
+            n for n, e in missed.items()
+            if isinstance(e, StoreNotRunning) and self.config.store_start(n)
+            and n not in start_errors
+        ]  # fmt: skip
+        word = secret_word(res.domain)
+        whose = f" of {display(user, 60)}" if user else ""
+        locked = any(
+            (isinstance(e, StoreLocked) and e.waited) or n in started
+            for n, e in missed.items()
+        )
+        message = (
+            f"No store gave the {word}{whose} for "
+            f"{display(res.domain, 120)}. {unused}"
+        )
+        title = self.config.store_title  # start_errors: said in unused
+        if locked:
+            message += " If an unlock dialog is open, finish there first."
+        if startable:
+            # Its own question: a program is run only on a click, never
+            # by default, Enter or the timeout.
+            names = ", ".join(display(title(n), 60) for n in startable)
+            log.info("stores not running; asking whether to open them")
+            if self.ask(YesNo(
+                title=TITLE,
+                timeout=self.config.timeout,
+                details=self._details(),
+                message=f"{message} Open {names}?",
+                accept=f"Open {names}",
+                reject="Not now",
+            )):  # fmt: skip
+                started = set()
+                for name in startable:
+                    why = self._start_store(name)
+                    if why is None:
+                        started.add(name)
+                    else:
+                        start_errors[name] = why
+                        message += (
+                            f" Could not start {display(title(name), 60)}:"
+                            f" {why}."
+                        )
+                if started:
+                    return started
+                # None ran: on to the next question now.
+        log.info("stores not asked; asking: try again, type it or cancel")
+        answer = self.ask(YesNo(
+            title=TITLE,
+            timeout=self.config.timeout,
+            details=self._details(),
+            message=f"{message} Try again, or type it?",
+            accept="Type it",
+            reject="Try again",
+            extra="Cancel",
+            extra_safe=True,
+        ))  # fmt: skip
+        if answer is True:
+            return None
+        if answer is None or answer == THIRD:
+            # Cancel, or no answer (a timeout, a failed dialog, Ctrl-C):
+            # not trying again for nobody, each time waiting for the
+            # store and maybe showing its unlock dialog again.
+            return CANCEL
+        # Enter, Escape or closing it (with kdialog these two give
+        # Cancel, and so may Enter, see above): a stray Enter meant for
+        # a store's unlock dialog should not cancel the query.
+        return set()
+
+    def _start_store(self, name):
+        """Run the store's ``start`` command in its own session, without
+        waiting for it (it keeps running after this process ends).
+
+        Returns:
+            None if it was started, else why not. A command that ended,
+            even with an error, counts as started (a launcher may hand
+            over to a running store): the error is said by ``_retry``
+            if the store does not come.
+        """
+        self._start_ended.pop(name, None)
+        command = list(self.config.store_start(name))
+        log.info("%s: starting it: %s", name, command[0])
+        if shutil.which(command[0]) is None:
+            why = f"no program {cut(command[0], 80)}"
+            log.warning("%s: could not start it: %s", name, why)
+            return why
+        # As if started by the user: not sesscred's umask, core limit,
+        # signals or coerced locale (as sesscred run). Set by a shell
+        # that then becomes the store (exec): Python code between fork
+        # and exec is unsafe with threads, and a command started with
+        # "&" by a shell has SIGINT and SIGQUIT ignored.
+        env, umask, core = hardening.for_child()
+        script = (
+            '[ -n "$1" ] && umask "$1"; '
+            '[ -n "$2" ] && ulimit -S -c "$2" 2>/dev/null; '
+            'shift 2; exec "$@"'
+        )
+        try:
+            store = subprocess.Popen(
+                ["/bin/sh", "-c", script, "sh", umask or "", core or "",
+                 *command],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+                env=env,
+            )  # fmt: skip
+        except OSError as e:
+            log.warning("%s: could not start it: %s", name, e)
+            return type(e).__name__
+        # Reap the stores that ended: a Popen kept here is never reaped
+        # by later Popen calls, and would stay a zombie.
+        _STARTED[:] = [p for p in _STARTED if p.poll() is None]
+        _STARTED.append(store)
+        try:
+            status = store.wait(timeout=START_SPAWN)
+        except subprocess.TimeoutExpired:
+            return None  # running
+        if status in (126, 127):  # the shell could not run it
+            why = f"{cut(command[0], 80)} could not run"
+        elif status < 0:
+            why = f"{cut(command[0], 80)} was killed (signal {-status})"
+        else:
+            # A launcher that ended, even with an error: some hand over
+            # to a running store and exit non-zero. Waited for anyway,
+            # and said if the store does not come (_retry).
+            if status:
+                log.warning("%s: %s exited with status %d; waiting for "
+                            "the store anyway", name, command[0],
+                            status)  # fmt: skip
+                self._start_ended[name] = (
+                    f"{cut(command[0], 80)} failed (exit status {status})"
+                )
+            return None
+        log.warning("%s: could not start it: %s", name, why)
+        return why
+
+    def _find(self, src, name, res, user, started):
+        """``src.find()``; for a store just started, again while it is
+        not running yet, for up to :data:`START_WAIT` seconds."""
+        deadline = time.monotonic() + START_WAIT
+        while True:
+            try:
+                return src.find(res.domain, user, res.lookups.get(name))
+            except StoreNotRunning:
+                if not started or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.5)
+
+    def _ask_user(
+        self, res, user, interactive, previous=None, note=None, retry=False,
+        unreachable=(),
+    ):  # fmt: skip
         """Ask the user to type the credential, if allowed; then offer
         to store it (:meth:`_offer_write`).
 
@@ -748,38 +1201,42 @@ class Engine:
 
         Args:
             previous: The cache entry a retry forgot, or None.
+            note: Why it is asked, shown in the dialog; when it cannot be
+                asked, said in the result (a store's password refused
+                earlier is not handed out instead: it could lock the
+                account).
+            retry: The previous credential was wrong (the dialog says so).
+            unreachable: Stores not running or locked (or just
+                started): not offered to save in (it would fail, and
+                they likely hold it).
         """
+        why = f" {note}" if note else ""
         if not res.policy.input:
             return Result(
-                Status.NOT_FOUND, message="not found; typing it is disabled"
+                Status.NOT_FOUND,
+                message="not found; typing it is disabled." + why,
             )
         if not interactive:
-            return Result(Status.NOT_FOUND, message="not found")
-        prompter = self.prompter
-        if prompter is None:
+            return Result(Status.NOT_FOUND, message="not found." + why)
+        if self.ui is None:
             return Result(
-                Status.NOT_FOUND, message="not found and no dialog available"
+                Status.NOT_FOUND,
+                message="not found and no dialog available." + why,
             )
-        if user is None:
-            what = f"a user and password for {cut(res.domain, 120)}"
-        elif user:
-            what = f"the password of {cut(user, 60)} for "
-            what += cut(res.domain, 120)
-        else:
-            what = f"the password for {cut(res.domain, 120)}"
         before = self._decide(res.policy, res.domain, user)
         offer = Decision.ASK in before.possible and self._session_ok(
             res.policy
         )
-        answer = prompter.ask_credentials(
-            self._request(
-                "\n".join(short(self.requester, what, before)),
-                user=user,
-                domain=res.domain,
-                full=self.config.details,
-                offer_session=offer,
-            )
-        )
+        notes = (note,) if note else ()
+        answer = self.ask(Type(
+            title=TITLE,
+            timeout=self.config.timeout,
+            subject=subject(self.requester, user, res.domain, before),
+            details=self._details(notes=notes),
+            user=user,
+            sessions=offer,
+            retry=retry,
+        ))  # fmt: skip
 
         def remember(how):
             # The user as requested: what was typed could be a slip.
@@ -798,6 +1255,7 @@ class Engine:
             remember("denied")
             return self._denied(ruling)
         remember("typed")
+        self._forget_refusal(res.domain, typed_user, answer.password)
         allowed = ()
         if (
             ruling.decision is Decision.ASK
@@ -806,13 +1264,264 @@ class Engine:
         ):
             allowed = (self.requester.fingerprint,)
         source, entry, ref, pending = self._offer_write(
-            res, typed_user, answer.password, previous
+            res, typed_user, answer.password, previous, skip=unreachable
+        )
+        self._handout_entry = make_entry(
+            res.domain, typed_user, answer.password, source, entry, ref=ref
         )
         self._put_entry(res, typed_user, answer.password, source, entry, ref,
                         pending, allowed)  # fmt: skip
         return Result(
             Status.OK, Credential(typed_user, answer.password), source="prompt"
         )
+
+    def _remember_refusal(self, domain, user, password=None, mark=None):
+        """Record a refused password without writing the password."""
+        try:
+            mark = mark or refusals.digest(self.cache, password)
+            refusals.remember(domain, user, mark)
+        except Exception as e:  # bookkeeping must not fail the query
+            log.warning(
+                "could not remember a refused password: %s", type(e).__name__
+            )
+
+    def _was_refused(self, domain, user, password):
+        """Whether ``password`` was refused earlier for this credential;
+        False if that cannot be known (the cache has no key)."""
+        try:
+            if not refusals.any_for(domain, user):
+                return False  # no key made just to check
+            mark = refusals.digest(self.cache, password)
+            return refusals.contains(domain, user, mark)
+        except Exception as e:  # the store's password is still good
+            log.warning(
+                "could not check for refused passwords: %s", type(e).__name__
+            )
+            return False
+
+    def _is_mark(self, password, mark):
+        """Whether ``mark`` is the keyed digest of ``password``; True if
+        that cannot be known."""
+        try:
+            return hmac.compare_digest(
+                refusals.digest(self.cache, password), mark
+            )
+        except Exception as e:
+            log.warning("could not compare passwords: %s", type(e).__name__)
+            return True
+
+    def _forget_refusal(self, domain, user, password):
+        """The user typed ``password`` again: it is not refused any
+        more (a mistaken "It was wrong", a server that failed once)."""
+        try:
+            if refusals.any_for(domain, user):
+                refusals.forget(
+                    domain, user, refusals.digest(self.cache, password)
+                )
+        except Exception as e:
+            log.warning(
+                "could not forget a refused password: %s", type(e).__name__
+            )
+
+    @staticmethod
+    def _handed_lock():
+        """The lock of :file:`handed.json`: held only to read and write
+        it, never during a dialog."""
+        return FileLock(
+            runtime_dir() / "handed.lock", HANDED_WAIT, "hand-out lock"
+        )
+
+    def _record_handed(self, result):
+        """Record a successful hand-out without storing its password."""
+        entry = self._handout_entry
+        asker = self.asker
+        if entry is None or asker is None:
+            return
+        try:
+            mark = refusals.digest(self.cache, result.credential.password)
+            now = time.time()
+            record = {
+                "domain": entry.domain,
+                "user": entry.user,
+                "pid": asker.pid,
+                "start": asker.start,
+                "at": now,
+                "origin": entry.source,
+                "entry": entry.entry,
+                "ref": entry.ref,
+                "mark": mark,
+                "right": False,
+            }
+            with self._handed_lock():
+                records = self._read_handed(now)
+                prior = next(
+                    (
+                        r
+                        for r in records
+                        if r["domain"] == entry.domain
+                        and r["user"] == entry.user
+                        and r["pid"] == asker.pid
+                        and r["start"] == asker.start
+                        and r["right"]
+                    ),
+                    None,
+                )
+                records = [
+                    r
+                    for r in records
+                    if (r["domain"], r["user"], r["pid"], r["start"])
+                    != (entry.domain, entry.user, asker.pid, asker.start)
+                ]
+                if prior is not None:
+                    record["right"] = True
+                records.append(record)
+                self._write_handed(records)
+        except Exception as e:  # the credential is found: hand it out
+            log.warning(
+                "could not record the credential hand-out: %s",
+                type(e).__name__,
+            )
+
+    @staticmethod
+    def _handed_path():
+        return runtime_dir() / "handed.json"
+
+    def _read_handed(self, now):
+        """Read and purge hand-outs under the session lock."""
+        from .runtime import read_private, write_private
+
+        try:
+            raw = read_private(self._handed_path())
+            values = json.loads(raw) if raw else []
+        except (ValueError, OSError):
+            return []
+        if not isinstance(values, list):
+            return []
+        records = []
+        for item in values:
+            if not isinstance(item, dict):
+                continue
+            if (
+                not isinstance(item.get("domain"), str)
+                or not isinstance(item.get("user"), str)
+                or type(item.get("pid")) is not int
+                or type(item.get("start")) is not int
+                or not isinstance(item.get("at"), (int, float))
+                or not isinstance(item.get("origin"), str)
+                or item.get("entry") is not None
+                and not isinstance(item.get("entry"), str)
+                or item.get("ref") is not None
+                and not isinstance(item.get("ref"), str)
+                or not isinstance(item.get("mark"), str)
+                or len(item["mark"]) != 64
+                or type(item.get("right")) is not bool
+            ):
+                continue
+            if not is_alive(item["pid"], item["start"]):
+                continue
+            age = now - item["at"]
+            if age < 0 or age > 60:
+                if not item["right"]:
+                    continue
+            records.append(item)
+        if records != values:
+            write_private(self._handed_path(), json.dumps(records).encode())
+        return records
+
+    def _write_handed(self, records):
+        from .runtime import write_private
+
+        write_private(self._handed_path(), json.dumps(records).encode())
+
+    def _guess_retry(self, domain, user):
+        """Ask whether a recent hand-out to this asker was refused."""
+        asker = self.asker
+        if asker is None:
+            return None
+        now = time.time()
+        with self._handed_lock():
+            records = self._read_handed(now)
+        resolved_user = user
+        if resolved_user is None and records:
+            cached = self.cache.get(domain)
+            if cached is not None:
+                resolved_user = cached.user
+        matching = [
+            r
+            for r in records
+            if r["domain"] == domain
+            and r["pid"] == asker.pid
+            and r["start"] == asker.start
+            and not r["right"]
+            and (r["user"] == resolved_user or resolved_user is None)
+        ]
+        if resolved_user is None and len(matching) != 1:
+            matching = []
+        if not matching:
+            return None
+        candidate = matching[-1]
+        if self.ui is None:
+            log.warning(
+                "asked again within 60 seconds; the password may be wrong"
+            )
+            return None
+        who = subject(
+            self.requester,
+            candidate["user"],
+            domain,
+            self._decide(
+                self.config.resolve(domain, candidate["user"]).policy,
+                domain,
+                candidate["user"],
+            ),
+        ).who
+        if candidate["origin"] == "prompt":
+            message = (
+                f"{display(who, 80)} asked again for the password of "
+                f"{display(candidate['user'], 60)} for {display(domain, 120)} "
+                "less than a minute after getting it. It is a password you "
+                "typed: if it was refused, it may have been mistyped."
+            )
+        else:
+            where = display(candidate["origin"], 60)
+            if candidate["entry"]:
+                where += f" ({display(candidate['entry'], 80)})"
+            message = (
+                f"{display(who, 80)} asked again for the password of "
+                f"{display(candidate['user'], 60)} for {display(domain, 120)} "
+                f"less than a minute after getting it from {where}. If it "
+                "was refused, the password has probably changed."
+            )
+        question = YesNo(
+            title=TITLE,
+            timeout=self.config.timeout,
+            details=self._details(),
+            message=message,
+            accept="It was wrong",
+            reject="It was right",
+        )
+        with self.lock():  # one sesscred dialog at a time
+            wrong = self.ask(question)
+        try:
+            self._answered(candidate, wrong)
+        except Exception as e:  # the answer counts all the same
+            log.warning("could not record the answer: %s", type(e).__name__)
+        return candidate if wrong else None
+
+    def _answered(self, candidate, wrong):
+        """Record the answer about a hand-out in :file:`handed.json`."""
+        key = ("domain", "user", "pid", "start")
+        with self._handed_lock():
+            current = self._read_handed(time.time())
+            for record in current:
+                if all(record[k] == candidate[k] for k in key):
+                    record["right"] = not wrong
+                    break
+            else:
+                if not wrong:
+                    # Purged while the user answered: still right.
+                    current.append(dict(candidate, right=True))
+            self._write_handed(current)
 
     # Writing to stores (DESIGN §7a) ------------------------------------
 
@@ -844,7 +1553,7 @@ class Engine:
         return None
 
     def _offer_write(self, res, user, password, previous, works=False,
-                     given=False):  # fmt: skip
+                     given=False, skip=()):  # fmt: skip
         """Offer to store a credential the user just typed.
 
         After a retry whose forgotten entry came from a ``save`` store
@@ -857,6 +1566,8 @@ class Engine:
             works: The credential is known to work (git's ``store``):
                 save at once, no "when it works".
             given: It was given by a program (:meth:`put`), not typed.
+            skip: Stores not to offer: not running or locked (or just
+                started) in this query, so likely holding it.
 
         Returns:
             tuple: (source, entry, ref, pending) for the cache entry:
@@ -864,19 +1575,26 @@ class Engine:
             PENDING)`` with the pending save, if any.
         """
         policy = res.policy
-        if self.prompter is None:
+        if self.ui is None:
             return _TYPED
         if (
             previous is not None
             and previous.ref
             and previous.source in policy.save
+            and previous.source not in skip
             and previous.user == user
         ):
             writer = self._writer(previous.source)
             if writer is not None:
                 return self._offer_update(res, user, password, previous,
                                           writer)  # fmt: skip
-        picked = self._choose(res, user, self._targets(policy.save))
+        targets = self._targets(policy.save)
+        left = [n for n in targets if n in skip]
+        if left:
+            log.debug("not offered to save in (not running or locked): %s",
+                      ", ".join(left))  # fmt: skip
+        targets = [n for n in targets if n not in skip]
+        picked = self._choose(res, user, targets)
         if picked is None:
             return _TYPED
         written = self._offer_save(res, user, password, *picked,
@@ -909,16 +1627,19 @@ class Engine:
             return usable[0] if usable else None
         choices = tuple(name for name, _ in usable)
         what = "cached" if cached else "you just typed"
-        req = self._request(
-            f"Save the password {what} for {display(user, 60) or '(no user)'}"
-            f" on {display(res.domain, 120)}? Choose where.",
-            accept="Next",
-            reject="Don't save",
-        )
-        prompter = self._form_prompter()
         field = Field("to", "Save to", choices[0], kind=CHOICE,
                       choices=choices, required=True, strict=True)  # fmt: skip
-        values = prompter.ask_form(req, [field]) if prompter else None
+        values = self.ask(Form(
+            title=TITLE,
+            timeout=self.config.timeout,
+            details=self._details(),
+            message=f"Save the password {what} for "
+            f"{display(user, 60) or '(no user)'} on "
+            f"{display(res.domain, 120)}? Choose where.",
+            fields=(field,),
+            accept="Next",
+            reject="Don't save",
+        ))  # fmt: skip
         if values is None:
             log.debug("save: no destination chosen")
             return None
@@ -928,14 +1649,18 @@ class Engine:
         """Ask whether to update the item a wrong password came from."""
         name = previous.source
         where = name + (f" ({previous.entry})" if previous.entry else "")
-        req = self._request(
-            f"Update the password of {display(user, 60)} for "
+        yes = self.ask(YesNo(
+            title=TITLE,
+            timeout=self.config.timeout,
+            details=self._details(notes=(
+                "The password you just typed replaces the stored one.",
+            )),
+            message=f"Update the password of {display(user, 60)} for "
             f"{display(res.domain, 120)} in {display(where, 120)}?",
-            ["The password you just typed replaces the stored one."],
             accept="Update",
             reject="Keep",
-        )
-        if not self.prompter.confirm(req):
+        ))  # fmt: skip
+        if not yes:
             log.debug("%s: update declined", name)
             return _TYPED
         saved = self._write(
@@ -985,14 +1710,17 @@ class Engine:
                                 choices=(WHEN_WORKS, WHEN_NOW)))  # fmt: skip
         what = ("cached" if cached else "just given to sesscred" if given
                 else "you just typed")  # fmt: skip
-        req = self._request(
-            f"Save the password {what} for {display(user, 60) or '(no user)'}"
-            f" on {display(res.domain, 120)} in {display(name, 60)}?",
+        values = self.ask(Form(
+            title=TITLE,
+            timeout=self.config.timeout,
+            details=self._details(),
+            message=f"Save the password {what} for "
+            f"{display(user, 60) or '(no user)'} on "
+            f"{display(res.domain, 120)} in {display(name, 60)}?",
+            fields=tuple(fields),
             accept="Save",
             reject="Don't save",
-        )
-        prompter = self._form_prompter()
-        values = prompter.ask_form(req, fields) if prompter else None
+        ))  # fmt: skip
         if values is None:
             log.debug("%s: not saved (declined)", name)
             return _DECLINED
@@ -1117,7 +1845,7 @@ class Engine:
                 return Result(
                     Status.NOT_FOUND, message="no store can save credentials"
                 )
-            if self.prompter is None:
+            if self.ui is None:
                 return Result(
                     Status.CANCELLED, message="no dialog can be shown"
                 )
@@ -1319,6 +2047,50 @@ class Engine:
             return self.cache.clear()
         domain = check_domain(domain)
         return self.cache.remove(domain, check_user(user))
+
+    def refuse(self, domain, user, password=None):
+        """Remember and forget a cached credential a caller says failed.
+
+        Args:
+            password: The password that failed, if the caller says it:
+                a cached one that differs is left alone.
+
+        Returns:
+            The cached :class:`~sesscred.cache.Entry` whose refusal was
+            recorded, or None if nothing (or, with ``password``, another
+            password) was cached. It is forgotten unless another query
+            cached a new password meanwhile, which is kept.
+        """
+        domain = check_domain(domain)
+        user = check_user(user) if user is not None else None
+        # Like forget(): no session lock, which a dialog may hold.
+        hit = self.cache.get(domain, user)
+        if hit is None or (password is not None and hit.password != password):
+            return None
+        self._remember_refusal(hit.domain, hit.user, hit.password)
+        # Not a password another query cached since (no lock here).
+        again = self.cache.get(hit.domain, hit.user)
+        if again is not None and again.password == hit.password:
+            self.cache.remove(hit.domain, hit.user)
+        return hit
+
+    def refuse_given(self, domain, user, password):
+        """:meth:`refuse` for a caller that says which password failed
+        (git's ``erase``).
+
+        Returns:
+            ``(entry, kept)``: the entry :meth:`refuse` returns, and
+            whether another password is cached for it instead (left
+            alone: it was cached after the refused one was given).
+        """
+        domain = check_domain(domain)
+        user = check_user(user) if user is not None else None
+        hit = self.cache.get(domain, user)
+        if hit is None:
+            return None, False
+        if hit.password != password:
+            return None, True
+        return self.refuse(domain, hit.user, password), False
 
     def entries(self):
         """Return the cached entries (no passwords), sorted."""

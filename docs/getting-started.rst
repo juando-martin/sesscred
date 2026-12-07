@@ -52,6 +52,12 @@ Other everyday commands::
    sesscred forget example.com       # forget it
    sesscred get example.com --retry  # it was wrong: ask again
 
+For ``sesscred get`` and the library, sesscred also notices when the
+same process asks again for the same domain and user within 60 seconds.
+It asks whether the last password was wrong, defaulting to **It was
+right**. Askpass, git and python-keyring use their own failure signals
+instead.
+
 sudo and ssh
 ------------
 

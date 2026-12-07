@@ -83,10 +83,56 @@ def test_locked_database_is_unlocked(server):
     assert find(server, "nas.home").password == "nas-pw"
 
 
+def test_a_socket_set_by_hand_that_is_missing(tmp_path):
+    from sesscred.errors import StoreNotRunning
+
+    def error(path):
+        ctx = StoreContext(timeout=5, state_dir=state_dir,
+                           runtime_dir=runtime_dir)  # fmt: skip
+        src = KeePassXCStore({"socket": str(path), "unlock": True,
+                              "timeout": 5}, ctx)  # fmt: skip
+        with pytest.raises(StoreUnavailable) as caught:
+            src.find("nas.home", None, None)
+        return caught.value
+
+    from sesscred.stores.kpxc import SOCKET_NAME
+
+    # KeePassXC's name, its directory there: removed when it quit.
+    closed = error(tmp_path / SOCKET_NAME)
+    assert isinstance(closed, StoreNotRunning)
+    assert str(closed) == "KeePassXC is not running"
+    assert isinstance(error(tmp_path / "kpxc_server"), StoreNotRunning)
+    # No such directory, or another name: more likely a wrong setting.
+    wrong = (tmp_path / "typo" / SOCKET_NAME, tmp_path / "BrowserSevrer")
+    assert not any(isinstance(error(p), StoreNotRunning) for p in wrong)
+
+
+def test_a_socket_nobody_listens_on_is_not_running(tmp_path):
+    import socket
+
+    from sesscred.errors import StoreNotRunning
+
+    path = tmp_path / "kpxc_server"
+    left = socket.socket(socket.AF_UNIX)
+    left.bind(str(path))  # bound, never listening: connect is refused
+    try:
+        ctx = StoreContext(timeout=5, state_dir=state_dir,
+                           runtime_dir=runtime_dir)  # fmt: skip
+        src = KeePassXCStore({"socket": str(path)}, ctx)
+        with pytest.raises(StoreNotRunning) as caught:
+            src.find("nas.home", None, None)
+    finally:
+        left.close()
+    assert str(caught.value) == "KeePassXC is not running"
+
+
 def test_locked_without_unlock(server):
     server.locked = True
-    with pytest.raises(StoreUnavailable, match="locked"):
+    from sesscred.errors import StoreLocked
+
+    with pytest.raises(StoreLocked, match="locked") as caught:
         find(server, "nas.home", unlock=False)
+    assert caught.value.waited is False  # no unlock dialog asked for
 
 
 def test_stays_locked(server):
@@ -94,6 +140,25 @@ def test_stays_locked(server):
     server.unlock_delay = 30
     with pytest.raises(StoreUnavailable, match="stayed locked"):
         find(server, "nas.home", timeout=1)
+
+
+def test_unlock_wait_is_shorter_than_the_timeout(server):
+    import time
+
+    server.locked = True
+    server.unlock_delay = 30
+    start = time.monotonic()
+    with pytest.raises(StoreUnavailable, match="locked for 1 second$"):
+        find(server, "nas.home", unlock_wait=1)
+    assert time.monotonic() - start < 4  # not the 5-second timeout
+
+
+def test_a_timeout_set_is_the_unlock_wait_without_one(server):
+    # As before unlock_wait: a timeout set for the store bounded it.
+    server.locked = True
+    server.unlock_delay = 30
+    with pytest.raises(StoreUnavailable, match="locked for 2 seconds$"):
+        find(server, "nas.home", timeout=2, unlock_wait=None)
 
 
 def test_fragmented_replies_and_signals(server):

@@ -22,7 +22,7 @@ Importing the package has no side effects beyond defining names.
 
 import logging
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 from .cache import EntryInfo  # noqa: E402
 from .engine import Credential  # noqa: E402
@@ -63,7 +63,12 @@ def _engine(config, name, start_pid=None):
     cfg = load(config)
     if name is not None:
         check_cache_name(name)
-    return Engine(cfg, name=name, start_pid=start_pid or os.getpid())
+    return Engine(
+        cfg,
+        name=name,
+        start_pid=start_pid or os.getpid(),
+        guess_retries=True,
+    )
 
 
 def get_credentials(
@@ -81,10 +86,17 @@ def get_credentials(
         user: The user, or None to let the configuration, the store or
             the user choose.
         retry: The credential returned last time was wrong: forget it,
-            skip the stores and ask the user to type it.
+            skip the stores and ask the user to type it. Without it, a
+            second request for the same credential within 60 seconds
+            asks the user whether the last one was wrong; if it was and
+            nothing can be typed (``interactive`` False, or typing
+            disabled), None is returned instead of it. A
+            password refused once is not taken from a store again this
+            session, until the cache is cleared.
         interactive: False never asks the user to type it. Confirmations
-            the configuration requires are still asked; with no way to
-            show one, the answer is no.
+            the configuration requires are still asked, and so is
+            whether the last password was wrong (see ``retry``); with no
+            way to show one, the answer is no.
         config: Configuration file to use instead of
             ``$SESSCRED_CONFIG`` or ``~/.config/sesscred/config.toml``.
         name: Cache name instead of ``session.name``.

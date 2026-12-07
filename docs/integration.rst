@@ -67,6 +67,25 @@ command line.
 The askpass helper does this by itself: sudo and ssh run it again from
 the same process after a wrong password.
 
+A refused password is remembered until you log out (as a keyed digest,
+never the password itself). If a store still returns it, that store is
+skipped: you are asked to type the password, with a note naming each
+store whose password was refused earlier, and offered to update the
+first of them.
+With ``--no-input`` (or ``input = false``), the request fails with that
+reason instead: handing the old password out again could lock the
+account. A store password that has changed since is used as usual.
+
+For ``sesscred get`` and the library, sesscred also notices when the
+same process asks again for the same domain and user within 60 seconds.
+It asks whether the last password was wrong; **It was right** is the
+default, so an ordinary repeat does not become a retry. With
+``--no-input`` or ``input = false`` it is asked all the same: *It was
+wrong* then makes the query fail, instead of handing out the wrong
+password again. This guess is
+not used for askpass, git or python-keyring, which have their own
+failure signals.
+
 Unattended use
 --------------
 
@@ -146,7 +165,9 @@ The backend is never chosen on its own: installing it changes nothing
 until you select it. ``keyring.get_password(service, user)`` is a
 sesscred request for the domain *service*; ``set_password`` caches the
 credential and offers to save it; ``delete_password`` forgets the
-cached entry (nothing is deleted from a store).
+cached entry (nothing is deleted from a store), and the next lookup
+within ten minutes asks you to type the password and offers to update
+the store item it came from.
 
 Saving a credential once it works
 ---------------------------------
@@ -179,8 +200,9 @@ What not to depend on
 ---------------------
 
 * The cache's storage layout (keyring descriptions, payload format),
-  the askpass retry files and the KeePassXC association file are
-  internal and may change. Use ``sesscred list`` or
+  the files in the runtime directory (askpass, git and python-keyring
+  retry signals, refused passwords, recent hand-outs) and the KeePassXC
+  association file are internal and may change. Use ``sesscred list`` or
   :func:`sesscred.list_credentials` to see what is cached.
 * Requester identification reads ``/proc`` and can be fooled by a
   process running as the same user. It is a safety check that makes the

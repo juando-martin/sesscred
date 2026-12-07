@@ -357,7 +357,7 @@ def _engine(args):
     name = getattr(args, "name", None)
     if name is not None:
         check_cache_name(name)
-    return Engine(cfg, name=name, start_pid=os.getppid())
+    return Engine(cfg, name=name, start_pid=os.getppid(), guess_retries=True)
 
 
 def _has_newline(text):

@@ -55,8 +55,9 @@ Contract for :meth:`Reader.find`:
 
 - return ``None`` when the store has nothing for the request;
 - raise :class:`~sesscred.errors.StoreUnavailable` when it cannot
-  be used now (not running, locked); sesscred logs the message and
-  asks the next store;
+  be used now (not running, locked); sesscred logs the message,
+  asks the next store, and shows the message as the reason (so it
+  holds no secret);
 - never print, never ask on the terminal, never log secrets;
 - a store may show its *own* dialogs (KeePassXC's approval, say), and
   should give up after ``context.timeout`` seconds.
@@ -76,7 +77,7 @@ from typing import Any, Callable, ClassVar, Dict, Optional, Tuple
 
 from ..errors import StoreUnavailable
 from ..prompt import CHOICE, INFO, TEXT, Field
-from ..schema import Setting
+from ..schema import Setting, list_of, nonempty_string
 
 __all__ = [
     "CHOICE",
@@ -118,6 +119,32 @@ RESERVED = {
 #: Key of ``[store.NAME]`` naming the instance's type; no store type
 #: may use it as a setting.
 TYPE_KEY = "type"
+
+#: Key of ``[store.NAME]``, for a store of any type, with the command
+#: that starts it; no store type may use it as a setting.
+START_KEY = "start"
+
+
+def _command(value):
+    """Check function for ``start``: a command, as a list of words (or
+    one word)."""
+    if isinstance(value, str) and len(value.split()) > 1:
+        raise ValueError('give a list of words, as ["program", "argument"]')
+    words = list_of(nonempty_string, allow_single=True)(value)
+    if not words:
+        raise ValueError("must name a command")
+    return words
+
+
+#: The ``start`` setting: when the store is not running and nothing
+#: else gave the credential, sesscred offers to run it (DESIGN §12.7).
+START_SETTING = Setting(
+    _command,
+    None,
+    "Command that starts the store, as a list of words (for example"
+    ' ["keepassxc"]); offered when it is not running.',
+    dangerous=True,
+)
 
 log = logging.getLogger("sesscred")
 
@@ -203,6 +230,9 @@ class Store(abc.ABC):
     #: required settings): no instance of its own name exists without a
     #: ``[store.NAME]`` table.
     NEEDS_TABLE: ClassVar[bool] = False
+    #: The type's name for the user ("KeePassXC"), shown for an instance
+    #: of the type's own name; empty: the type name.
+    TITLE: ClassVar[str] = ""
 
     @classmethod
     def check_settings(cls, settings):
@@ -384,8 +414,9 @@ def _check_class(cls, target):
         raise TypeError(f"{target} is not a Store subclass")
     if not capabilities(cls):
         raise TypeError(f"{target} can neither read nor write")
-    if TYPE_KEY in cls.SETTINGS:
-        raise TypeError(f'{target} has a setting named "{TYPE_KEY}"')
+    for key in (TYPE_KEY, START_KEY):
+        if key in cls.SETTINGS:
+            raise TypeError(f'{target} has a setting named "{key}"')
 
 
 @dataclass

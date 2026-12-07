@@ -90,8 +90,32 @@ class StoreUnavailable(SesscredError):
 
     Raised by stores (KeePassXC not running, database locked,
     connection not approved). The query logs it as a warning and goes
-    on with the next store; callers of the library never see it.
+    on with the next store; callers of the library never see it. Its
+    message is the reason shown to the user, in the typing dialog and
+    in the result's message (which a caller may print): it must hold
+    no secret.
     """
+
+
+class StoreNotRunning(StoreUnavailable):
+    """A store's program is not running (KeePassXC closed): its
+    ``start`` command, if set, may start it."""
+
+
+class StoreLocked(StoreUnavailable):
+    """A store waited for the user to unlock it, in its own dialog,
+    which may still be open (KeePassXC's cannot be closed from outside).
+
+    Before showing a typing dialog, which would take keystrokes meant
+    for that one, the query asks whether to try again; unless no
+    unlock dialog was asked for (``waited`` false). Either way the
+    store is not offered to save what is typed: it likely holds it.
+    """
+
+    def __init__(self, message="", waited=True):
+        super().__init__(message)
+        #: An unlock dialog was asked for, and waited for.
+        self.waited = waited
 
 
 #: Old name of :class:`StoreUnavailable` (before 0.6).

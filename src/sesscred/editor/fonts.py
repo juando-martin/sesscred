@@ -23,12 +23,12 @@ def split(spec):
 
 
 def from_tk(root, spec):
-    """Normalize a Tk font-description callback argument."""
-    parts = (
-        list(spec)
-        if not isinstance(spec, str)
-        else list(root.tk.splitlist(spec))
-    )
+    """Normalize a Tk font description (a Tcl list, as a string, a tuple
+    or a Tcl object) to a ``Family 12`` spec."""
+    try:
+        parts = root.tk.splitlist(spec)
+    except Exception:  # TclError, or not a Tcl value at all
+        parts = ()
     if len(parts) >= 2:
         try:
             size = int(parts[1])
@@ -88,16 +88,43 @@ def restore(root, saved):
 
 
 def current(root):
-    """The configured default font as a ``Family 12`` specification."""
-    current = font.nametofont("TkDefaultFont").actual()
+    """The configured default font as a ``Family 12`` specification.
+
+    The family is the one configured, not the one Tk resolved it to
+    (``Helvetica`` may render as ``Nimbus Sans``, or Tk 9's ``fixed``),
+    so that writing it back changes nothing but what was asked; unless
+    :func:`family` would not keep it (an alias such as ``sans-serif``,
+    the desktop's default): then the family shown."""
+    named = font.nametofont("TkDefaultFont")
+    current = named.actual()
+    name = str(named.configure()["family"])
+    if not name or family(root, name) != name:
+        name = current["family"]
     size = int(current["size"])
     if size < 0:
         scale = float(root.tk.call("tk", "scaling"))
         size = round(-size / scale)
-    return f"{current['family']} {size}"
+    return f"{name} {size}"
 
 
-def resized(root, step):
-    """The default font with a point-size step, bounded as configuration."""
-    family, size = split(current(root))
+def rendered(root, spec):
+    """The ``(family, size)`` Tk draws a ``Family 12`` spec with, as
+    :func:`apply` would set it."""
+    requested, size = split(spec)
+    actual = font.Font(
+        root=root, family=family(root, requested), size=size
+    ).actual()
+    return actual["family"], actual["size"]
+
+
+def description(spec):
+    """A ``Family 12`` spec as a Tk font description: a list, since a
+    family may have spaces."""
+    return split(spec)
+
+
+def resized(root, step, spec=None):
+    """``spec`` (default: the current font) with a point-size step,
+    bounded as configuration."""
+    family, size = split(spec or current(root))
     return f"{family} {min(24, max(8, size + step))}"

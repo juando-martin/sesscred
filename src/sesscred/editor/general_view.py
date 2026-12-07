@@ -13,13 +13,12 @@ from ..define import Refused
 from ..values import display
 from . import general as G
 from . import help as H
-from .labels import GENERAL, SECTIONS, setting as setting_label
-from .view import OrderedChoices, _choice_width, _scroll, _why, message
+from .labels import SECTIONS, setting as setting_label
+from .view import WHEEL, OrderedChoices, _choice_width, _scroll, _why
+from .view import message, no_wheel
 
 #: Milliseconds after the last change before the meaning is updated.
 DELAY = 300
-#: The events of a mouse wheel.
-WHEEL = ("<Button-4>", "<Button-5>", "<MouseWheel>")
 #: Cache durations offered.
 CACHE = ("", "true", "false", "1h", "8h", "1d")
 
@@ -321,6 +320,7 @@ class GeneralPage:
                              values=G.store_types(),
                              state="readonly")  # fmt: skip
         types.pack(side="left")
+        no_wheel(types)
         self.window.tips.add(types, H.GENERAL["new_type"])
         add = ttk.Button(bottom, text="Add", command=self._add_store)
         add.pack(side="left", padx=4)

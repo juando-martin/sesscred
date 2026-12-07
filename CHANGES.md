@@ -1,5 +1,60 @@
 # Changes
 
+## 0.10.0
+
+- Security fix: with kdialog, Enter answered Allow to a confirmation.
+  kdialog sets no default button, and Qt's is then the first one,
+  which was Allow; Deny now comes first, and a Cancel button, where
+  Escape and closing the window land, also says no. Allow counts only
+  if kdialog showed its dialog, not when it fails. kdialog no longer
+  offers "Allow for this session" (Escape would have pressed it): it
+  allows once.
+- Dialogs go through one interface, so that the toolkit showing them
+  can be replaced: sesscred describes what it asks (a confirmation, a
+  credential to type, a form, a yes/no question, free text, a notice)
+  and a user interface shows it. Every answer is checked by sesscred
+  whatever the interface returns. The dialogs look as before, but for
+  the change below. For library users, `Engine(ui=...)` takes a
+  `sesscred.ui.UI`; `Engine(prompter=...)` keeps working.
+- Wrong passwords are remembered as keyed refusal marks so stores do not
+  hand the same password out again. The command and library ask about a
+  quick second request from the same process, while git, askpass and
+  python-keyring use their precise retry signals.
+- When a password is asked again because the last one was wrong
+  (`--retry`, git, ssh, sudo), the dialog says so: "The last password
+  was refused." An ssh key's dialog asks for "the passphrase of the ssh
+  key PATH" in a Passphrase field, instead of a user's password.
+- Editor: the font chooser opens with families whose names have spaces,
+  and Ctrl+plus/minus keep the family written in `[look]` instead of the
+  one Tk renders it with. The mouse wheel no longer changes a choice
+  (such as Permission, or the type of a new store) it passes over, and
+  on the General page scrolls the page over a checklist whose rows are
+  all shown; a checklist has a scroll bar only while some of its rows
+  are hidden. A store's timeout is labelled "Timeout (seconds)". A
+  confirmation shows every line of what changes, and stays on the
+  screen: with a single note, the last line of what changes was hidden
+  below the edge.
+- When a store could not be asked (KeePassXC not running, or its
+  database still locked), the typing dialog says which and why, and so
+  does the error with `--no-input`; before, only the log said it,
+  which sudo and ssh do not show. KeePassXC's new `unlock_wait`
+  (default 30 seconds) bounds the wait for an unlock, which used to
+  be the full dialog timeout.
+- When a store is closed or stays locked and nothing else gives the
+  password, sesscred asks "Try again", "Cancel" or "Type it" before
+  showing a typing dialog, so a master password still being typed
+  into KeePassXC cannot land in it. A store may have a `start` command
+  (`[store.keepassxc] start = ["keepassxc"]`): sesscred then first
+  asks whether to open it, and runs it only on a click (a command
+  that cannot run, or fails and the store does not come, is said in
+  the next question). For store plug-ins, `start` is reserved like
+  `type`: a store type with a setting of that name no longer loads. A store that could not be
+  asked is not offered to save the password then typed.
+- A closed KeePassXC is reported as "KeePassXC is not running" instead
+  of "cannot connect to KeePassXC: Connection refused".
+- Plug-in interface: `Store.TITLE`, the type's name for the user
+  ("KeePassXC"), shown for an instance of the type's own name.
+
 ## 0.9.0
 
 - The editor opens with more room for its forms, gives choices only the

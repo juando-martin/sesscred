@@ -307,12 +307,11 @@ def run(prompt, *, config=None, name=None):
         int: 0 with an answer (including "yes"); 1 without one, for a
         refused yes/no question (``no`` is printed too) or on error.
     """
-    from . import recent
     from .config import load
     from .engine import TITLE, Asker, Engine
     from .errors import SesscredError
     from .process import is_alive, process_chain
-    from .prompt import Request
+    from .ui import Notice, Text, YesNo
     from .runtime import runtime_dir
 
     try:
@@ -344,28 +343,26 @@ def run(prompt, *, config=None, name=None):
         log.debug("askpass: %s %s", kind.action, kind.domain or "")
 
         if kind.action in ("confirm", "notify", "text"):
-            prompter = engine.prompter
-            if prompter is None:
+            if engine.ui is None:
                 log.warning("no dialog available")
                 return 1
-            recent.purge(mode=cfg.remember_requests)
-            req = Request(
+            ask = dict(
                 title=TITLE,
-                message=text or "Input requested",
-                details=tuple(engine.requester.describe()),
                 timeout=cfg.timeout,
+                details=engine._details(),
+                message=text or "Input requested",
             )
             if kind.action == "confirm":
-                if prompter.confirm(req):
+                if engine.ask(YesNo(**ask)) is True:
                     sys.stdout.write("yes\n")
                     return 0
                 sys.stdout.write("no\n")
                 return 1  # ssh treats empty output as "yes": fail closed
             if kind.action == "notify":
-                prompter.notify(req)
+                engine.ask(Notice(**ask))
                 return 0
             secret = not USERNAME.match(text)
-            answer = prompter.ask_text(req, secret=secret)
+            answer = engine.ask(Text(secret=secret, **ask))
             if answer is None:
                 return 1
             shown = MASK if by_hand and secret else answer

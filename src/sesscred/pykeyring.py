@@ -22,8 +22,12 @@ extra); this module is imported only by keyring, through the
 
 Mapping: the *service* is the sesscred domain and the *username* the
 user. ``set_password`` caches the credential and offers to save it like
-one typed in a sesscred dialog; ``delete_password`` forgets the cached
-entry (never anything in a store).
+one typed in a sesscred dialog. ``delete_password`` forgets the cached
+entry (never anything in a store) and remembers its password as
+refused: the next lookup within ten minutes asks the user to type it
+and offers to update the store item it came from, and until logout a
+store still returning it is skipped. Lookups are not retry-guessed
+(keyring programs ask repeatedly in normal use).
 """
 
 import os
@@ -54,7 +58,17 @@ class SesscredKeyring(KeyringBackend):
 
     def _get(self, service, username):
         try:
-            return self._engine().get(service, username).credential
+            from .refusals import origin, signal_user, take_retry
+            from .values import check_user
+
+            engine = self._engine()
+            signal = take_retry("keyring", service, check_user(username))
+            return engine.get(
+                service,
+                signal_user(signal, username),
+                retry=signal is not None,
+                refused_from=origin(signal),
+            ).credential
         except SesscredError as e:
             raise KeyringError(str(e)) from None
 
@@ -87,14 +101,28 @@ class SesscredKeyring(KeyringBackend):
             raise PasswordSetError(result.message)
 
     def delete_password(self, service, username):
-        """Forget the cached entry.
+        """Forget the cached entry and remember its password as refused:
+        the next lookup within ten minutes is a retry.
 
         Raises:
             keyring.errors.PasswordDeleteError: Nothing was cached for it.
         """
         try:
-            removed = self._engine().forget(service, username)
+            from .refusals import mark_retry
+            from .values import check_user
+
+            engine = self._engine()
+            removed = engine.refuse(service, username)
+            if removed is not None:
+                # The entry is gone: the retry needs to know where the
+                # password came from to offer to update it.
+                mark_retry(
+                    "keyring",
+                    service,
+                    check_user(username),
+                    origin=(removed.source, removed.entry, removed.ref),
+                )
         except SesscredError as e:
             raise PasswordDeleteError(str(e)) from None
-        if not removed:
+        if removed is None:
             raise PasswordDeleteError("not in the sesscred cache")

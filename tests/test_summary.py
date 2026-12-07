@@ -69,7 +69,7 @@ timeout = 10
 """
     changed = command.replace("timeout = 10", "timeout = 20")
     assert changes(command, changed) == [
-        'Store "pass": Command timeout (seconds) 10 → 20'
+        'Store "pass": Timeout (seconds) 10 → 20'
     ]
     changed = command.replace('"insert"', '"add"')
     assert changes(command, changed) == [

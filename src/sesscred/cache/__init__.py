@@ -181,6 +181,12 @@ class Cache(abc.ABC):
         """
         return [(e.domain, e.user) for e in self.entries()]
 
+    @abc.abstractmethod
+    def secret(self):
+        """Return the random 32-byte key of the refused passwords'
+        digests, made on first use; it lives as long as the cache, and
+        clearing the cache removes it."""
+
 
 def make_entry(domain, user, password, source, entry=None, ttl=None, ref=None):
     """Create an :class:`Entry` stored now.

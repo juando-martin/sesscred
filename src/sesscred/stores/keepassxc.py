@@ -21,18 +21,24 @@ the password, in the chosen group; KeePassXC names it after the URL's
 host. After a wrong password, the entry it came from can be updated
 (KeePassXC asks to confirm, unless its settings allow updates).
 
-Settings (``[store.keepassxc]``): ``socket``, ``unlock``, ``timeout``,
-``group``.
+Settings (``[store.keepassxc]``): ``socket``, ``unlock``,
+``unlock_wait``, ``timeout``, ``group``.
 Lookup (``keepassxc = ...`` in a ``[[credential]]`` block): ``"URL"``
 or ``{ url, title, login }``.
 """
 
 import json
+import os
 import logging
 import re
 
 from .. import schema as S
-from ..errors import SessionError, StoreUnavailable
+from ..errors import (
+    SessionError,
+    StoreLocked,
+    StoreNotRunning,
+    StoreUnavailable,
+)
 from ..runtime import FileLock, read_private, write_private
 from ..schema import Setting, suggestion
 from ..values import display
@@ -49,6 +55,10 @@ STATE_FILE = "keepassxc.json"
 #: The group KeePassXC puts browser entries in when none is given.
 DEFAULT_GROUP = "KeePassXC-Browser Passwords"
 
+#: The default seconds to wait for an unlock, shorter than the dialog
+#: timeout, since nothing tells sesscred that the unlock dialog closed.
+UNLOCK_WAIT = 30
+
 
 def _timeout(value):
     """Check function for ``timeout``: None or 5..3600 seconds."""
@@ -58,6 +68,21 @@ def _timeout(value):
 
 
 _timeout.kind = "int"
+
+
+#: The socket's name in KeePassXC before 2.6.
+OLD_SOCKET_NAME = "kpxc_server"
+
+
+def _socket_like(path):
+    """True if ``path`` has KeePassXC's socket name (today's or an older
+    one), in a directory that exists."""
+    from .kpxc import SOCKET_NAME
+
+    name = os.path.basename(path)
+    return name in (SOCKET_NAME, OLD_SOCKET_NAME) and os.path.isdir(
+        os.path.dirname(path)
+    )
 
 
 class KeePassXCStore(Reader, Writer):
@@ -71,12 +96,14 @@ class KeePassXCStore(Reader, Writer):
         context: A :class:`~sesscred.stores.StoreContext`.
 
     Attributes:
-        timeout (int): Seconds to wait for KeePassXC: an answer, the
-            user's approval, or an unlock.
+        timeout (int): Seconds to wait for KeePassXC: an answer, or the
+            user's approval; an unlock waits ``unlock_wait``, at most
+            this.
     """
 
     type = "keepassxc"
     name = "keepassxc"
+    TITLE = "KeePassXC"
     LOOKUP_KEYS = LOOKUP_KEYS
     SETTINGS = {
         "socket": Setting(
@@ -89,10 +116,19 @@ class KeePassXCStore(Reader, Writer):
         "unlock": Setting(
             S.boolean, True, "Show KeePassXC's unlock dialog when locked."
         ),
+        "unlock_wait": Setting(
+            _timeout,
+            None,
+            "Seconds to wait for the database to be unlocked, at most"
+            f" the timeout (default: {UNLOCK_WAIT}, or the timeout set"
+            " here); then the next store is asked, or the password"
+            " typed.",
+        ),
         "timeout": Setting(
             _timeout,
             None,
-            "Seconds to wait for KeePassXC (default: the dialog timeout).",
+            "Seconds to wait for KeePassXC (default: the dialog timeout);"
+            " the unlock waits unlock_wait.",
         ),
         "group": Setting(
             S.nonempty_string,
@@ -161,9 +197,10 @@ class KeePassXCStore(Reader, Writer):
             raise StoreUnavailable(
                 "PyNaCl is not installed; install sesscred[keepassxc]"
             ) from None
-        path = self.settings.get("socket") or find_socket()
+        configured = self.settings.get("socket")
+        path = configured or find_socket()
         if not path:
-            raise StoreUnavailable(
+            raise StoreNotRunning(
                 "KeePassXC is not running, or its browser integration is "
                 "off (no socket found)"
             )
@@ -177,6 +214,16 @@ class KeePassXCStore(Reader, Writer):
             client.connect()
         except OSError as e:
             client.close()
+            # A socket path set by hand that is missing is KeePassXC
+            # closed if it has KeePassXC's name in a directory that is
+            # there (it removes the socket when it quits), else more
+            # likely a wrong setting.
+            gone = isinstance(e, ConnectionRefusedError) or (
+                isinstance(e, FileNotFoundError)
+                and (not configured or _socket_like(path))
+            )
+            if gone:  # said plainly, not "Connection refused"
+                raise StoreNotRunning("KeePassXC is not running") from None
             raise StoreUnavailable(
                 f"cannot connect to KeePassXC: {e.strerror or e}"
             ) from None
@@ -204,10 +251,21 @@ class KeePassXCStore(Reader, Writer):
             if e.code != ERR_DATABASE_NOT_OPENED:
                 raise
         if not unlock:
-            raise StoreUnavailable("the KeePassXC database is locked")
-        log.debug("keepassxc: waiting for the database to be unlocked")
-        if not client.wait_signal("database-unlocked", self.timeout):
-            raise StoreUnavailable("the KeePassXC database stayed locked")
+            # No unlock dialog was asked for: nothing to wait for. (One
+            # just started shows its own: the query asks again then.)
+            raise StoreLocked("the KeePassXC database is locked",
+                              waited=False)  # fmt: skip
+        wait = self.settings.get("unlock_wait")
+        if wait is None:  # a timeout set here was the unlock wait too
+            wait = self.settings.get("timeout") or UNLOCK_WAIT
+        wait = min(wait, self.timeout)
+        log.debug("keepassxc: waiting %ss for the database to be unlocked",
+                  wait)  # fmt: skip
+        if not client.wait_signal("database-unlocked", wait):
+            unit = "second" if wait == 1 else "seconds"
+            raise StoreLocked(
+                f"the KeePassXC database stayed locked for {wait} {unit}"
+            )
         return client.database_hash()
 
     def _state_path(self):
@@ -302,8 +360,19 @@ class KeePassXCStore(Reader, Writer):
                 db_hash = self._database_hash(client)
                 self._assoc = self._associate(client, db_hash)
             except (KpxcError, ProtocolError, TimeoutError, OSError) as e:
+                self._forget_client()
                 raise StoreUnavailable(f"KeePassXC: {e}") from None
+            except StoreUnavailable:
+                # Tried again later, KeePassXC may have been restarted:
+                # connect anew.
+                self._forget_client()
+                raise
         return client, self._assoc
+
+    def _forget_client(self):
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     # Lookup -----------------------------------------------------------------
 

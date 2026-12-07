@@ -110,6 +110,36 @@ def restore():
         os.environ["LC_CTYPE"] = lc_ctype
 
 
+def for_child():
+    """What :func:`restore` would put back, for a program started in the
+    background without running Python code in the child (unsafe with
+    threads): ``(env, umask, core)``.
+
+    ``env`` is the environment without Python's locale coercion;
+    ``umask`` the octal umask found at start, or None; ``core`` the
+    core-dump soft limit as ``ulimit -c`` takes it, ``"0"`` or
+    ``"unlimited"``, or None for any other value (shells disagree on
+    its unit). Signals need nothing: handlers reset at ``exec``, and
+    ``subprocess`` resets the ones CPython ignores.
+    """
+    env = dict(os.environ)
+    if _saved is None:
+        return env, None, None
+    old_umask, old_core, _, lc_ctype = _saved
+    if lc_ctype is None:
+        env.pop("LC_CTYPE", None)
+    elif lc_ctype is not _UNKNOWN:
+        env["LC_CTYPE"] = lc_ctype
+    core = None
+    if old_core is not None:
+        soft = old_core[0]
+        if soft == resource.RLIM_INFINITY:
+            core = "unlimited"
+        elif soft == 0:
+            core = "0"
+    return env, f"{old_umask:04o}", core
+
+
 def initial_variable(name, initial="/proc/self/environ"):
     """Return an environment variable as the process was started with it.
 

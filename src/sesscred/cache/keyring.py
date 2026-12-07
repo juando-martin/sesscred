@@ -13,6 +13,9 @@ Layout (internal, may change between versions):
 - one ``user`` key per entry, described ``quote(user)@quote(domain)``
   (percent-encoded, so ``@`` in either is unambiguous), whose payload is
   JSON with the password and the entry's metadata;
+- one ``user`` key described ``sesscred:NAME/key``, in the same
+  keyring: the key of the refused passwords' digests (never listed as
+  an entry);
 - permissions possessor-all, user-view: only processes possessing the
   session keyring can read payloads.
 
@@ -22,6 +25,7 @@ Uses ``linux-keyctl`` 1.2 or later (``get_keyring_id``).
 import errno
 import json
 import os
+import secrets
 import time
 from urllib.parse import quote, unquote
 
@@ -33,6 +37,8 @@ from . import MAX_ALLOWED, Cache, Entry
 
 #: Description prefix of cache keyrings.
 PREFIX = b"sesscred:"
+#: Suffix of the description of the refused passwords' key.
+SECRET_SUFFIX = b"/key"
 #: Permissions of cache keyrings and entry keys.
 PERM = K.KEY_POS_ALL | K.KEY_USR_VIEW
 #: Largest payload of a ``user`` key, in bytes.
@@ -249,12 +255,44 @@ class KeyringCache(Cache):
                 continue
             if info.key_type != K.KEY_TYPE_USER:
                 continue
+            if info.description == self.description + SECRET_SUFFIX:
+                continue
             try:
                 parsed = parse_description(info.description)
             except UnicodeDecodeError:
                 parsed = None
             if parsed is not None:
                 yield serial, parsed[0], parsed[1]
+
+    def secret(self):
+        """Return the random refusal-digest key stored in this cache."""
+        keyring = self._keyring(create=True)
+        description = self.description + SECRET_SUFFIX
+        lock = FileLock(runtime_dir() / "create.lock", 10, "creation lock")
+        with lock:
+            try:
+                serial = K.search(keyring, description)
+                value = K.read_key(serial)
+                if len(value) != 32:
+                    value = None
+            except OSError as e:
+                if e.errno not in _GONE:
+                    raise _err("read", e) from None
+                value = None
+            if value is None:
+                value = secrets.token_bytes(32)
+                serial = None
+                try:
+                    serial = K.add_key(description, value, keyring)
+                    K.set_perm(serial, PERM)
+                except OSError as e:
+                    if serial is not None:
+                        try:
+                            K.invalidate(serial)
+                        except OSError:
+                            pass
+                    raise _err("store in", e) from None
+        return value
 
     def _read(self, serial):
         """Read and decode an entry key; None if it is gone or invalid."""
@@ -416,11 +454,12 @@ class KeyringCache(Cache):
         keyring = self._keyring(create=False)
         if keyring is None:
             return 0
-        count = sum(1 for _ in self._members(keyring))
-        try:
-            K.clear(keyring)
-        except OSError as e:
-            raise _err("clear", e) from None
+        with FileLock(runtime_dir() / "create.lock", 10, "creation lock"):
+            count = sum(1 for _ in self._members(keyring))
+            try:
+                K.clear(keyring)
+            except OSError as e:
+                raise _err("clear", e) from None
         return count
 
     def keys(self):

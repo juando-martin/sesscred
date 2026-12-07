@@ -191,7 +191,29 @@ KeePassXC: ``[store.keepassxc]``
 
 .. sesscred-config:: keepassxc
 
-The default ``timeout`` is ``[prompt]``'s. A ``[[credential]]`` block
+The default ``timeout`` is ``[prompt]``'s.
+
+When KeePassXC is closed, or its database stays locked for
+``unlock_wait`` seconds, and no other store gives the password,
+sesscred asks before showing a typing dialog: **Try again** (the
+default: open or unlock it first), **Cancel** or **Type it**. If
+nobody answers before the dialog's timeout, the request is cancelled.
+Any store may have a ``start`` command, for example
+``start = ["keepassxc"]``, or the script you start it with (a list of
+words); when KeePassXC is closed, sesscred first asks **Open
+KeePassXC** or **Not now** (the default). Only a click on **Open
+KeePassXC** runs the command, never Enter or the timeout; sesscred
+then waits for KeePassXC. If the command cannot run, or fails and
+KeePassXC does not come, the next question says so. A typing dialog never opens unless you
+choose it: KeePassXC's unlock dialog may still be open, and what you
+type there could land in it. After three tries, the request fails.
+``start`` runs a program, so the editor counts it as a dangerous
+change. With ``unlock = false``, a locked database is not waited for
+nor asked about: the typing dialog opens at once (unless KeePassXC
+was just started from that question), and KeePassXC is not offered
+to save what you type.
+
+A ``[[credential]]`` block
 selects KeePassXC entries with ``keepassxc = "URL"`` or
 ``keepassxc = { url = "...", title = "...", login = "..." }``:
 
@@ -380,6 +402,10 @@ from, the processes, the requesters that match and which one decided.
 kdialog has no room for that button, so it shows everything at once; so
 do the others with ``details = true`` in ``[prompt]``.
 
+When a password is asked again because the last one was wrong, the
+dialog where you type it says so: *The last password was refused.* For
+an ssh key it asks for *the passphrase of the ssh key PATH*.
+
 Who is the ``label`` of the matching ``[requester.NAME]`` with the
 highest priority; without one, words such as *the script
 ~/bin/mount-nas.sh, through sudo (run from a terminal)*. What for is
@@ -497,9 +523,11 @@ user (no password is read), and forgets the selected entries, or all.
 Rest the pointer on a field or button, or move to it with Tab, to see
 what it is for: in a tooltip, and in the line at the bottom of the
 window.
-The **Aa** button opens a font chooser, and Ctrl+plus/minus changes the
-size. The editor asks before saving the family and size in
-``[look] font = "Family 12"``; they are used again the next time it opens.
+The mouse wheel never changes a choice it passes over; on the General
+page it scrolls the page. The **Aa** button opens a font chooser, and
+Ctrl+plus/minus changes the size. The editor asks before saving the
+family and size in ``[look] font = "Family 12"``; they are used again
+the next time it opens.
 
 Saving what you type: ``save``
 ------------------------------
@@ -538,13 +566,16 @@ KeePassXC will give the entry. Nothing is written unless you press
    show that the password worked.
 
 When a password from a ``save`` store turns out to be wrong (sudo or
-ssh ask again, or ``sesscred get --retry``), sesscred asks whether to
-update that same item with the one you type (KeePassXC asks to confirm
-that too, unless *Always allow updating entries* is set in its browser
-settings). ``sesscred save DOMAIN`` stores a cached credential later,
-asking where when no ``save`` store is configured (``--to STORE``
-chooses), and ``sesscred list`` shows the saves still waiting. sesscred never overwrites an item created by another
-program with a different password, and never deletes anything.
+ssh ask again, git's server refuses it, a python-keyring program deletes
+it, ``sesscred get --retry``, or you answer *It was wrong*), sesscred
+asks whether to update that same item with the one you type (KeePassXC
+asks to confirm that too, unless *Always allow updating entries* is set
+in its browser settings). Until then, that item's old password is not
+handed out again in this session. ``sesscred save DOMAIN`` stores a
+cached credential later, asking where when no ``save`` store is
+configured (``--to STORE`` chooses), and ``sesscred list`` shows the
+saves still waiting. sesscred never overwrites an item created by
+another program with a different password, and never deletes anything.
 
 More store instances: ``[store.NAME]`` with ``type``
 -------------------------------------------------------

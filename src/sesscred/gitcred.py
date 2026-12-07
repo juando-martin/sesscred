@@ -23,28 +23,34 @@ its standard input as ``key=value`` lines (``protocol``, ``host``,
     CLI's token, say): those are ignored, never cached or offered.
 ``erase``
     The server refused the credential. The next ``get`` for the same
-    domain and user is a retry: sesscred forgets the cached entry, asks
+    domain and user (if ``get`` has none, the user last erased; a record
+    without one matches any), within ten minutes, is a retry: sesscred
+    remembers the password as refused, forgets the cached entry, asks
     for the password, and offers to update the stored item it came
-    from.
+    from. If ``erase`` gives the cached password, that is done at once,
+    and a password another program caches before the retry is handed
+    out instead; if another password is cached already, nothing is
+    done. Until logout, a store still returning
+    the refused password is skipped.
 
 The requester sesscred shows is git itself (the helper's parent). Only
 requests with a ``host`` are handled (not ``protocol=cert``).
 """
 
-import json
 import logging
 import os
 import sys
-import time
+
+from .refusals import RETRY_FOR, SIGNALS
 
 log = logging.getLogger("sesscred")
 
 #: The actions git sends.
 ACTIONS = ("get", "store", "erase")
 #: File, in the runtime directory, of the credentials git refused.
-ERASED = "git-erased.json"
+ERASED = SIGNALS["git"]
 #: Seconds an ``erase`` marks the next ``get`` as a retry.
-ERASED_FOR = 600
+ERASED_FOR = RETRY_FOR
 #: Largest request read from git, in bytes.
 MAX_INPUT = 64 * 1024
 
@@ -77,59 +83,54 @@ def domain_of(request):
     return host or None
 
 
-def _erased_path():
-    from .runtime import runtime_dir
-
-    return runtime_dir() / ERASED
-
-
 def _read_erased(now):
     """The erase records still in force: ``[domain, user, time]``."""
-    from .runtime import read_private
+    from .refusals import retry_records
 
+    return retry_records("git", now)
+
+
+def mark_erased(domain, user, now=None, origin=None):
+    """Record that git's server refused the credential (``erase``);
+    ``origin`` as in :func:`sesscred.refusals.mark_retry`."""
+    from .refusals import mark_retry
+
+    mark_retry("git", domain, user, now, origin=origin)
+
+
+def _refuse(domain, user, password):
+    """Forget the cached credential git says failed, if it is the one
+    cached, remembering it as refused: then the signal carries where it
+    came from, and a password cached later is not taken for it.
+
+    Returns:
+        ``(user, origin)`` for :func:`mark_erased`, or None when another
+        password is cached: it came after the refused one, so the next
+        ``get`` is no retry.
+    """
+    if password is None:
+        return user or "", None
     try:
-        raw = read_private(_erased_path())
-        records = json.loads(raw) if raw else []
-    except (ValueError, OSError):
-        return []
-    if not isinstance(records, list):
-        return []
-    return [
-        r
-        for r in records
-        if isinstance(r, list)
-        and len(r) == 3
-        and isinstance(r[0], str)
-        and isinstance(r[1], str)
-        and isinstance(r[2], (int, float))
-        and now - r[2] < ERASED_FOR
-    ]
-
-
-def _write_erased(records):
-    from .runtime import write_private
-
-    write_private(_erased_path(), json.dumps(records).encode())
-
-
-def mark_erased(domain, user, now=None):
-    """Record that git's server refused the credential (``erase``)."""
-    now = time.time() if now is None else now
-    records = [r for r in _read_erased(now) if r[:2] != [domain, user]]
-    records.append([domain, user, now])
-    _write_erased(records)
+        removed, kept = _engine().refuse_given(domain, user, password)
+    except Exception as e:  # the signal must be recorded all the same
+        log.debug("git: could not forget the refused credential: %s",
+                  type(e).__name__)  # fmt: skip
+        return user or "", None
+    if kept:
+        log.debug("git: another password is cached since; kept")
+        return None
+    if removed is None:
+        return user or "", None
+    return removed.user, (removed.source, removed.entry, removed.ref)
 
 
 def take_erased(domain, user, now=None):
-    """True (once) if the credential was refused recently: the next
-    ``get`` is then a retry."""
-    now = time.time() if now is None else now
-    records = _read_erased(now)
-    keep = [r for r in records if not (r[0] == domain and r[1] in (user, ""))]
-    if len(keep) == len(records):
-        return False
-    _write_erased(keep)
-    return True
+    """The signal (once) if the credential was refused recently: the
+    next ``get`` is then a retry; else None. See
+    :func:`sesscred.refusals.take_retry`."""
+    from .refusals import take_retry
+
+    return take_retry("git", domain, user, now)
 
 
 def _engine():
@@ -160,7 +161,9 @@ def run(action, text, out):
     user = request.get("username")
     user = check_user(user) if user is not None else None
     if action == "erase":
-        mark_erased(domain, user or "")
+        marked = _refuse(domain, user, request.get("password"))
+        if marked is not None:
+            mark_erased(domain, marked[0], origin=marked[1])
         log.debug("git: credential refused; the next get is a retry")
         return 0
     if action == "store":
@@ -169,10 +172,15 @@ def run(action, text, out):
             return 0
         _engine().put(domain, user, password, works=True, known=True)
         return 0
-    retry = take_erased(domain, user or "")
-    if retry:
+    from .refusals import origin, signal_user
+
+    signal = take_erased(domain, user or "")
+    if signal is not None:
         log.debug("git: the previous credential was refused: retry")
-    result = _engine().get(domain, user, retry=retry)
+        user = signal_user(signal, user)
+    result = _engine().get(
+        domain, user, retry=signal is not None, refused_from=origin(signal)
+    )
     if not result.ok:
         log.debug("git: %s", result.message)
         return 0

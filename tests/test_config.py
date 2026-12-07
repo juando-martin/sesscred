@@ -192,3 +192,21 @@ def test_relative_xdg_config_home_is_ignored(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", "relative/dir")
     assert default_path() == tmp_path / ".config/sesscred/config.toml"
+
+
+def test_store_title_names_the_type_for_its_own_name():
+    cfg = parse(
+        '[store.keepassxc]\nstart = ["kp"]\n'
+        '[store.work]\ntype = "keepassxc"\n'
+    )
+    assert cfg.store_title("keepassxc") == "KeePassXC"
+    assert cfg.store_title("secretservice") == "Secret Service"
+    assert cfg.store_title("work") == "work"  # the name the user gave
+    assert cfg.store_title("nosuchstore") == "nosuchstore"
+
+
+def test_store_title_ignores_a_title_that_is_not_text(monkeypatch):
+    from sesscred.stores.keepassxc import KeePassXCStore
+
+    monkeypatch.setattr(KeePassXCStore, "TITLE", 1)
+    assert parse("").store_title("keepassxc") == "keepassxc"

@@ -410,6 +410,7 @@ class SecretServiceStore(Reader, Writer):
 
     type = "secretservice"
     name = "secretservice"
+    TITLE = "Secret Service"
     SETTINGS = {
         "unlock": Setting(
             S.boolean,

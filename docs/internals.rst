@@ -20,6 +20,9 @@ Query flow and policy
    :members:
    :exclude-members: Credential
 
+.. automodule:: sesscred.refusals
+   :members:
+
 .. automodule:: sesscred.policy
    :members:
 
@@ -91,6 +94,15 @@ Stores and dialogs
    :members:
 
 .. automodule:: sesscred.prompt
+   :members:
+
+.. automodule:: sesscred.ui
+   :members: ask, select, wrap
+
+.. automodule:: sesscred.ui.base
+   :members:
+
+.. automodule:: sesscred.ui.lines
    :members:
 
 Askpass helper

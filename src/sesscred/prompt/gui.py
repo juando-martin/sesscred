@@ -26,12 +26,14 @@ rules:
 """
 
 import html
+import logging
 import os
 import subprocess
 import threading
 
 from ..values import display
 from . import (
+    ABORT,
     CHOICE,
     EXTRA,
     MORE,
@@ -43,6 +45,19 @@ from . import (
     have_program,
     has_display,
 )
+
+log = logging.getLogger("sesscred")
+
+#: Exit statuses of zenity and yad when their ``--timeout`` passed.
+ZENITY_TIMEOUT, YAD_TIMEOUT = 5, 70
+
+
+def _no_answer(status, timeout=None):
+    """True if a dialog's exit status is no answer: not run or killed
+    (None), its own timeout passed, killed by a signal, or an error
+    (-1, 255)."""
+    return status is None or status == timeout or status < 0 or status == 255
+
 
 #: Form field separator, a control character users cannot type.
 SEP = "\x1f"
@@ -99,6 +114,11 @@ def pango(text):
     markup (``&``, ``<``, ``>``)."""
     text = text.replace("\\", "\\\\")
     return html.escape(text, quote=False)
+
+
+#: The label of kdialog's third button when it only says no. Escape and
+#: closing the window press it.
+CANCEL = "Cancel"
 
 
 def qt(text):
@@ -271,7 +291,7 @@ class ZenityPrompter(_Tool):
                 f"--separator={SEP}"]  # fmt: skip
         if req.user is None:
             args.append("--add-entry=User")
-        args.append("--add-password=Password")
+        args.append(f"--add-password={req.secret}")
         if req.offer_session:
             args += ["--add-combo=Allow",
                      f"--combo-values={ONCE}|{THIS_SESSION}"]  # fmt: skip
@@ -300,6 +320,8 @@ class ZenityPrompter(_Tool):
             return EXTRA
         if more and status == 1 and out.strip() == more:
             return MORE
+        if _no_answer(status, ZENITY_TIMEOUT):
+            return ABORT
         return NO
 
     def show_form(self, req, fields):
@@ -384,7 +406,7 @@ class YadPrompter(_Tool):
         fields = 1 + (req.user is None) + req.offer_session
         if req.user is None:
             args.append("--field=User")
-        args.append("--field=Password:H")
+        args.append(f"--field={req.secret}:H")
         if req.offer_session:
             args += [f"--item-separator={ITEM_SEP}", "--field=Allow:CB"]
             args += [""] * (fields - 1)
@@ -414,6 +436,8 @@ class YadPrompter(_Tool):
             return EXTRA
         if more and status == 3:
             return MORE
+        if _no_answer(status, YAD_TIMEOUT):
+            return ABORT
         return NO
 
     def show_form(self, req, fields):
@@ -458,6 +482,12 @@ def _button(label):
     return display(label, 40).replace(":", " ")
 
 
+def _shown(out):
+    """True if kdialog's output (``--print-winid``) says a dialog was
+    shown."""
+    return any(line.startswith("winId:") for line in out.splitlines())
+
+
 class KdialogPrompter(_Tool):
     """Dialogs with kdialog (KDE). It has no forms, so a user and a
     password are asked in two dialogs."""
@@ -481,36 +511,61 @@ class KdialogPrompter(_Tool):
             user = out.rstrip("\n").strip()
         status, out = self.run(
             [*self._base(req), "--password",
-             qt(text + f"\n\nPassword for {display(user, 60)}:")],
+             qt(text + "\n\n" + self._label(req, user))],
             req,
         )  # fmt: skip
         if status != 0:
             return None
         return Answer(user, out.rstrip("\n"))
 
+    @staticmethod
+    def _label(req, user):
+        """The password box's label; a key's passphrase has no user."""
+        if req.secret == "Passphrase":
+            return "Passphrase:"
+        return f"Password for {display(user, 60)}:"
+
     def confirm(self, req):
         """A warning question with Allow/Deny buttons."""
         return self.choose(req) == YES
 
     def choose(self, req, extra=None, more=None):
-        """``--warningyesno``, or with an extra button
-        ``--warningyesnocancel``: Allow is "yes" (0), the extra button
-        "no" (1) and Deny "cancel" (2), which closing the window also
-        gives. There is no room for ``more``."""
-        if not extra:
-            status, _ = self.run(
-                [*self._base(req), "--warningyesno", qt(req.text()),
-                 "--yes-label", req.accept, "--no-label", req.reject],
-                req,
-            )  # fmt: skip
-            return YES if status == 0 else NO
-        status, _ = self.run(
-            [*self._base(req), "--warningyesnocancel", qt(req.text()),
-             "--yes-label", req.accept, "--no-label", extra,
-             "--cancel-label", req.reject],
-            req,
-        )  # fmt: skip
-        return {0: YES, 1: EXTRA}.get(status, NO)
+        """``--warningyesnocancel``, always. kdialog sets no default
+        button, so Enter presses the first in the desktop's order: "yes"
+        (KDE, Windows) or "cancel" (GNOME's), never "no" between them.
+        Deny is "yes" (0) and Allow "no" (1). Escape and closing the window
+        give 2, "cancel", in kdialog's own message box (20.12 and later)
+        and in KMessageBox's, used before; "no" there would be Allow.
+        So the third button is always shown, as "Cancel" (a no), or as
+        ``extra`` when it grants nothing
+        (:attr:`~sesscred.prompt.Request.extra_safe`, the store
+        question's Cancel). Any other extra is left out (an "Allow for
+        this session" means once), and there is no room for ``more``.
+        Without a timeout of its own, kdialog is killed when it passes:
+        no answer.
+
+        As Allow is exit 1, which a failing program may also give (Qt
+        does for an option it does not know), it counts only if the
+        dialog was shown: ``--print-winid`` prints ``winId: N`` when
+        it appears, before any click."""
+        if extra and not req.extra_safe:
+            extra = None
+        args = [*self._base(req), "--print-winid",
+                "--warningyesnocancel", qt(req.text()),
+                "--yes-label", req.reject, "--no-label", req.accept,
+                "--cancel-label", extra or CANCEL]  # fmt: skip
+        status, out = self.run(args, req)
+        if _no_answer(status):  # killed after the timeout, or failed
+            return ABORT
+        if status == 1:
+            if not _shown(out):
+                log.warning("kdialog exited 1 without showing a dialog:"
+                            " not taken as Allow")  # fmt: skip
+                return ABORT
+            return YES
+        if extra and status == 2:
+            return EXTRA
+        return NO
 
     def show_form(self, req, fields):
         """kdialog has no forms: one ``--inputbox`` (pre-filled) or

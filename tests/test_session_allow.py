@@ -13,7 +13,7 @@ from sesscred.config import parse
 from sesscred.engine import Engine, Status
 from sesscred.errors import ConfigError
 from sesscred.process import Process, requester_chain
-from sesscred.prompt import EXTRA, NO, YES, Answer, Prompter, Request
+from sesscred.prompt import ABORT, EXTRA, NO, YES, Answer, Prompter, Request
 from sesscred.requester import Requester, fingerprint, request_scope
 from sesscred.stores import Found, Reader, register, unregister
 
@@ -176,7 +176,7 @@ def test_zenity_extra_button(fake_run):
     calls = fake_run((0, ""), (1, "Allow for this session\n"), (1, ""),
                      (5, ""), (1, "something else\n"))  # fmt: skip
     answers = [z.choose(REQ, "Allow for this session") for _ in range(5)]
-    assert answers == [YES, EXTRA, NO, NO, NO]
+    assert answers == [YES, EXTRA, NO, ABORT, NO]  # 5: its timeout
     assert "--extra-button=Allow for this session" in calls[0]
     assert "--default-cancel" in calls[0]
 
@@ -184,18 +184,70 @@ def test_zenity_extra_button(fake_run):
 def test_yad_and_kdialog_codes(fake_run):
     from sesscred.prompt import gui
 
-    calls = fake_run((0, ""), (2, ""), (1, ""), (252, ""))
+    calls = fake_run((0, ""), (2, ""), (1, ""), (252, ""), (70, ""))
     y = gui.YadPrompter()
-    assert [y.choose(REQ, "Session") for _ in range(4)] == [YES, EXTRA, NO, NO]
+    # 252: Escape or closed; 70: its timeout.
+    assert [y.choose(REQ, "Session") for _ in range(5)] == [
+        YES, EXTRA, NO, NO, ABORT,
+    ]  # fmt: skip
     assert "--button=Session:2" in calls[0]
-    calls = fake_run((0, ""), (1, ""), (2, ""), (None, ""))
+    # kdialog sets no default: Qt's is "yes", so "yes" is Deny; Escape
+    # gives 2, a Cancel button that says no, always there so that Escape
+    # cannot reach Allow. "Allow for this session" does not fit: once.
+    shown = "winId: 41943047\n"  # --print-winid: the dialog appeared
+    calls = fake_run((1, shown), (0, shown), (2, shown), (None, ""))
     k = gui.KdialogPrompter()
-    assert [k.choose(REQ, "Session") for _ in range(4)] == [YES, EXTRA, NO, NO]
+    assert [k.choose(REQ, "Session") for _ in range(4)] == [
+        YES, NO, NO, ABORT,
+    ]  # fmt: skip
+    assert "--print-winid" in calls[0]
     assert "--warningyesnocancel" in calls[0]
-    assert calls[0][calls[0].index("--cancel-label") + 1] == "Deny"
+    assert "--warningyesno" not in calls[0]
+    assert calls[0][calls[0].index("--yes-label") + 1] == "Deny"
+    assert calls[0][calls[0].index("--no-label") + 1] == "Allow"
+    assert calls[0][calls[0].index("--cancel-label") + 1] == "Cancel"
+    calls = fake_run((2, shown))
+    assert k.confirm(REQ) is False  # Escape, closing or Cancel
+    assert "--warningyesnocancel" in calls[0]
+    # A third button that grants nothing goes where Escape lands.
+    import dataclasses
+
+    safe = dataclasses.replace(REQ, extra_safe=True)
+    calls = fake_run((2, ""), (0, ""))
+    assert [k.choose(safe, "Cancel") for _ in range(2)] == [EXTRA, NO]
+    assert "--warningyesnocancel" in calls[0]
+    assert calls[0][calls[0].index("--cancel-label") + 1] == "Cancel"
     # Without an extra button: the plain question, as before.
     fake_run((1, ""))
     assert gui.ZenityPrompter().choose(REQ) == NO
+
+
+def test_failed_dialogs_are_no_answer(fake_run):
+    from sesscred.prompt import gui
+
+    fake_run((255, ""), (-11, ""))
+    assert [gui.ZenityPrompter().choose(REQ, "S") for _ in range(2)] == [
+        ABORT, ABORT,
+    ]  # fmt: skip
+    fake_run((255, ""), (-11, ""))
+    assert [gui.YadPrompter().choose(REQ, "S") for _ in range(2)] == [
+        ABORT, ABORT,
+    ]  # fmt: skip
+    fake_run((255, ""), (-11, ""))
+    assert [gui.KdialogPrompter().choose(REQ) for _ in range(2)] == [
+        ABORT, ABORT,
+    ]  # fmt: skip
+
+
+def test_kdialog_exit_1_without_a_dialog_is_not_allow(fake_run):
+    from sesscred.prompt import gui
+
+    # Qt exits 1 for an option it does not know, before any dialog.
+    fake_run((1, ""), (1, "Unknown option 'print-winid'.\n"))
+    k = gui.KdialogPrompter()
+    assert [k.choose(REQ) for _ in range(2)] == [ABORT, ABORT]
+    fake_run((1, ""))
+    assert k.confirm(REQ) is False
 
 
 def test_tty_s_means_session(monkeypatch):
@@ -222,6 +274,67 @@ def test_tty_s_means_session(monkeypatch):
         os.close(master)
         os.close(slave)
     assert answers == [EXTRA, YES, NO, NO]  # "s" without the choice: no
+
+
+def test_tty_ctrl_c_is_no_answer(monkeypatch):
+    from sesscred.prompt import tty
+
+    master, slave = os.openpty()
+    monkeypatch.setattr(tty, "TTY", os.ttyname(slave))
+    monkeypatch.setattr(tty._Terminal, "flush_input", lambda self: None)
+
+    def interrupted(self, echo):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tty._Terminal, "readline", interrupted)
+    try:
+        answer = tty.TtyPrompter().choose(REQ, "Cancel")
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert answer == ABORT
+
+
+def test_tty_without_a_terminal_is_no_answer(monkeypatch, tmp_path):
+    from sesscred.prompt import tty
+
+    monkeypatch.setattr(tty, "TTY", str(tmp_path / "gone"))
+    assert tty.TtyPrompter().choose(REQ, "Cancel") == ABORT
+    assert tty.TtyPrompter().confirm(REQ) is False
+
+
+def test_tty_names_a_default_other_than_deny(monkeypatch):
+    import dataclasses
+    import select
+
+    from sesscred.prompt import tty
+
+    master, slave = os.openpty()
+    monkeypatch.setattr(tty, "TTY", os.ttyname(slave))
+    monkeypatch.setattr(tty._Terminal, "flush_input", lambda self: None)
+    shown = b""
+    try:
+        for req in (
+            REQ,
+            dataclasses.replace(REQ, accept="Type it", reject="Try again"),
+        ):
+            os.write(master, b"\n")
+            tty.TtyPrompter().choose(req, "Cancel")
+            while select.select([master], [], [], 0.05)[0]:
+                shown += os.read(master, 4096)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert b"[y/c/N] " in shown
+    assert b"Type it? [y/c/N=Try again] " in shown
+
+
+def test_tty_extra_key_follows_the_label():
+    from sesscred.prompt.tty import extra_key
+
+    assert extra_key("Allow for this session") == "s"
+    assert extra_key("Try again") == "t"
+    assert extra_key("Yes, but") == "s"  # y, n and m are taken
 
 
 # Engine ----------------------------------------------------------------------

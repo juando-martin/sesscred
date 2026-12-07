@@ -1003,6 +1003,25 @@ old = config.read_text() if config.exists() else ""
 w.vars["name"].set("other")
 w.update()
 assert "disabled" not in w.save.state()
+# The wheel passing over a choice does not change it.
+def descendants(parent):
+    out = list(parent.winfo_children())
+    for child in list(out):
+        out += descendants(child)
+    return out
+combos = [x for x in descendants(w.right)
+          if isinstance(x, view.ttk.Combobox)]
+assert any(str(x.cget("textvariable")) == str(w.vars["permission"])
+           for x in combos)
+for box in combos:
+    if "disabled" in box.state():
+        continue
+    before = box.get()
+    for event, kw in (("<Button-5>", {}), ("<MouseWheel>", {"delta": -120}),
+                      ("<Button-4>", {}), ("<MouseWheel>", {"delta": 120})):
+        box.event_generate(event, **kw)
+        root.update()
+        assert box.get() == before, (str(box), event, box.get(), before)
 config.write_text(old + " ")
 config.chmod(0o600)
 w._save()
@@ -1053,6 +1072,18 @@ errors = []
 view.messagebox.showerror = lambda title, text, **kw: errors.append(text)
 w._font_chosen("not-a-font")
 assert errors and "not a Tk font description" in errors[-1]
+# What Tk 9 may read back from the chooser: a tuple, or not a list.
+w._font_chosen(("DejaVu Sans", 13))
+assert chosen[-1] == "DejaVu Sans 13", chosen
+errors.clear()
+w._font_chosen(13)
+assert errors and "not a Tk font description" in errors[-1]
+# The chooser is given a family with spaces as one item.
+spec = fonts.description("DejaVu Sans 14")
+assert root.tk.call("font", "actual", spec, "-size") == 14
+root.tk.call("tk", "fontchooser", "configure", "-font", spec)
+assert fonts.from_tk(root, root.tk.call(
+    "tk", "fontchooser", "configure", "-font")) == "DejaVu Sans 14"
 w._write_font = original_write_font
 w._confirm = lambda *a: (_ for _ in ()).throw(AssertionError("no change"))
 w._write_font(old_font)
@@ -1068,6 +1099,59 @@ w._write_font("DejaVu Sans 17")
 assert m.cfg.font == "DejaVu Sans 17", m.cfg.font
 assert fonts.current(root).rsplit(None, 1)[1] == "17"
 assert "fixed" not in fonts.font.nametofont("TkDefaultFont").actual()["family"]
+# The family is the one configured, not what Tk renders it with.
+default = fonts.font.nametofont("TkDefaultFont")
+default.configure(family="Helvetica")
+assert fonts.current(root) == "Helvetica 17", fonts.current(root)
+# Ctrl+plus keeps the family written in [look].
+steps = []
+w._write_font = steps.append
+w._font_step(1)
+w._font_step(-1)
+assert steps == ["DejaVu Sans 18", "DejaVu Sans 16"], steps
+# A desktop alias Tk does not list is not written: the face shown is.
+default.configure(family="sans-serif")
+assert not fonts.current(root).startswith("sans-serif"), fonts.current(root)
+w._write_font = original_write_font
+# At the size limit, a [look] family Tk substitutes changes nothing.
+w._confirm = lambda summary, notes, diff: True
+w._write_font("NoSuchFont 24")
+assert m.cfg.font == "NoSuchFont 24", m.cfg.font
+w._confirm = lambda *a: (_ for _ in ()).throw(AssertionError("no change"))
+w._font_step(1)
+# OK in the chooser with nothing changed: Tk gives the face it renders.
+helvetica = fonts.font.Font(root=root, family="Helvetica", size=24).actual()
+w._font_chosen((helvetica["family"], 24))
+w._confirm = lambda summary, notes, diff: True
+w._write_font("dejavu sans 17")
+assert m.cfg.font == "dejavu sans 17", m.cfg.font
+w._confirm = lambda *a: (_ for _ in ()).throw(AssertionError("no change"))
+w._font_chosen("{DejaVu Sans} 17")
+asked = []
+w._confirm = lambda summary, notes, diff: asked.append(diff) or True
+w._font_chosen("{DejaVu Sans} 18")
+assert asked and m.cfg.font == "DejaVu Sans 18", m.cfg.font
+# Tk 9 reads the choice back; an error doing so is shown.
+class Failing:
+    def __init__(self, tk):
+        self.real = tk
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+    def call(self, *args):
+        if args[:2] == ("tk", "fontchooser"):
+            raise view.tk.TclError("no chooser")
+        return self.real.call(*args)
+real_tk = w.root.tk
+w.root.tk = Failing(real_tk)
+errors.clear()
+try:
+    w._font_chosen()
+finally:
+    w.root.tk = real_tk
+assert errors == ["no chooser"], errors
+w._confirm = lambda summary, notes, diff: True
+w._write_font("DejaVu Sans 17")
+assert m.cfg.font == "DejaVu Sans 17", m.cfg.font
 root.destroy()
 root = view.Root(className="victim")
 again = view.Window(root, model.Model())
@@ -1092,6 +1176,67 @@ root.destroy()
         env = dict(os.environ, DISPLAY=display, HOME=str(tmp_path),
                    PYTHONPATH=os.path.dirname(__file__))  # fmt: skip
         subprocess.run([sys.executable, "-c", code], env=env, check=True)
+    finally:
+        server.terminate()
+        server.wait()
+
+
+@pytest.mark.skipif(not shutil.which("Xvfb"), reason="Xvfb is missing")
+def test_confirmation_shows_every_line(home, tmp_path):
+    """What a change does is never hidden below the text's edge: a
+    single red note, headings and wrapped lines included."""
+    code = """
+from sesscred.editor import model, view
+root = view.Root(className="victim")
+w = view.Window(root, model.Model())
+root.update()
+seen, heights = [], []
+def look(tries=100):
+    top = [x for x in root.winfo_children() if isinstance(x, view.tk.Toplevel)]
+    if not top or not top[-1].grab_status():  # fitted once it grabs
+        if not tries:
+            raise SystemExit("the confirmation never showed")
+        root.after(100, look, tries - 1)
+        return
+    top = top[-1]
+    try:
+        text = [x for x in top.winfo_children()[0].winfo_children()
+                if isinstance(x, view.tk.Text)][0]
+        top.update()
+        # The last line with text, wholly inside the text's area.
+        info = text.dlineinfo(text.index("end - 2 chars linestart"))
+        inner = (text.winfo_height() - int(text.cget("pady"))
+                 - int(text.cget("borderwidth"))
+                 - int(text.cget("highlightthickness")))
+        seen.append(info is not None and info[1] + info[3] <= inner)
+        heights.append(int(text.cget("height")))
+    finally:
+        row = top.winfo_children()[1]
+        [x for x in row.winfo_children()
+         if x.cget("text") == "Cancel"][0].invoke()
+for notes, summary in (
+    (("Appearance only: this changes no credential permission.",),
+     ["Look: Font Helvetica 14 -> Helvetica 15"]),
+    (("a",), ["x" * 300, "", "last"]),
+):
+    root.after(100, look)
+    measured = len(seen)
+    assert w._confirm(summary, notes, ()) is False
+    assert len(seen) == measured + 1, "not measured"
+    assert seen[-1], (notes, summary)  # the last line is wholly shown
+assert heights[0] == 5, heights  # note, blank, head, line: 72 of 80 px
+root.destroy()
+"""
+    display = f":{90 + os.getpid() % 100}"
+    server = subprocess.Popen(
+        ["Xvfb", display, "-nolisten", "tcp"], stderr=subprocess.DEVNULL
+    )
+    try:
+        time.sleep(2)
+        env = dict(os.environ, DISPLAY=display, HOME=str(tmp_path),
+                   PYTHONPATH=os.path.dirname(__file__))  # fmt: skip
+        subprocess.run([sys.executable, "-c", code], env=env, check=True,
+                       timeout=120)  # fmt: skip
     finally:
         server.terminate()
         server.wait()

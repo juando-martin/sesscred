@@ -9,6 +9,7 @@ touching the kernel keyring.
 """
 
 import itertools
+import secrets
 import time
 
 from . import Cache
@@ -27,6 +28,7 @@ class MemoryCache(Cache):
     def __init__(self):
         self._entries = {}
         self._id = f"memory-{next(_ids)}"
+        self._secret = secrets.token_bytes(32)
         self.puts = []
 
     def _live(self):
@@ -71,6 +73,7 @@ class MemoryCache(Cache):
         """Remove every entry; return the count."""
         n = len(self._live())
         self._entries.clear()
+        self._secret = secrets.token_bytes(32)
         return n
 
     def entries(self):
@@ -79,3 +82,7 @@ class MemoryCache(Cache):
             (e.info() for e in self._live().values()),
             key=lambda i: (i.domain, i.user),
         )
+
+    def secret(self):
+        """Return this cache's random refusal-digest key."""
+        return self._secret

@@ -64,7 +64,9 @@ sesscred run -- COMMAND             # COMMAND gets a private cache
 
 A *domain* is any name you choose: a host name, `myhost[sudo]`, a
 service name. On a terminal, passwords are printed as `********`; they
-are only printed when the output goes to a pipe or a file.
+are only printed when the output goes to a pipe or a file. When the
+same script asks again for a credential it got less than a minute
+before, sesscred asks you whether the last password was wrong.
 
 Exit status: 0 success, 1 no credential (not found, cancelled or
 refused), 2 usage or configuration error, 3 other errors.
@@ -169,7 +171,8 @@ several, or `"*"` for any) offers, after you type a credential, to keep
 it there: a form shows what will be stored (label and collection, or
 URL and group), and by default it is stored only once the password has
 worked (sudo or ssh did not ask again). A wrong stored password is
-updated in place after a retry, when you agree. `sesscred save DOMAIN`
+updated in place after a retry, when you agree; until then it is not
+handed out again in this session. `sesscred save DOMAIN`
 stores a cached credential at any time.
 
 **Password-manager tools.** A `[store.NAME]` with `type = "command"`
@@ -191,7 +194,9 @@ that looks like a host name is searched even without a lookup.
 Other tables: `[prompt]` (`ui = ["zenity", "kdialog", "yad", "tty"]`,
 `timeout = 120`), `[session]` (`name`, for independent caches like
 `-n NAME`), `[store.keepassxc]` (`unlock = true` to show KeePassXC's
-unlock dialog, `socket`, `timeout`), `[store.secretservice]`
+unlock dialog, `unlock_wait` seconds for it, `socket`, `timeout`;
+any store may have `start`, the command that opens it),
+`[store.secretservice]`
 (`unlock`, `timeout`, `search`, `collection` for saved items; lookups
 `secretservice = "SERVICE"` or `{ ATTR = "VALUE" }`), `[store.NAME]`
 with `type = "..."` for a second instance of a store, and `wrappers`

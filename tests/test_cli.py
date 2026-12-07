@@ -98,6 +98,28 @@ def test_typed_then_cached_list_forget(env, tmp_path):
     assert run(env, "get", "host.example", "--no-input").returncode == 1
 
 
+def test_ssh_key_asks_for_a_passphrase_and_a_retry_says_why(env):
+    key = "/home/alice/.ssh/id_ed25519[ssh]"
+    child = spawn(env, sh(env, "get", key, "alice"))
+    child.expect("passphrase of the ssh key /home/alice/.ssh/id_ed25519\r")
+    child.expect("Passphrase: ")
+    child.sendline("old")
+    child.expect(pexpect.EOF)
+    assert "refused" not in child.before
+    child = spawn(env, sh(env, "get", key, "alice", "--retry"))
+    child.expect("The last passphrase was refused.")
+    child.expect("Passphrase: ")
+    child.sendline("new")
+    child.expect(pexpect.EOF)
+    # Nothing cached to forget: still a retry, and said so.
+    child = spawn(env, sh(env, "get", "h3", "alice", "--retry"))
+    child.expect("password of alice for h3")
+    child.expect("The last password was refused.")
+    child.expect("Password: ")
+    child.sendline("pw")
+    child.expect(pexpect.EOF)
+
+
 def test_password_masked_on_terminal(env):
     child = spawn(env, sh(env, "get", "h2", "alice"))
     child.expect("Password: ")
