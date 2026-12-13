@@ -57,6 +57,8 @@ requires. The test suite:
 * tests the kernel keyring backend for real, KeePassXC against a fake
   server using real NaCl encryption, and the command end to end through
   a pseudo-terminal;
+* drives the GTK3 editor and sesscred's own dialogs under Xvfb, and
+  skips those tests without Xvfb or PyGObject;
 * skips the documentation build when Sphinx is not installed.
 
 Run it under both the oldest supported Python (3.11) and a current one.
@@ -65,7 +67,8 @@ Manual tests
 ------------
 
 Some behaviour needs a real desktop session and cannot run in CI:
-graphical dialogs (zenity, kdialog, yad), the first KeePassXC
+graphical dialogs (sesscred's own, zenity, kdialog, yad) and the
+editor on a real desktop, the first KeePassXC
 association and its unlock dialog, ``sudo -A`` with a wrong password
 first, ssh password and passphrase prompts, and helpers such as
 password typers. Test them in your own session before a release, with

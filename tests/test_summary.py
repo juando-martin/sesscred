@@ -24,16 +24,16 @@ def test_nothing():
 
 def test_a_setting_of_a_table():
     old = "[defaults]\ncache = true\n"
-    assert changes(old, '[defaults]\ncache = "8h"\ntrusted = ["t"]\n') == [
+    assert changes(old, '[defaults]\ncache = "8h"\nstores = ["t"]\n') == [
         "Defaults: Keep it for true → 8h",
-        "Defaults: Always allow these requesters not set → t",
+        "Defaults: Look it up in not set → t",
     ]
     assert changes(old, "[defaults]\n") == [
         "Defaults: Keep it for true → not set"
     ]
-    assert changes(old, "[defaults]\ntrusted = []\n") == [
+    assert changes(old, "[defaults]\nstores = []\n") == [
         "Defaults: Keep it for true → not set",
-        "Defaults: Always allow these requesters not set → none",
+        "Defaults: Look it up in not set → none",
     ]
 
 
@@ -44,22 +44,20 @@ def test_tables_by_their_meaning():
     assert changes("[session]\nname = 'x'\n", "") == [
         "Cache: Cache name x → not set"
     ]
-    assert changes("", 'scope_limits = ["/usr/bin/wm"]\n') == [
-        "General: Stop inspecting at not set → /usr/bin/wm"
-    ]
+    assert changes("", "version = 1\n") == ["General: version not set → 1"]
     assert changes("", '[look]\nfont = "Ubuntu 12"\n') == [
         "Look: Font not set → Ubuntu 12"
     ]
 
 
 def test_named_tables():
-    old = '[requester.t]\nchain = ["t"]\n'
-    new = '[requester.t]\nchain = ["t", "sudo"]\n[store.p]\ntype = "command"\n'
+    old = '[recognize.t]\npath = "t"\nrole = "tool"\n'
+    new = old.replace("tool", "wrapper") + '[store.p]\ntype = "command"\n'
     assert changes(old, new) == [
-        'Requester "t": Processes t → t, sudo',
+        'Recognize "t": role tool → wrapper',
         'Store "p": added: type command',
     ]
-    assert changes(old, "") == ['Requester "t": removed']
+    assert changes(old, "") == ['Recognize "t": removed']
     command = """\
 [store.pass]
 type = "command"
@@ -118,7 +116,7 @@ def test_long_values_are_cut():
 def test_file_lines():
     import os
 
-    from sesscred.editor.view import _file_lines
+    from sesscred.editor.texts import file_lines as _file_lines
 
     home = os.path.expanduser("~")
     diff = [f"--- {home}/c.toml", f"+++ {home}/c.toml", "@@ -1 +1 @@", "-a"]

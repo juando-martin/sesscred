@@ -9,7 +9,9 @@ from sesscred.config import EXAMPLE, explain, load, parse
 from sesscred.errors import ConfigError
 
 GOOD = """
-wrappers = ["chronic"]
+[recognize.chronic]
+path = "chronic"
+role = "wrapper"
 
 [session]
 name = "work"
@@ -20,27 +22,16 @@ timeout = 30
 
 [defaults]
 stores = ["keepassxc"]
-confirm = true
-trusted = ["typer"]
 
 [[credential]]
 domain = "myhost[sudo]"
 user = "alice"
 keepassxc = { url = "http://myhost.example", title = "My laptop" }
-trusted = ["typer", "mount"]
 
 [[credential]]
 domain = ["example.com", "*.example.com"]
 keepassxc = "https://example.com"
 cache = "8h"
-confirm = false
-
-[requester.typer]
-chain = ["typer"]
-
-[requester.mount]
-label = "Mount script"
-chain = ["mount-nas.sh", "...", { path = "sudo", args = "-A *" }]
 
 [store.keepassxc]
 unlock = false
@@ -50,20 +41,18 @@ unlock = false
 def test_good_config():
     cfg = parse(GOOD)
     assert cfg.name == "work" and cfg.ui == ("tty",) and cfg.timeout == 30
-    assert [w.text for w in cfg.wrappers] == ["chronic"]
-    assert set(cfg.requesters) == {"typer", "mount"}
+    assert [e.name for e in cfg.recognize] == ["chronic"]
+    assert cfg.recognize[0].role == "wrapper"
     assert cfg.store_settings("keepassxc")["unlock"] is False
     assert cfg.font is None
 
     r = cfg.resolve("myhost[sudo]")
     assert r.user == "alice" and r.user_origin == "block"
-    assert r.policy.otherwise == "ask"
-    assert r.policy.origins["otherwise"] == "[defaults]"
-    assert r.policy.trusted == ("typer", "mount")
+    assert r.policy.origins["stores"] == "[defaults]"
     assert r.lookups["keepassxc"]["title"] == "My laptop"
 
     r = cfg.resolve("api.example.com", "bob")
-    assert r.policy.ttl == 8 * 3600 and r.policy.otherwise == "allow"
+    assert r.policy.ttl == 8 * 3600
     assert r.lookups["keepassxc"] == {"url": "https://example.com"}
 
     r = cfg.resolve("other")
@@ -80,8 +69,8 @@ def test_block_user_must_match_when_given():
 def test_empty_config_is_defaults():
     cfg = parse("")
     p = cfg.resolve("x").policy
-    assert (p.cache, p.otherwise, p.input) == (True, "ask", True)
-    assert p.stores == () and p.origins["otherwise"] == "built-in"
+    assert (p.cache, p.input, cfg.otherwise) == (True, True, "ask")
+    assert p.stores == () and p.origins["cache"] == "built-in"
 
 
 def test_font_look_setting():
@@ -102,10 +91,11 @@ def test_bad_font_look_setting(value):
     "text,fragment",
     [
         ("[defualts]\n", 'did you mean "defaults"'),
-        ("[defaults]\notherwize = \"ask\"\n", 'did you mean "otherwise"'),
-        ("[defaults]\nconfirm = 1\n", "expected true or false"),
+        ("[defaults]\ncahce = true\n", 'did you mean "cache"'),
+        ("[defaults]\nconfirm = true\n", "Convert the file"),
+        ("[defaults]\ninput = 1\n", "expected true or false"),
         ("[defaults]\ncache = \"8 hours\"\n", "invalid duration"),
-        ("[defaults]\ntrusted = [\"nobody\"]\n", "no [requester.nobody]"),
+        ("[defaults]\ntrusted = [\"nobody\"]\n", "now rules"),
         ("[defaults]\nstores = [\"keepasxc\"]\n", "is installed"),
         ("[credential]\ndomain = \"x\"\n", "double brackets"),
         ("[[credential]]\nuser = \"x\"\n", 'missing required key "domain"'),
@@ -114,13 +104,14 @@ def test_bad_font_look_setting(value):
          'did you mean "title"'),
         ("[[credential]]\ndomain = \"x\"\ncahce = true\n",
          'did you mean "cache"'),
-        ("[requester.a]\nlabel = \"x\"\n", 'missing required key "chain"'),
-        ("[requester.a]\nchain = [\"...\"]\n", "at least one pattern"),
-        ("[requester.a]\nchain = [{ pth = \"x\" }]\n", 'did you mean "path"'),
-        ("[prompt]\nui = [\"gtk\"]\n", "expected one of"),
+        ("[requester.a]\nchain = [\"a\"]\n", "tools/convert-rules.py"),
+        ("wrappers = []\n", 'role = \"wrapper\"'),
+        ("[recognize.a]\npath = \"a\"\n", "role: expected"),
+        ("[recognize.a]\npth = \"a\"\n", 'did you mean "path"'),
+        ("[prompt]\nui = [\"qt\"]\n", "expected one of"),
         ("[prompt]\ntimeout = 1\n", "between 5 and 3600"),
         ("[session]\nbackend = \"memory\"\n", "expected one of"),
-        ("version = 2\n", "only version = 1"),
+        ("version = 3\n", "expected 1 or 2"),
         ("[store.nope]\n", "no store named"),
         ("x = [\n", "invalid TOML"),
     ],
@@ -133,7 +124,7 @@ def test_problems_are_reported(text, fragment):
 
 def test_all_problems_reported_at_once():
     with pytest.raises(ConfigError) as e:
-        parse('[defaults]\nconfirm = 1\ncache = "x"\n[prompt]\ntimeout = 0\n')
+        parse('[defaults]\ninput = 1\ncache = "x"\n[prompt]\ntimeout = 0\n')
     assert len(e.value.problems) == 3
 
 
@@ -182,8 +173,10 @@ def test_explain_shows_origins():
     text = "\n".join(lines)
     assert "[[credential]] #1" in text
     assert "User: alice  (from the block)" in text
-    assert "(block #1)" in text and "([defaults])" in text
+    assert "([defaults])" in text and "otherwise: ask" in text
     assert 'keepassxc: { url = "http://myhost.example"' in text
+    text = "\n".join(explain(parse(GOOD), "www.example.com"))
+    assert "(block #2)" in text
 
 
 def test_relative_xdg_config_home_is_ignored(monkeypatch, tmp_path):

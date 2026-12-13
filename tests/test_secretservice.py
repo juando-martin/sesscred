@@ -10,14 +10,13 @@ import subprocess
 import time
 
 import pytest
-from helpers import no_confirm
+from helpers import allowing, requester
 
 from sesscred.cache.memory import MemoryCache
 from sesscred.config import parse
 from sesscred.engine import Engine
 from sesscred.errors import ConfigError, StoreUnavailable
 from sesscred.stores import Conflict
-from sesscred.requester import Requester
 from sesscred.stores import StoreContext, registry
 from sesscred.stores.secretservice import (
     CONVENTIONS,
@@ -405,10 +404,10 @@ def real_bus(monkeypatch):
 
 def engine(text):
     return Engine(
-        parse(no_confirm(text)),
+        allowing(text),
         cache=MemoryCache(),
         prompter=None,
-        requester=Requester((), ()),
+        requester=requester(),
     )
 
 
@@ -614,8 +613,8 @@ def test_real_engine_saves_what_was_typed(keyring, real_bus):
             return ["" if f.key != "when" else "now" for f in fields]
 
     text = '[defaults]\nstores = ["secretservice"]\nsave = ["secretservice"]\n'
-    e = Engine(parse(no_confirm(text)), cache=MemoryCache(), prompter=Typist(),
-               requester=Requester((), ()))  # fmt: skip
+    e = Engine(allowing(text), cache=MemoryCache(), prompter=Typist(),
+               requester=requester())  # fmt: skip
     assert e.get("nas.example.com").credential == ("alice", "typed-pw")
     (item,) = keyring.get_all_items()
     assert item.get_secret() == b"typed-pw"

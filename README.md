@@ -23,11 +23,13 @@ $ sudo -A systemctl restart nginx     # with SUDO_ASKPASS=sesscred-askpass
   stores can be added as plug-ins).
 - **You decide who gets what.** A credential can require your approval
   before it is released, also from the cache; the dialog shows which
-  program is asking. Programs can be trusted or blocked per domain.
+  program is asking. Rules allow, ask or deny by program, arguments,
+  sudo command and where it was started (terminal, cron...).
 - **sudo and ssh helper.** `sesscred-askpass` answers sudo and ssh
   password and passphrase prompts, and notices a wrong password.
-- **Simple configuration.** One optional TOML file, checked strictly,
-  with `sesscred config explain` to show how any domain is handled.
+- **Simple configuration.** Optional TOML files, checked strictly,
+  with `sesscred config explain` and `sesscred rule explain` to show how
+  any domain is handled.
 
 sesscred is a safety and convenience tool, not a security boundary:
 other programs running as you could read the cache directly. It keeps
@@ -40,10 +42,16 @@ command lines.
 pip install "sesscred[keepassxc]"     # or: pipx install "sesscred[keepassxc]"
 pip install "sesscred[secretservice]" # the desktop keyring (gnome-keyring, ...)
 pip install "sesscred[keyring]"       # the python-keyring backend
+pip install "sesscred[edit]"          # sesscred edit (also needs PyGObject)
 ```
 
-Python 3.11 or later on Linux. Dialogs use `zenity`, `kdialog` or `yad`
-when a display is available, otherwise the terminal. For KeePassXC,
+Python 3.11 or later on Linux. Dialogs are sesscred's own (GTK3, with
+PyGObject: `python3-gi`), else `zenity`, `kdialog` or `yad` when a
+display is available, otherwise the terminal. PyGObject comes from your
+system (`python3-gi`, `gir1.2-gtk-3.0`), so install sesscred where it
+can see it (`pipx install --system-site-packages`, or a virtual
+environment made with `--system-site-packages`); without it, sesscred
+uses zenity and the editor does not open. For KeePassXC,
 enable *Browser Integration* in its settings; the first time, KeePassXC
 asks you to approve the connection. The `secretservice` store reads
 the desktop keyring (gnome-keyring, KWallet 6, KeePassXC's Secret
@@ -122,8 +130,6 @@ Optional: `~/.config/sesscred/config.toml` (or `$SESSCRED_CONFIG`, or
 ```toml
 [defaults]                    # every domain...
 stores = ["keepassxc"]       # ask KeePassXC before asking you
-otherwise = "ask"             # ask me before handing out a password
-trusted = ["backup"]          # ...except to these requesters
 
 [[credential]]                # ...unless the first matching block says otherwise
 domain = "myhost[sudo]"
@@ -134,37 +140,52 @@ keepassxc = { url = "https://myhost.example", title = "My laptop" }
 domain = ["example.com", "*.example.com"]
 keepassxc = "https://example.com"
 cache = "8h"
-
-[requester.backup]            # who asks: processes, outermost first
-label = "Nightly backup"
-chain = ["backup.sh", "sudo"] # backup.sh ran sudo, which asked sesscred
 ```
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `stores` | `[]` | Password stores to ask, in order. |
 | `cache` | `true` | `true`: until logout; `false`: never; `"8h"`: at most that long. |
-| `otherwise` | `"ask"` | If no requester decides: `"ask"`, `"allow"` or `"deny"`. |
-| `trusted` | `[]` | Requesters that need no confirmation. |
-| `blocked` | `[]` | Requesters always refused. |
 | `input` | `true` | Whether you may be asked to type it. |
 
 Each setting comes from the first `[[credential]]` block matching the
 domain (and user), else from `[defaults]`, else the default above. In
-domains and requester patterns `*` is the only wildcard, so
-`myhost[sudo]` means exactly that.
+domains and patterns `*` is the only wildcard, so `myhost[sudo]` means
+exactly that.
 
-**Permissions.** A `[requester.NAME]` may list domains it is refused
-(`deny`), that need your "yes" (`ask`) or that it gets without asking
-(`allow`). Of the requesters that match, the highest `priority` (default
-50) decides; `trusted` beats them all except a `final = true` deny.
+**Rules.** Who gets which credential is in `rules.toml`, beside
+`config.toml`: one list, where the first rule that fits decides, and
+`otherwise` when none does (`sesscred rule example` prints one):
 
-**Requesters.** `chain` lists processes from the outside in; the last one
-is the process that called sesscred, and `"..."` stands for any number of
-processes in between. A pattern with `/` matches a full path, otherwise a
-program or script name; `{ path = "rsync", args = "*backup*" }` also
-matches arguments. Run `sesscred requester` from your script to see how
-sesscred sees it.
+```toml
+otherwise = "ask"             # ask me before handing out a password
+
+[program.backup]
+label = "Nightly backup"      # shown in dialogs
+path = "~/bin/backup.sh"
+
+[[rule]]                      # backup.sh may run sudo rsync, from cron
+program = "backup"
+tool = "sudo"
+command = "rsync *"
+from = "cron"
+domain = "myhost[sudo]"
+action = "allow"
+```
+
+A rule can also want the program's arguments (`args`), the program that
+started it (`under`) and the user. Run `sesscred requester` from your
+script to see how sesscred sees it, and `sesscred rule explain DOMAIN`
+to see which rule decides. Packages can add rules for their own programs
+in `rules.d`, which ask until you approve them.
+
+Rules come mostly from dialogs: choose *always…* in a confirmation (an
+**Always…** button in zenity, yad and the terminal) and sesscred shows
+the narrowest rule for that request, which **Always allow** or **Always
+deny** adds to `rules.toml`. `sesscred edit` opens a window to review
+and change the rules, see recent requests and make rules from them,
+change the configuration, and forget cached passwords; every change is
+shown in words before it is written, and comments are kept.
 
 **Saving what you type.** `save = ["secretservice"]` (or `"keepassxc"`,
 several, or `"*"` for any) offers, after you type a credential, to keep
@@ -191,7 +212,7 @@ scheme is given), `title` picks the entry by title, and `login` is the
 KeePassXC user name when it differs from the one asked for. A domain
 that looks like a host name is searched even without a lookup.
 
-Other tables: `[prompt]` (`ui = ["zenity", "kdialog", "yad", "tty"]`,
+Other tables: `[prompt]` (`ui = ["gtk", "zenity", "kdialog", "yad", "tty"]`,
 `timeout = 120`), `[session]` (`name`, for independent caches like
 `-n NAME`), `[store.keepassxc]` (`unlock = true` to show KeePassXC's
 unlock dialog, `unlock_wait` seconds for it, `socket`, `timeout`;
@@ -199,9 +220,10 @@ any store may have `start`, the command that opens it),
 `[store.secretservice]`
 (`unlock`, `timeout`, `search`, `collection` for saved items; lookups
 `secretservice = "SERVICE"` or `{ ATTR = "VALUE" }`), `[store.NAME]`
-with `type = "..."` for a second instance of a store, and `wrappers`
-(extra programs to look through, like `env` and `timeout` already
-are).
+with `type = "..."` for a second instance of a store, and
+`[recognize.NAME]` (what a process is when sesscred cannot tell: an
+interpreter and which argument is its program, a wrapper to look
+through, a tool, or where requests start).
 
 ```sh
 sesscred config check               # every problem, with suggestions

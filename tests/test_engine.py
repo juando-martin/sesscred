@@ -3,7 +3,7 @@
 import os
 
 import pytest
-from helpers import no_confirm
+from helpers import allowing, requester
 
 from sesscred.cache import make_entry
 from sesscred.cache.memory import MemoryCache
@@ -11,7 +11,6 @@ from sesscred.config import parse
 from sesscred.engine import Asker, Engine, Status
 from sesscred.errors import StoreUnavailable
 from sesscred.prompt import Answer, Prompter
-from sesscred.requester import Requester
 from sesscred.stores import Found, Store
 
 
@@ -83,15 +82,19 @@ def reset_table():
     unregister("table")
 
 
-def make(text="", answers=(), confirms=(), names=(), cache=None, **kw):
-    cfg = parse(no_confirm(text))
+#: The rules of tests that need a confirmation.
+ASK = 'otherwise = "ask"\n'
+
+
+def make(text="", answers=(), confirms=(), rules="", cache=None,
+         who=None, **kw):  # fmt: skip
+    cfg = allowing(text, rules)
     prompter = FakePrompter(answers, confirms)
-    defs = tuple(d for d in cfg.definitions if d.name in names)
     engine = Engine(
         cfg,
         cache=cache or MemoryCache(),
         prompter=prompter,
-        requester=Requester((), defs),
+        requester=who or requester(),
         stores={"table": Table},
         **kw,
     )
@@ -99,7 +102,8 @@ def make(text="", answers=(), confirms=(), names=(), cache=None, **kw):
 
 
 TABLE = '[defaults]\nstores = ["table"]\n'
-REQS = '\n[requester.a]\nchain = ["a"]\n[requester.b]\nchain = ["b"]\n'
+#: Programs a and b.
+PROGRAMS = '[program.a]\npath = "/bin/a"\n[program.b]\npath = "/bin/b"\n'
 
 
 def test_typed_credential_is_cached():
@@ -154,7 +158,7 @@ def test_block_user_and_lookup_passed_to_store():
 
 def test_confirm_from_store_and_cache():
     Table.data[("host", None)] = Found("alice", "s3")
-    e, p = make(TABLE + "confirm = true\n", confirms=[True, False])
+    e, p = make(TABLE, rules=ASK, confirms=[True, False])
     assert e.get("host").ok
     assert p.asked[0][0] == "confirm"
     # Cached credentials still need confirmation; "no" denies.
@@ -165,26 +169,28 @@ def test_confirm_from_store_and_cache():
 
 def test_refusal_ends_the_query():
     Table.data[("host", None)] = Found("alice", "s3")
-    e, p = make(TABLE + "confirm = true\n", answers=[Answer("alice", "x")])
+    e, p = make(TABLE, rules=ASK, answers=[Answer("alice", "x")])
     r = e.get("host")
     assert r.status is Status.DENIED
     assert [k for k, _ in p.asked] == ["confirm"]  # no password dialog
     assert e.cache.entries() == []
 
 
-def test_trusted_and_blocked():
+def test_allow_and_deny_rules():
     Table.data[("host", None)] = Found("alice", "s3")
-    text = TABLE + 'confirm = true\ntrusted = ["a"]\nblocked = ["b"]\n' + REQS
-    e, p = make(text, names=("a",))
+    rules = (ASK + PROGRAMS + '[[rule]]\nprogram = "b"\naction = "deny"\n'
+             '[[rule]]\nprogram = "a"\naction = "allow"\n')  # fmt: skip
+    e, p = make(TABLE, rules=rules, who=requester("/bin/a"))
     assert e.get("host").ok and not p.asked
     Table.calls = []
-    e, p = make(text, names=("b",), answers=[Answer("alice", "x")])
+    e, p = make(TABLE, rules=rules, who=requester("/bin/b"),
+                answers=[Answer("alice", "x")])  # fmt: skip
     r = e.get("host")
     assert r.status is Status.DENIED and not p.asked and not Table.calls
 
 
 def test_typed_credential_needs_no_confirmation():
-    e, p = make("[defaults]\nconfirm = true\n", answers=[Answer("u", "p")])
+    e, p = make(rules=ASK, answers=[Answer("u", "p")])
     assert e.get("host").ok
     assert [k for k, _ in p.asked] == ["credentials"]
 
@@ -199,12 +205,12 @@ def test_no_input():
 
 def test_no_dialog_fails_closed():
     Table.data[("host", None)] = Found("alice", "s3")
-    cfg = parse(TABLE + "confirm = true\n")
+    cfg = allowing(TABLE, ASK)
     e = Engine(
         cfg,
         cache=MemoryCache(),
         prompter=None,
-        requester=Requester((), ()),
+        requester=requester(),
         stores={"table": Table},
     )
     assert e.get("host").status is Status.DENIED
@@ -362,10 +368,10 @@ def test_guess_retry_without_dialog_warns_and_malformed_state_is_ignored(
     e, _ = make(TABLE, cache=cache, asker=Asker(123, 456), guess_retries=True)
     assert e.get("host").ok
     no_ui = Engine(
-        parse(no_confirm(TABLE)),
+        allowing(TABLE),
         cache=cache,
         ui=None,
-        requester=Requester((), ()),
+        requester=requester(),
         asker=Asker(123, 456),
         guess_retries=True,
     )
@@ -533,12 +539,12 @@ def test_every_store_with_a_refused_password_is_named(handouts, monkeypatch):
     register("vault", Vault)
     Table.data[("host", None)] = Found("alice", "old", "NAS")
     try:
-        cfg = parse(no_confirm('[defaults]\nstores = ["table", "vault"]\n'))
+        cfg = allowing('[defaults]\nstores = ["table", "vault"]\n')
     finally:
         unregister("vault")
     prompter = FakePrompter([Answer("alice", "new")], ())
     e = Engine(cfg, cache=MemoryCache(), prompter=prompter,
-               requester=Requester((), ()),
+               requester=requester(),
                stores={"table": Table, "vault": Vault})  # fmt: skip
     assert e.get("host").source == "table"
     assert e.get("host", retry=True).credential.password == "new"
@@ -916,14 +922,14 @@ def test_the_last_round_still_says_a_refused_password(handouts, monkeypatch):
 
     register("vault", Vault)
     try:
-        cfg = parse(no_confirm('[defaults]\nstores = ["table", "vault"]\n'))
+        cfg = allowing('[defaults]\nstores = ["table", "vault"]\n')
     finally:
         unregister("vault")
     Table.data[("host", None)] = Found("alice", "old", "NAS")
     prompter = FakePrompter([Answer("alice", "new")],
                             [False] * STORE_ROUNDS)  # fmt: skip
     e = Engine(cfg, cache=MemoryCache(), prompter=prompter,
-               requester=Requester((), ()),
+               requester=requester(),
                stores={"table": Table, "vault": Vault})  # fmt: skip
     from sesscred import refusals
 
@@ -1113,10 +1119,12 @@ def test_denied_user_is_denied_before_a_refused_password(handouts):
     from sesscred import refusals
 
     # Without a user it is denied only provisionally: bob may have it.
-    text = (TABLE + 'otherwise = "deny"\n[requester.a]\nchain = ["a"]\n'
-            'allow = [{ domain = "host", user = "bob" }]\n')  # fmt: skip
+    rules = ('otherwise = "deny"\n[program.a]\npath = "/bin/a"\n'
+             '[[rule]]\nprogram = "a"\ndomain = "host"\nuser = "bob"\n'
+             'action = "allow"\n')  # fmt: skip
     Table.data[("host", None)] = Found("alice", "old")
-    e, p = make(text, names=("a",), answers=[Answer("alice", "x")])
+    e, p = make(TABLE, rules=rules, who=requester("/bin/a"),
+                answers=[Answer("alice", "x")])  # fmt: skip
     refusals.remember("host", "alice", refusals.digest(e.cache, "old"))
     assert e.get("host").status is Status.DENIED
     assert not p.asked
@@ -1244,7 +1252,7 @@ def test_injected_store_gets_its_defaults_and_name():
             cfg,
             cache=MemoryCache(),
             prompter=None,
-            requester=Requester((), ()),
+            requester=requester(),
             stores={"d": Defaults},
         )
         e.get("h")
@@ -1264,9 +1272,11 @@ def test_dialogs_show_the_terminal_of_the_whole_chain(tmp_path):
     add(tmp_path, 30, 20, ["bash", "-c", "x"], exe="/usr/bin/bash",
         tty_nr=(136 << 8) | 8)  # fmt: skip
     raw = tuple(process_chain(30, proc=str(tmp_path)))
-    kept = tuple(p for p in raw if p.kind != "interpreter")
-    req = R(kept, (), raw)
+    from sesscred.recognize import Facts, facts
+
+    req = R(facts(raw), raw)
     assert req.tty == "/dev/pts/8"
     assert "Terminal: /dev/pts/8" in req.describe()
+    empty = R(Facts(None, None, (), "unknown"))
     assert not any(line.startswith("Terminal") for line in
-                   R(kept[:0], (), raw[:0]).describe())  # fmt: skip
+                   empty.describe())  # fmt: skip

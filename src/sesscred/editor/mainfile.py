@@ -20,8 +20,8 @@ import tomllib
 from dataclasses import dataclass
 
 from ..config import parse
-from ..define import Refused, _inline, write
-from ..errors import ConfigError
+from .files import Refused, inline as _inline, write
+from ..errors import ConfigError, SesscredError
 from ..values import display
 
 #: The table array of the credential blocks.
@@ -48,7 +48,7 @@ def toml_key(key):
     """Write a key as TOML.
 
     Raises:
-        sesscred.define.Refused: It is not a string.
+        sesscred.editor.files.Refused: It is not a string.
     """
     if not isinstance(key, str):
         raise Refused(f"a key cannot be a {type(key).__name__}")
@@ -59,7 +59,7 @@ def toml_value(value):
     """Write a value as TOML, tables inline.
 
     Raises:
-        sesscred.define.Refused: TOML has no such value.
+        sesscred.editor.files.Refused: TOML has no such value.
     """
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -248,14 +248,14 @@ def _join(parts):
     return "".join(s.lead + s.body + s.gap for s in parts)
 
 
-def _groups(parts):
+def _groups(parts, name=BLOCKS):
     """The credential blocks, as (first, end) in ``parts``: with their
     sub-tables, if these follow."""
     out = []
     for i, s in enumerate(parts):
-        if s.path == (BLOCKS,) and s.array:
+        if s.path == (name,) and s.array:
             out.append((i, i + 1))
-        elif s.path[:1] == (BLOCKS,) and out and out[-1][1] == i:
+        elif s.path[:1] == (name,) and out and out[-1][1] == i:
             out[-1] = (out[-1][0], i + 1)
     return out
 
@@ -292,12 +292,16 @@ class MainFile:
     credential blocks, counting from 0, ``("credential", 0)``.
     """
 
+    #: The table array whose tables are blocks that can be added,
+    #: removed and moved.
+    BLOCKS = BLOCKS
+
     def __init__(self, text):
         """Args:
             text: What was read from the file, ``""`` if there is none.
 
         Raises:
-            sesscred.define.Refused: It is not valid TOML.
+            sesscred.editor.files.Refused: It is not valid TOML.
         """
         #: What was read.
         self.old = text
@@ -366,11 +370,11 @@ class MainFile:
         """The index of the section of a place; None if it has none."""
         path = tuple(p for p in where if isinstance(p, str))
         first, end = 0, len(parts)
-        if where[:1] == (BLOCKS,):
+        if where[:1] == (self.BLOCKS,):
             if len(where) < 2 or not isinstance(where[1], int):
                 return None
-            groups = _groups(parts)
-            blocks = self.data.get(BLOCKS, ())
+            groups = _groups(parts, self.BLOCKS)
+            blocks = self.data.get(self.BLOCKS, ())
             if len(groups) != len(blocks) or not 0 <= where[1] < len(groups):
                 return None
             first, end = groups[where[1]]
@@ -381,7 +385,7 @@ class MainFile:
         """Set a key, making its table if there is none.
 
         Raises:
-            sesscred.define.Refused: It cannot be done.
+            sesscred.editor.files.Refused: It cannot be done.
         """
         _check_place(where)
         value = _plain(value)
@@ -463,7 +467,7 @@ class MainFile:
             if last + 1 < len(parts) and not s.gap.startswith(("\n", "\r")):
                 s.gap = "\n" + s.gap
             new = _join(parts)
-        elif where[:1] == (BLOCKS,):
+        elif where[:1] == (self.BLOCKS,):
             raise Refused("there is no such block")
         else:
             sep = "" if _blank_end(text) else "\n"
@@ -484,10 +488,10 @@ class MainFile:
         """The index of the last section that a new table at ``where``
         must follow: the last of its nearest parent that has a header,
         or of the credential block it is in; None if there is none."""
-        if where[:1] == (BLOCKS,):
+        if where[:1] == (self.BLOCKS,):
             if self._section(parts, where[:2]) is None:
                 return None
-            return _groups(parts)[where[1]][1] - 1
+            return _groups(parts, self.BLOCKS)[where[1]][1] - 1
         for k in range(len(where) - 1, 0, -1):
             i = self._section(parts, where[:k])
             if i is not None:
@@ -548,7 +552,7 @@ class MainFile:
         """Take a key out, if it is there.
 
         Raises:
-            sesscred.define.Refused: It cannot be done.
+            sesscred.editor.files.Refused: It cannot be done.
         """
         _check_place(where)
         table = self._at(self.data, where)
@@ -616,11 +620,11 @@ class MainFile:
         """The (sections, credential blocks).
 
         Raises:
-            sesscred.define.Refused: They are not all ``[[credential]]``.
+            sesscred.editor.files.Refused: They are not all ``[[credential]]``.
         """
         parts = sections(_ended(self.text))
-        groups = _groups(parts)
-        blocks = self.data.get(BLOCKS, [])
+        groups = _groups(parts, self.BLOCKS)
+        blocks = self.data.get(self.BLOCKS, [])
         if not isinstance(blocks, list) or len(groups) != len(blocks):
             raise Refused("the file has credentials that are not blocks")
         return parts, groups
@@ -633,7 +637,7 @@ class MainFile:
             index: Its place, counting from 0; by default, the last.
 
         Raises:
-            sesscred.define.Refused: It cannot be done.
+            sesscred.editor.files.Refused: It cannot be done.
         """
         table = _plain(table)
         parts, groups = self._blocks()
@@ -641,8 +645,8 @@ class MainFile:
         if not 0 <= index <= len(groups):
             raise Refused("there is no such place")
         data = copy.deepcopy(self.data)
-        data.setdefault(BLOCKS, []).insert(index, table)
-        block = toml_table((BLOCKS, index), table)
+        data.setdefault(self.BLOCKS, []).insert(index, table)
+        block = toml_table((self.BLOCKS, index), table)
         if index < len(groups):
             s = parts[groups[index][0]]
             s.lead = block + "\n" + s.lead
@@ -657,15 +661,15 @@ class MainFile:
         """Remove a credential block, with the comments directly above.
 
         Raises:
-            sesscred.define.Refused: It cannot be done.
+            sesscred.editor.files.Refused: It cannot be done.
         """
         parts, groups = self._blocks()
         if not 0 <= index < len(groups):
             raise Refused("there is no such block")
         data = copy.deepcopy(self.data)
-        del data[BLOCKS][index]
-        if not data[BLOCKS]:
-            del data[BLOCKS]
+        del data[self.BLOCKS][index]
+        if not data[self.BLOCKS]:
+            del data[self.BLOCKS]
         self._accept(lambda: _without(parts, *groups[index]), data, FEWER)
 
     def move_block(self, index, to):
@@ -676,7 +680,7 @@ class MainFile:
             to: Its new place.
 
         Raises:
-            sesscred.define.Refused: It cannot be done.
+            sesscred.editor.files.Refused: It cannot be done.
         """
         parts, groups = self._blocks()
         order = list(range(len(groups)))
@@ -684,7 +688,7 @@ class MainFile:
             raise Refused("there is no such block")
         order.insert(to, order.pop(index))
         data = copy.deepcopy(self.data)
-        data[BLOCKS] = [data[BLOCKS][i] for i in order]
+        data[self.BLOCKS] = [data[self.BLOCKS][i] for i in order]
         texts = []
         for first, end in groups:
             whole = _join(parts[first:end])
@@ -705,10 +709,10 @@ class MainFile:
             path: The file, whose requester files count too.
 
         Raises:
-            sesscred.define.Refused: It would be invalid, and why.
+            sesscred.editor.files.Refused: It would be invalid, and why.
         """
         try:
-            return parse(self.text, path, requester_files=True)
+            return parse(self.text, path, rule_files=True)
         except ConfigError as e:
             raise Refused("; ".join(e.problems)) from None
 
@@ -728,8 +732,8 @@ class MainFile:
         """Write the file, if it is still what was read.
 
         Raises:
-            sesscred.define.Changed: It is not.
-            sesscred.define.Refused: It would be invalid, or it cannot be
+            sesscred.editor.files.Changed: It is not.
+            sesscred.editor.files.Refused: It would be invalid, or it cannot be
                 written.
         """
         self.config(path)
@@ -746,7 +750,7 @@ def _check_place(where):
     """Refuse a place with a negative index.
 
     Raises:
-        sesscred.define.Refused: It has one.
+        sesscred.editor.files.Refused: It has one.
     """
     if any(isinstance(p, int) and p < 0 for p in where):
         raise Refused("there is no such block")
@@ -782,7 +786,7 @@ def _tomlkit():
     """The tomlkit module.
 
     Raises:
-        sesscred.define.Refused: It is missing.
+        sesscred.editor.files.Refused: It is missing.
     """
     try:
         import tomlkit
@@ -791,3 +795,75 @@ def _tomlkit():
             "changing the file needs tomlkit; install sesscred[edit]"
         ) from None
     return tomlkit
+
+
+class RulesFile(MainFile):
+    """``rules.toml`` being changed, keeping its comments, as
+    :class:`MainFile` does the configuration file: its blocks are the
+    ``[[rule]]`` tables, and places are ``("program", "NAME")``,
+    ``("approved",)``, ``()`` for ``otherwise``, and ``("rule", 0)``.
+    """
+
+    BLOCKS = "rule"
+
+    def config(self, path):
+        """The rules with the changes, with the package files beside
+        ``path``.
+
+        Returns:
+            sesscred.rulefiles.RuleSet: The rules.
+
+        Raises:
+            sesscred.editor.files.Refused: They would be invalid, and why.
+        """
+        from pathlib import Path
+
+        from .. import rulefiles
+
+        problems = []
+        rules = rulefiles.load(
+            Path(path).parent, problems, main_data=self.text.encode("utf-8")
+        )
+        if problems:
+            raise Refused("; ".join(problems))
+        return rules
+
+    def save(self, path):
+        """Write the file under the rules lock, if it is still what was
+        read (:func:`sesscred.rulefiles.change`).
+
+        Raises:
+            sesscred.editor.files.Changed: It is not.
+            sesscred.editor.files.Refused: It would be invalid, or it
+                cannot be written.
+        """
+        from pathlib import Path
+
+        from .. import rulefiles
+        from .files import Changed
+
+        self.config(path)
+        if self.text == self.old:
+            return
+        path = Path(path)
+        try:
+            raw = rulefiles.read_main(path)
+        except ValueError as e:
+            raise Refused(str(e)) from None
+        now = "" if raw is None else raw.decode("utf-8", "replace")
+        if now != self.old:
+            raise Changed(f"{path} changed meanwhile; nothing written")
+        expected = None if raw is None else rulefiles.digest(raw)
+        data = tomllib.loads(self.text)
+        try:
+            rulefiles.change(
+                path.parent,
+                lambda _: copy.deepcopy(data),
+                expected,
+                edit_text=lambda _: self.text,
+            )
+        except rulefiles.Stale as e:
+            raise Changed(str(e)) from None
+        except (SesscredError, OSError) as e:  # invalid, locked, unreadable
+            raise Refused(str(e)) from None
+        self.old = self.text

@@ -23,19 +23,28 @@ Query flow and policy
 .. automodule:: sesscred.refusals
    :members:
 
-.. automodule:: sesscred.policy
-   :members:
-
 .. automodule:: sesscred.config
    :members:
 
-.. automodule:: sesscred.reqfiles
+Rules
+-----
+
+.. automodule:: sesscred.rules
+   :members:
+
+.. automodule:: sesscred.rulefiles
+   :members:
+
+.. automodule:: sesscred.always
    :members:
 
 Requesters
 ----------
 
 .. automodule:: sesscred.process
+   :members:
+
+.. automodule:: sesscred.recognize
    :members:
 
 .. automodule:: sesscred.requester
@@ -47,25 +56,19 @@ Requesters
 .. automodule:: sesscred.editor.model
    :members:
 
+.. automodule:: sesscred.editor.files
+   :members:
+
 .. automodule:: sesscred.editor.mainfile
    :members:
 
 .. automodule:: sesscred.editor.general
    :members:
 
-.. automodule:: sesscred.editor.general_view
-   :members:
-
 .. automodule:: sesscred.editor.cached
    :members:
 
-.. automodule:: sesscred.editor.cached_view
-   :members:
-
 .. automodule:: sesscred.editor.help
-   :members:
-
-.. automodule:: sesscred.editor.blocks_view
    :members:
 
 .. automodule:: sesscred.editor.credentials

@@ -15,7 +15,10 @@ def add(
     comm=None,
     tty_nr=0,
     start=None,
+    uid=None,
 ):
+    """A process; ``uid`` is its effective user: by default root when
+    ``exe`` is None (as for sudo), else ours."""
     d = root / str(pid)
     d.mkdir(parents=True)
     comm = comm or os.path.basename(argv[0])[:15]
@@ -25,6 +28,11 @@ def add(
     )
     (d / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + " 0 0\n")
     (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+    if uid is None:
+        uid = 0 if exe is None else os.geteuid()
+    (d / "status").write_text(
+        f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+    )
     if exe is not None:
         os.symlink(exe, d / "exe")
     if cwd is not None:

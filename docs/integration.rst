@@ -6,15 +6,16 @@ Choosing an interface
 
 * **The command** (``sesscred get``) is the interface for shell
   scripts and other programs. It owns configuration loading, dialogs
-  and exit statuses, and identifies its *parent* process as the
-  requester.
+  and exit statuses, and takes its *parent* process for the program
+  asking.
 * **The askpass helper** (``sesscred-askpass``) is for ``sudo -A`` and
-  ``ssh`` only; it identifies sudo or ssh as the requester.
+  ``ssh`` only; sudo or ssh is the tool, and the program is what ran
+  it.
 * **The library** (:func:`sesscred.get_credentials`) is for Python
-  programs. It identifies the *calling process itself* as the
-  requester, so requester definitions should name the Python script.
+  programs. It takes the *calling process itself* for the program
+  asking, so rules should name the Python script.
 
-All three apply the same configuration and policy, and may show
+All three apply the same configuration and rules, and may show
 dialogs or ask KeePassXC. None of them should be called while holding
 a lock another sesscred dialog could need.
 
@@ -93,9 +94,9 @@ Unattended use
 credential; the command fails with status 1 when it is not cached and
 no store has it. Confirmations the configuration requires are still
 asked, because the configuration demands them; with no display and no
-terminal they are refused. To let a job run unattended, list its
-requester in ``trusted``, give it an ``allow``, or set ``otherwise =
-"allow"`` for its domains. Without any of these sesscred asks.
+terminal they are refused. To let a job run unattended, give it a rule
+with ``action = "allow"`` (``from = "cron"`` or ``"service"`` keeps it
+to the job). Without one sesscred asks.
 
 Cron jobs and ``systemd --user`` services do not share the login's
 cache (see :doc:`getting-started`).

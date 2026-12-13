@@ -14,7 +14,7 @@ import select
 import termios
 import time
 
-from . import ABORT, CHOICE, EXTRA, MORE, NO, YES, Answer, Prompter
+from . import ABORT, ALWAYS, CHOICE, EXTRA, MORE, NO, YES, Answer, Prompter
 from ..values import display
 
 #: The controlling terminal device.
@@ -131,6 +131,7 @@ class TtyPrompter(Prompter):
 
     name = "tty"
     has_more = True
+    has_always = True
 
     @classmethod
     def usable(cls):
@@ -183,11 +184,12 @@ class TtyPrompter(Prompter):
         """Ask ``Allow? [y/N]`` after discarding pending input."""
         return self.choose(req) == YES
 
-    def choose(self, req, extra=None, more=None):
+    def choose(self, req, extra=None, more=None, always=None):
         """Ask ``Allow? [y/N]``, with a key for the extra answer
-        (:func:`extra_key`) and ``m`` for ``more``; the default is
-        named when it is not Deny (``[y/c/N=Try again]``). Pending
-        input is discarded first. No terminal is no answer."""
+        (:func:`extra_key`), ``m`` for ``more`` and ``a`` for
+        ``always``; the default is named when it is not Deny
+        (``[y/c/N=Try again]``). Pending input is discarded first. No
+        terminal is no answer."""
         term = _open(req)
         if term is None:  # the terminal went away: no answer
             return ABORT
@@ -197,7 +199,8 @@ class TtyPrompter(Prompter):
             accept = display(req.accept, 40)
             keys = "y"
             extra_letter = extra_key(extra) if extra else None
-            for key, label in ((extra_letter, extra), ("m", more)):
+            choices = ((extra_letter, extra), ("m", more), ("a", always))
+            for key, label in choices:
                 if label:
                     term.write(f"({key}: {display(label, 60)})\n")
                     keys += "/" + key
@@ -211,6 +214,8 @@ class TtyPrompter(Prompter):
                 return EXTRA
             if more and answer == "m":
                 return MORE
+            if always and answer == "a":
+                return ALWAYS
             return NO
         except _FAILED:
             term.say("\nNo answer.\n")

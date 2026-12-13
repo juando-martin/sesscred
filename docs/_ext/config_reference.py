@@ -63,7 +63,6 @@ def _schemas():
         "policy": config.POLICY,
         "session": config.SESSION,
         "prompt": config.PROMPT,
-        "requester": config.REQUESTER,
         "keepassxc": KeePassXCStore.SETTINGS,
         "secretservice": SecretServiceStore.SETTINGS,
         "command": CommandStore.SETTINGS,

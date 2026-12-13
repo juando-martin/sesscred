@@ -8,8 +8,10 @@ Requirements
 * A login with a session keyring of its own. Most distributions create
   one through ``pam_keyinit`` or the display manager; ``sesscred get``
   says so if yours does not (see `Sessions`_).
-* For dialogs: ``zenity``, ``kdialog`` or ``yad`` when a display is
-  available, otherwise the terminal. On X11, ``xdotool`` (optional)
+* For dialogs: PyGObject and GTK3 (``python3-gi``, ``gir1.2-gtk-3.0``)
+  for sesscred's own, or ``zenity``, ``kdialog`` or ``yad``, when a
+  display is available; otherwise the terminal. The editor needs
+  PyGObject. On X11, ``xdotool`` (optional)
   gives each dialog the keyboard focus when it opens.
 * For KeePassXC: *Settings → Browser Integration* enabled, and the
   ``keepassxc`` extra (PyNaCl).
@@ -26,6 +28,22 @@ Install sesscred as a command for your user, for example::
    # with the desktop keyring too: 'sesscred[keepassxc,secretservice]'
 
 This provides ``sesscred`` and ``sesscred-askpass``.
+
+sesscred's own dialogs and the editor need PyGObject, which comes from
+your system (``python3-gi`` and ``gir1.2-gtk-3.0`` in Debian). A
+``pipx`` or ``uv tool`` environment does not see it, so give it the
+system's packages::
+
+   pipx install --system-site-packages 'sesscred[keepassxc,edit]'
+
+or use a virtual environment made with ``--system-site-packages``
+(``python3 -m venv --system-site-packages DIR`` or ``uv venv
+--system-site-packages DIR``). Installing PyGObject itself with pip
+works too, but builds it, which needs the GObject introspection and
+cairo development packages. Without PyGObject sesscred uses zenity,
+kdialog, yad or the terminal, and ``sesscred edit`` says it cannot
+open. The ``edit`` extra (tomlkit) lets the editor change keys that are
+already in your files.
 
 First use
 ---------
@@ -126,9 +144,15 @@ Write a commented example and adapt it::
    sesscred config check
    sesscred config explain 'myhost[sudo]'
 
+Who gets which credential is in ``rules.toml``, beside it::
+
+   sesscred rule example > ~/.config/sesscred/rules.toml
+   chmod 600 ~/.config/sesscred/rules.toml
+
 See :doc:`configuration` for every setting. ``sesscred requester``, run
 from a script, shows how sesscred sees the processes asking, to help
-writing requester definitions.
+writing rules; ``sesscred rule explain DOMAIN`` shows which rule
+decides.
 
 Bash completion
 ---------------

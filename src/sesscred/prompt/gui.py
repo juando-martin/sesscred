@@ -34,6 +34,7 @@ import threading
 from ..values import display
 from . import (
     ABORT,
+    ALWAYS,
     CHOICE,
     EXTRA,
     MORE,
@@ -279,6 +280,7 @@ class ZenityPrompter(_Tool):
 
     name = program = "zenity"
     has_more = True
+    has_always = True
 
     def _base(self, req):
         """Arguments common to every zenity dialog."""
@@ -303,15 +305,15 @@ class ZenityPrompter(_Tool):
         """A question with Allow/Deny buttons, Deny focused."""
         return self.choose(req) == YES
 
-    def choose(self, req, extra=None, more=None):
-        """A question, Deny focused; the extra button prints its label
-        (and exits 1, like Deny, which prints nothing)."""
+    def choose(self, req, extra=None, more=None, always=None):
+        """A question, Deny focused; the extra buttons print their
+        labels (and exit 1, like Deny, which prints nothing)."""
         # Its own width would be a few words per line.
         args = ["--question", *self._base(req), f"--text={pango(req.text())}",
                 "--width=720",
                 "--default-cancel", f"--ok-label={req.accept}",
                 f"--cancel-label={req.reject}"]  # fmt: skip
-        for label in filter(None, (extra, more)):
+        for label in filter(None, (extra, more, always)):
             args.append(f"--extra-button={label}")
         status, out = self.run(args, req)
         if status == 0:
@@ -320,6 +322,8 @@ class ZenityPrompter(_Tool):
             return EXTRA
         if more and status == 1 and out.strip() == more:
             return MORE
+        if always and status == 1 and out.strip() == always:
+            return ALWAYS
         if _no_answer(status, ZENITY_TIMEOUT):
             return ABORT
         return NO
@@ -368,6 +372,7 @@ class YadPrompter(_Tool):
 
     name = program = "yad"
     has_more = True
+    has_always = True
 
     def _base(self, req):
         """Arguments common to every yad dialog."""
@@ -418,9 +423,9 @@ class YadPrompter(_Tool):
         """A question with Deny/Allow buttons."""
         return self.choose(req) == YES
 
-    def choose(self, req, extra=None, more=None):
-        """Buttons Deny (1), the extra ones (2, 3) and Allow (0); Escape
-        and closing give other codes, which mean Deny."""
+    def choose(self, req, extra=None, more=None, always=None):
+        """Buttons Deny (1), the extra ones (2, 3, 4) and Allow (0);
+        Escape and closing give other codes, which mean Deny."""
         args = [*self._base(req), "--image=dialog-question",
                 self._text(req),
                 f"--button={_button(req.reject)}:1"]  # fmt: skip
@@ -428,6 +433,8 @@ class YadPrompter(_Tool):
             args.append(f"--button={_button(extra)}:2")
         if more:
             args.append(f"--button={_button(more)}:3")
+        if always:
+            args.append(f"--button={_button(always)}:4")
         args.append(f"--button={_button(req.accept)}:0")
         status, _ = self.run(args, req)
         if status == 0:
@@ -436,6 +443,8 @@ class YadPrompter(_Tool):
             return EXTRA
         if more and status == 3:
             return MORE
+        if always and status == 4:
+            return ALWAYS
         if _no_answer(status, YAD_TIMEOUT):
             return ABORT
         return NO

@@ -3,12 +3,48 @@
 """Shared helpers of the tests."""
 
 
-def no_confirm(text):
-    """Configuration text with ``confirm = false`` in [defaults], unless
-    it sets what to do: the default until 0.6, which the tests of other
-    features use."""
-    if "confirm =" in text or "otherwise =" in text:
-        return text
-    if "[defaults]\n" in text:
-        return text.replace("[defaults]\n", "[defaults]\nconfirm = false\n", 1)
-    return "defaults = { confirm = false }\n" + text
+def with_rules(cfg, rules="", allow=True):
+    """A configuration with the rules of ``rules`` (rules.toml text).
+    Unless that sets ``otherwise``, it is "allow" (``allow``): what the
+    tests of other features need."""
+    from sesscred.rulefiles import from_text
+
+    if allow and "otherwise =" not in rules:
+        rules = 'otherwise = "allow"\n' + rules
+    cfg.rules = from_text(rules)
+    return cfg
+
+
+def allowing(text, rules=""):
+    """Configuration text parsed, with rules as for :func:`with_rules`."""
+    from sesscred.config import parse
+
+    return with_rules(parse(text), rules)
+
+
+def step(path, *args, verified=True, role="program"):
+    """A :class:`~sesscred.recognize.Step` of a program at ``path``."""
+    from sesscred.process import Process
+    from sesscred.recognize import Recognized, Step
+
+    name = path.rsplit("/", 1)[-1]
+    process = Process(
+        pid=1000, ppid=1, start=1, comm=name[:15],
+        exe=path if verified else None, argv=(path, *args), cwd="/",
+        tty_nr=0, path=path, args=" ".join(args), kind="program",
+        arg_list=tuple(args),
+    )  # fmt: skip
+    return Step(process, Recognized(role, path, tuple(args), verified))
+
+
+def requester(*steps, tool=None, command=(), origin="unknown"):
+    """A :class:`~sesscred.requester.Requester` of programs (``step``
+    results or paths, nearest first), asking through ``tool``."""
+    from sesscred.recognize import TOOL, Facts
+    from sesscred.requester import Requester
+
+    steps = tuple(s if not isinstance(s, str) else step(s) for s in steps)
+    tool_step = None
+    if tool is not None:
+        tool_step = step(f"/usr/bin/{tool}", *command, role=TOOL)
+    return Requester(Facts(tool, tool_step, steps, origin))

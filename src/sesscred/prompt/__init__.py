@@ -4,6 +4,7 @@
 
 A *prompter* asks the user something: a credential to type, a yes/no
 confirmation, free text for an askpass prompt. Implementations:
+:class:`~sesscred.prompt.gtk.GtkPrompter` (sesscred's own),
 :class:`~sesscred.prompt.gui.ZenityPrompter`,
 :class:`~sesscred.prompt.gui.KdialogPrompter`,
 :class:`~sesscred.prompt.gui.YadPrompter` and
@@ -127,6 +128,8 @@ YES, EXTRA, NO, MORE = "yes", "extra", "no", "more"
 #: dialog timed out or failed, or Ctrl-C in a terminal). A no for
 #: callers that need not tell it apart.
 ABORT = "abort"
+#: Also an answer of :meth:`Prompter.choose`: the ``always`` button.
+ALWAYS = "always"
 
 #: The kinds of a :class:`Field`, in order: free text; a value picked
 #: from ``choices`` (or typed, where the dialog allows); text shown but
@@ -204,6 +207,17 @@ class Prompter(abc.ABC):
     #: True if :meth:`choose` can show the ``more`` button; otherwise
     #: confirmations show everything at once.
     has_more = False
+    #: True if :meth:`choose` can show the ``always`` button.
+    has_always = False
+    #: True if :meth:`choose` takes ``remember=True``: in a
+    #: confirmation, the extra answer ("for this session") and
+    #: ``always`` are then a choice beside the yes and no buttons, and
+    #: an :data:`ALWAYS` answer says in :attr:`always_action` which of
+    #: them was pressed.
+    has_remember = False
+    #: ``"allow"`` or ``"deny"``: what the last :data:`ALWAYS` answer
+    #: chose, for a prompter with :attr:`has_remember`; else None.
+    always_action = None
 
     @classmethod
     @abc.abstractmethod
@@ -242,6 +256,10 @@ class Prompter(abc.ABC):
         yes (an "Allow for this session", say). No is the default:
         closing the dialog, a timeout or any error answer no.
 
+        A prompter with :attr:`has_always` also takes ``always=LABEL``,
+        the label of one more button, answered :data:`ALWAYS`; it is
+        only passed to those.
+
         Args:
             req: The :class:`Request`; ``accept`` and ``reject`` label
                 the yes and no buttons.
@@ -251,8 +269,9 @@ class Prompter(abc.ABC):
 
         Returns:
             str: :data:`YES`, :data:`EXTRA`, :data:`MORE`, :data:`NO`,
-            or :data:`ABORT` when no answer was given (where the dialog
-            can tell). The default implementation asks yes or no.
+            (:data:`ALWAYS`) or :data:`ABORT` when no answer was given
+            (where the dialog can tell). The default implementation asks
+            yes or no.
         """
         return YES if self.confirm(req) else NO
 
@@ -340,10 +359,12 @@ def have_program(name):
 
 def prompter_classes():
     """Return the prompter classes by their ``prompt.ui`` name."""
+    from .gtk import GtkPrompter
     from .gui import KdialogPrompter, YadPrompter, ZenityPrompter
     from .tty import TtyPrompter
 
     return {
+        "gtk": GtkPrompter,
         "zenity": ZenityPrompter,
         "kdialog": KdialogPrompter,
         "yad": YadPrompter,

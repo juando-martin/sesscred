@@ -14,7 +14,9 @@ import logging
 import time
 
 from .. import prompt as prompts
-from ..prompt import EXTRA, FORM_TRIES, INFO, MORE, YES, Request
+from ..errors import SesscredError
+from ..prompt import ALWAYS, EXTRA, FORM_TRIES, INFO, MORE, YES, Request
+from ..values import display
 from ..prompt.gui import GRACE
 from ..wording import lines
 from .base import AFTER_SAVE, DENY, ONCE, SESSION, UI, Confirm, Form
@@ -27,6 +29,12 @@ SESSION_LABEL = "Allow for this session"
 MORE_LABEL = "More…"
 #: The button of the whole confirmation that saves the request.
 SAVE_LABEL = "Save request"
+#: The button that proposes a rule, and the buttons of that proposal.
+ALWAYS_LABEL = "Always…"
+ALWAYS_ALLOW = "Always allow"
+ALWAYS_DENY = "Always deny"
+#: The default of the proposal, which goes back to the confirmation.
+BACK = "Cancel"
 #: Fewest seconds worth showing the whole confirmation after the short
 #: one; with less left, it is refused.
 MIN_DIALOG = 5
@@ -123,7 +131,7 @@ class LineUI(UI):
         subject's lines (or ``message``), and if ``full`` the details."""
         if message is None:
             message = "\n".join(lines(question.subject))
-        details = ()
+        details = tuple(notes)
         if full and question.details is not None:
             details = self._details(question.details, notes)
         return Request(
@@ -143,8 +151,6 @@ class LineUI(UI):
             out.append(f"From: {details.origin}")
         if details.permission is not None:
             out.append(f"Permission: {details.permission} ({details.reason})")
-        if details.overridden:
-            out.append("It overrides: " + ", ".join(details.overridden))
         return tuple(out) + tuple(details.processes)
 
     def _form_prompter(self):
@@ -158,9 +164,11 @@ class LineUI(UI):
 
     def _confirm(self, q):
         """A short dialog whose More… shows the whole of it, with Save
-        request; all within the question's timeout."""
+        request, and Always… that proposes a rule; all within the
+        question's timeout."""
         prompter = self.prompter
         extra = SESSION_LABEL if q.sessions else None
+        always = q.always if prompter.has_always else None
         deadline = time.monotonic() + q.timeout
         full = (
             self.details
@@ -168,31 +176,95 @@ class LineUI(UI):
             or q.timeout < AFTER_SAVE  # no time for two
         )
         save = q.save
-        answer = MORE
-        if not full:
-            req = self._request(q, False)
-            answer = prompter.choose(req, extra, MORE_LABEL)
-        notes, first = (), full
-        while answer == MORE:
+        notes, first = (), True
+        while True:
             left = deadline - time.monotonic()
             if notes:  # saved just now: ask again, whatever it takes
                 left = max(left, AFTER_SAVE)
             if not first and left < MIN_DIALOG:
                 log.warning("no time left to show more: refused")
                 return DENY
-            req = self._request(q, True, notes)
-            req = dataclasses.replace(req, timeout=max(1, round(left)))
+            req = self._request(q, full, notes)
+            if not first:
+                req = dataclasses.replace(req, timeout=max(1, round(left)))
             first = False
-            answer = prompter.choose(
-                req, extra, SAVE_LABEL if save is not None else None
-            )
-            if answer == MORE and save is None:
-                return DENY
+            more = MORE_LABEL if not full else (
+                SAVE_LABEL if save is not None else None
+            )  # fmt: skip
+            kw = {"always": ALWAYS_LABEL} if always is not None else {}
+            if prompter.has_remember:
+                kw["remember"] = True
+            answer = prompter.choose(req, extra, more, **kw)
+            if answer == MORE and not full:
+                full = True
+                continue
             if answer == MORE:
+                if save is None:
+                    return DENY
                 notes = (save(),)
                 save = None
+                continue
+            if answer == ALWAYS and always is not None:
+                result, note = self._always(q, always, deadline)
+                if result is not None:
+                    return result
+                full = True
+                if note:
+                    notes = (note,)
+                continue
+            break
         if answer == YES:
             return ONCE
         if answer == EXTRA and q.sessions:
             return SESSION
         return DENY
+
+    def _always(self, q, always, deadline):
+        """Show the rule "Always…" proposes; add it on a click. Returns
+        (the answer, None) once added, or (None, a note) to ask the
+        confirmation again: its default, Cancel, as for Enter, Escape
+        and a timeout, adds nothing."""
+        try:
+            proposal = always()
+        except SesscredError as e:
+            return None, f"No rule can be made: {display(str(e), 200)}"
+        except Exception as e:  # shown in the dialog, which goes on
+            log.warning("no rule proposed: %s", type(e).__name__)
+            return None, f"No rule can be made: {type(e).__name__}"
+        left = deadline - time.monotonic()
+        if left < MIN_DIALOG:
+            return None, ""
+        chosen = self.prompter.always_action
+        if chosen in ("allow", "deny"):
+            # The action was chosen with the rest: confirm the rule.
+            req = Request(
+                title=q.title, message="\n".join(proposal.lines),
+                timeout=max(1, round(left)),
+                accept=ALWAYS_ALLOW if chosen == "allow" else ALWAYS_DENY,
+                reject=BACK,
+            )  # fmt: skip
+            if self.prompter.choose(req) != YES:
+                return None, ""
+            action = chosen
+        else:
+            req = Request(
+                title=q.title, message="\n".join(proposal.lines),
+                timeout=max(1, round(left)), accept=ALWAYS_ALLOW,
+                reject=BACK,
+            )  # fmt: skip
+            answer = self.prompter.choose(req, ALWAYS_DENY)
+            if answer == YES:
+                action = "allow"
+            elif answer == EXTRA:
+                action = "deny"
+            else:
+                return None, ""
+        try:
+            message = proposal.add(action)
+        except SesscredError as e:
+            return None, f"Not added: {display(str(e), 200)}"
+        except Exception as e:  # shown in the dialog, which goes on
+            log.warning("rule not added: %s", type(e).__name__)
+            return None, f"Not added: {type(e).__name__}"
+        log.info("%s", display(message, 300))
+        return (ONCE if action == "allow" else DENY), None

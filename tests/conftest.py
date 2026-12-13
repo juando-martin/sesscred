@@ -31,10 +31,25 @@ def isolated_env(tmp_path, monkeypatch):
 
 @pytest.fixture
 def write_config(tmp_path):
-    def write(text, name="config.toml"):
-        path = tmp_path / name
+    """Write a configuration file, each in a directory of its own with
+    its rules file: ``rules`` (rules.toml text), else "otherwise" as
+    ``confirm = false`` or ``true`` in the text says (taken out of it),
+    else "allow"."""
+
+    def write(text, name="config.toml", rules=None):
+        base = tmp_path / ("conf-" + name.replace(".", "-"))
+        base.mkdir(mode=0o700, exist_ok=True)
+        path = base / name
+        if rules is None:
+            ask = "confirm = true\n" in text
+            text = text.replace("confirm = true\n", "")
+            text = text.replace("confirm = false\n", "")
+            rules = f'otherwise = "{"ask" if ask else "allow"}"\n'
         path.write_text(text)
         path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        found = base / "rules.toml"
+        found.write_text(rules)
+        found.chmod(stat.S_IRUSR | stat.S_IWUSR)
         return path
 
     return write

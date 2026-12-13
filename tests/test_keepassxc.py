@@ -6,7 +6,7 @@ import os
 import pytest
 
 from fakekpxc import FakeKeePassXC
-from helpers import no_confirm
+from helpers import allowing
 
 from sesscred.errors import StoreUnavailable
 from sesscred.runtime import runtime_dir, state_dir
@@ -384,7 +384,7 @@ def test_engine_saves_then_updates_in_keepassxc(server):
     from sesscred.config import parse
     from sesscred.engine import Engine
     from sesscred.prompt import Answer, Prompter
-    from sesscred.requester import Requester
+    from helpers import requester
 
     class User(Prompter):
         name = "user"
@@ -411,8 +411,8 @@ def test_engine_saves_then_updates_in_keepassxc(server):
     cache = MemoryCache()
 
     def engine():
-        return Engine(parse(no_confirm(text)), cache=cache, prompter=User(),
-                      requester=Requester((), ()))  # fmt: skip
+        return Engine(allowing(text), cache=cache, prompter=User(),
+                      requester=requester())  # fmt: skip
 
     assert engine().get("nas.example.com").credential == ("alice", "first")
     (entry,) = server.entries["https://nas.example.com"]

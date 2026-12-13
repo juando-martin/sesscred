@@ -1,0 +1,252 @@
+"""The GTK3 editor's window, driven without a person (under Xvfb)."""
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+import pytest
+
+pytest.importorskip("gi")
+
+from test_rules_edit import TEXT  # noqa: E402
+
+pytestmark = pytest.mark.skipif(
+    not shutil.which("Xvfb"), reason="Xvfb is missing"
+)
+
+CODE = r"""
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+from helpers import requester, step
+from sesscred import recent
+from sesscred.editor import gtk_common, gtk_view
+from sesscred.editor.model import Model
+
+recent.record("myhost[sudo]", "alice", requester(
+    step("/home/alice/bin/backup.sh"), tool="sudo", command=("ls",)),
+    "refused")
+w = gtk_view.Window(Model())
+w.show_all()
+def spin():
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+spin()
+page = w.rules
+assert [r.kind for r in page.rows] == ["rule", "rule", "otherwise"]
+# Change the second rule from the form.
+page.select(1)
+assert page.title.get_text() == "Rule 2"
+assert page.tool.get() == "sudo" and page.domain.get_text() == "myhost[sudo]"
+page.actions["ask"].set_active(True)
+page.apply()
+assert w.editor.table(1)["action"] == "ask" and w.save_button.get_sensitive()
+# An invalid form is refused and said.
+page.program.put("")
+page.args.set_text("[1,")
+page.apply()
+assert w.status.get_text().startswith("Not done: Arguments")
+# Move, duplicate, delete, otherwise.
+page.select(1); page.move(-1)
+assert w.editor.table(0)["domain"] == "myhost[sudo]"
+page.duplicate(); page.delete()
+page.select_row(len(page.rows) - 1)
+assert page.title.get_text() == "When no rule fits"
+page.actions["deny"].set_active(True); page.apply()
+assert w.editor.rules.otherwise == "deny"
+# Requests: a rule made from the recorded request.
+reqs = w.requests
+assert len(reqs.store) == 1 and reqs.store[0][4] == "ask (rule 1)"
+reqs.tree.get_selection().select_path(Gtk.TreePath(0))
+gtk_view.choose_action = lambda *a: "allow"
+assert reqs.make_rule() == "allow"
+assert "allow" in reqs.store[0][4]
+assert w.stack.get_visible_child() is page
+# Programs.
+progs = w.programs
+assert [p[0] for p in progs.programs] == ["nas", "backup.sh"]
+progs.new()
+progs.entries["name"].set_text("web")
+progs.entries["path"].set_text("/usr/bin/web")
+progs.apply()
+assert w.editor.data["program"]["web"] == {"path": "/usr/bin/web"}
+progs.select("nas"); progs.delete()
+assert w.status.get_text().startswith("Not done:")
+# Test a request.
+d = gtk_view.TestDialog(w)
+lines = d.run_test()
+assert lines[-1].startswith("Permission: allow"), lines
+d.destroy()
+# Save, with the confirmation answered.
+said = []
+def confirm(parent, q, lines, diff, warn=()):
+    said.append((lines, warn))
+    return True
+gtk_common.confirm = confirm
+assert w.save() and said[0][1]  # it gives without asking
+text = w.editor.path.read_text()
+assert "# Mine." in text and 'otherwise = "deny"' in text
+assert not w.save_button.get_sensitive() and w.status.get_text() == "Saved."
+w.destroy()
+print("GTK OK")
+"""
+
+
+def run(code, path):
+    """Run ``code`` under a new Xvfb, with the configuration ``path``."""
+    display = f":{150 + os.getpid() % 100}"
+    server = subprocess.Popen(
+        ["Xvfb", display, "-nolisten", "tcp"], stderr=subprocess.DEVNULL
+    )
+    try:
+        time.sleep(2)
+        env = dict(os.environ, DISPLAY=display, SESSCRED_CONFIG=str(path),
+                   PYTHONPATH=os.path.dirname(__file__))  # fmt: skip
+        out = subprocess.run([sys.executable, "-c", code], env=env,
+                             capture_output=True, text=True,
+                             timeout=120)  # fmt: skip
+        assert out.returncode == 0, out.stderr[-3000:]
+        assert "GTK OK" in out.stdout
+    finally:
+        server.terminate()
+        server.wait()
+
+
+def test_window(write_config, isolated_env):
+    run(CODE, write_config("", rules=TEXT))
+
+
+CONFIG = """\
+# Mine.
+[defaults]
+stores = ["pass"]
+
+[store.pass]  # the password manager
+type = "command"
+get = ["pass", "show", "{lookup}"]
+
+# The NAS.
+[[credential]]
+domain = "nas"
+cache = "1h"
+"""
+
+PAGES = r"""
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+from sesscred.cache import make_entry
+from sesscred.cache.memory import MemoryCache
+from sesscred.editor import gtk_common, gtk_view
+from sesscred.editor.model import Model
+
+answers = {"confirm": True, "ask": True}
+gtk_common.confirm = lambda *a, **k: answers["confirm"]
+gtk_common.ask = lambda *a, **k: answers["ask"]
+errors = []
+gtk_common.error = lambda parent, title, text: errors.append(text)
+cache = MemoryCache()
+for d, u in (("nas", "alice"), ("web", "")):
+    cache.put(make_entry(d, u, "secret", "typed"))
+w = gtk_view.Window(Model(), None, lambda backend, name: cache)
+w.show_all()
+path = w.model.path
+def text():
+    return open(path).read()
+
+# Passwords: the defaults row, then the blocks.
+p = w.passwords
+w.stack.set_visible_child(p)
+assert [r[1] for r in p.store_] == ["Defaults for every password", "nas"]
+p.select(0)
+assert p.title.get_text() == "Block #1" and p.fields["cache"].get() == "1h"
+p.fields["domain"].set_text("nas, web")
+p.update()
+assert p.save_button.get_sensitive() and p.dirty()
+assert p.save() and "nas" in text() and "web" in text()
+assert "# Mine." in text() and "# The NAS." in text()
+assert w.status.get_text() == "Saved." and not p.dirty()
+# A new block, added last, then moved first.
+p.add()
+assert p.title.get_text() == "New block (added last)"
+p.fields["domain"].set_text("db")
+p.fields["user"].this.set_active(True)
+p.fields["user"].entry.set_text("alice")
+p.update()
+assert p.save()
+p.select(1)
+assert p.move(-1)
+assert text().index('"db"') < text().index('"nas"')
+# Refused: no domain.
+p.select(0)
+p.fields["domain"].set_text("")
+p.update()
+assert not p.save_button.get_sensitive()
+assert "give at least one domain" in gtk_common.view_text(p.info)
+# Leaving a page with changes asks; no keeps it.
+answers["ask"] = False
+w.stack.set_visible_child(w.stores)
+assert w.stack.get_visible_child() is p and p.dirty()
+answers["ask"] = True
+p.discard()
+assert not p.dirty()
+# The defaults.
+p.select(-1)
+assert p.title.get_text() == "Defaults for every password"
+key = (("defaults",), "cache")
+p.fields[key].get_child().set_text("8h")
+p.update()
+assert p.save() and 'cache = "8h"' in text()
+# Remove the db block.
+p.select(0)
+assert p.remove() and '"db"' not in text()
+# Try a domain.
+p.try_domain.set_text("nas")
+assert any("nas" in line for line in p.try_request())
+
+# Stores: dangerous settings need the switch.
+s = w.stores
+w.stack.set_visible_child(s)
+get = s.fields[(("store", "pass"), "get")]
+assert not get.get_sensitive()
+w.dangerous.set_active(True)
+assert get.get_sensitive()
+w.dangerous.set_active(False)
+# Removing a store still used is refused.
+s.remove_store("pass")
+s.update()
+assert not s.save_button.get_sensitive()
+assert "Cannot be saved" in gtk_common.view_text(s.info)
+s.keep_store("pass")
+s.update()
+assert not s.dirty()
+s.new_name.set_text("kp")
+s.new_type.put("keepassxc")
+assert s.add_store() and (("store", "kp"), "type") not in s.fields
+assert any(k[0] == ("store", "kp") for k in s.fields)
+
+answers["ask"] = True
+s.discard()
+# Dialogs.
+d = w.dialogs
+w.stack.set_visible_child(d)
+d.fields[(("prompt",), "timeout")].set_text("30")
+d.update()
+assert d.save() and "timeout = 30" in text()
+
+# Cached: the session's settings and the entries.
+c = w.cached
+w.stack.set_visible_child(c)
+assert [tuple(r)[:2] for r in c.entries] == [("nas", "alice"), ("web", "")]
+c.tree.get_selection().select_all()
+assert c.forget() == 2 and c.note.get_text().startswith("Forgot 2.")
+assert len(c.entries) == 0
+w.destroy()
+print("GTK OK")
+"""
+
+
+def test_config_pages(write_config, isolated_env):
+    run(PAGES, write_config(CONFIG, rules='otherwise = "ask"\n'))

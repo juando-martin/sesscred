@@ -13,13 +13,17 @@ from sesscred import engine as engine_module
 from sesscred import wording
 from sesscred.cache import make_entry
 from sesscred.cache.memory import MemoryCache
-from sesscred.config import parse
+from helpers import allowing
+
 from sesscred.engine import Engine, Status
 from sesscred.errors import ConfigError
-from sesscred.policy import decide
 from sesscred.process import Process, describe_command
 from sesscred.prompt import EXTRA, MORE, NO, YES, Answer, Prompter, Request
-from sesscred.requester import Requester, matching
+from sesscred.recognize import TOOL, Table, facts
+from sesscred.rulefiles import from_text
+from sesscred.requester import Requester
+from sesscred.rules import Request as Asked
+from sesscred.rules import decide
 
 TTY = (136 << 8) | 3
 PIDS = itertools.count(100)
@@ -37,6 +41,11 @@ def proc(command, exe="", kind="program", path=None, tty=TTY):
         next(PIDS), 0, 1, os.path.basename(argv[0])[:15], exe, argv, "/", tty,
         path or exe or argv[0], " ".join(rest), kind,
     )  # fmt: skip
+
+
+def is_tool(p):
+    """True if sesscred takes ``p`` for a tool."""
+    return Table().recognize(p).role == TOOL
 
 
 def sudo(args):
@@ -175,83 +184,62 @@ def test_other_agents(command, expected):
 
 def test_a_wrapper_of_the_user_is_not_an_agent():
     mine = proc("sudo x", path="/home/u/bin/sudo")
-    assert not wording.is_agent(mine)
-    assert wording.what_for(mine) == "running: /home/u/bin/sudo x"
-    assert wording.is_agent(sudo("x")) and wording.is_agent(proc("ssh x"))
+    assert not is_tool(mine)
+    assert wording.what_for(mine, is_tool(mine)) == (
+        "running: /home/u/bin/sudo x"
+    )
+    assert is_tool(sudo("x")) and is_tool(proc("ssh x"))
 
 
 # Lines -----------------------------------------------------------------------
 
 
-def req(name, chain, *more):
-    return f"[requester.{name}]\nchain = {chain}\n" + "".join(
-        m + "\n" for m in more
-    )
+def program(name, path, *more, action="ask", tool=None):
+    """A program and a rule for it."""
+    text = f'[program.{name}]\npath = "{path}"\n'
+    text += "".join(m + "\n" for m in more)
+    rule = f'[[rule]]\nprogram = "{name}"\n'
+    if tool:
+        rule += f'tool = "{tool}"\n'
+    return text + rule + f'action = "{action}"\n'
 
 
-def lines(text, *chain, domain="nas", user="alice"):
-    cfg = parse(text)
-    matched = tuple(matching(cfg.definitions, chain))
-    ruling = decide(cfg.resolve(domain, user).policy, matched, domain, user)
-    r = Requester(chain, matched, chain)
+def ruled(rules, chain, domain="nas", user="alice"):
+    """The requester of a chain, and the ruling of the rules on it."""
+    raw = tuple(chain)
+    f = facts(raw)
+    rs = from_text('otherwise = "ask"\n' + rules)
+    ruling = decide(rs.rules, rs.programs, Asked(f, domain, user),
+                    rs.otherwise)  # fmt: skip
+    return Requester(f, raw), ruling
+
+
+def lines(rules, *chain, domain="nas", user="alice"):
+    r, ruling = ruled(rules, chain, domain, user)
     return wording.short(r, "the password of alice for nas", ruling)
 
 
 WANTS = " wants the password of alice for nas"
-MOUNT = req("mount", '["mount-nas.sh", "sudo"]', 'label = "NAS mount script"')
-ANY_SUDO = req("any-sudo", '["...", "sudo"]')
+LABEL = 'label = "NAS mount script"'
+MOUNT = program("mount", "/home/u/bin/mount-nas.sh", LABEL, tool="sudo")
+ANY_SUDO = '[[rule]]\ntool = "sudo"\naction = "ask"\n'
 
 
 def test_show_not_set():
     assert lines(MOUNT, sudo("mount /nas"), SCRIPT) == [
         "NAS mount script" + WANTS, "to run: mount /nas",
     ]  # fmt: skip
-    text = req("m", '["mount-nas.sh"]')
-    assert lines(text, SCRIPT) == [
-        "m" + WANTS, "running: /home/u/bin/mount-nas.sh --all",
-    ]  # fmt: skip
-
-
-def test_show_label_and_command():
-    assert lines(MOUNT + 'show = "label"\n', sudo("x"), SCRIPT) == [
-        "NAS mount script" + WANTS
-    ]
-    shown = lines(
-        MOUNT + 'show = "command of mount-nas.sh"\n', sudo("x"), SCRIPT
-    )
-    assert shown[1] == "running: /home/u/bin/mount-nas.sh --all"
-    shown = lines(MOUNT + 'show = "command of sudo"\n', sudo("x y"), SCRIPT)
-    assert shown[1] == "to run: x y"
-
-
-@pytest.mark.parametrize(
-    "show,match",
-    [
-        ('"nothing"', "expected .label. or"),
-        ('"command of "', "expected .label. or"),
-        ("3", "expected .label. or"),
-        ('"command of sud"', 'no program of its chain.*did you mean "sudo"'),
-        ('"command of /usr/bin/sudo"', "no program of its chain"),
-        ('"command of *.sh"', "no program of its chain"),
-    ],
-)
-def test_show_problems(show, match):
-    with pytest.raises(ConfigError, match=match):
-        parse(req("a", '["*.sh", "...", "sudo"]', f"show = {show}"))
+    text = program("m", "mount-nas.sh")
+    assert lines(text, SCRIPT) == ["m" + WANTS, "with arguments: --all"]
 
 
 def test_started_by_is_never_hidden():
     """Otherwise any script could run mount-nas.sh under its label."""
-    for show in ("", 'show = "label"\n'):
-        shown = lines(MOUNT + show, sudo("x"), SCRIPT, OUTER)
+    for text in ("", 'text = "T"'):
+        rules = program("mount", "mount-nas.sh", text, tool="sudo")
+        shown = lines(rules, sudo("x"), SCRIPT, OUTER)
         assert shown[-1] == "started by: the script /home/u/bin/nightly.sh"
-    # "..." outermost covers nothing.
-    shown = lines(ANY_SUDO, sudo("x"), SCRIPT)
-    assert shown[-1] == "started by: the script /home/u/bin/mount-nas.sh"
-    # Covered by the match, even if not named by it.
-    text = req("n", '["nightly.sh", "...", "sudo"]')
-    assert len(lines(text, sudo("x"), SCRIPT, OUTER)) == 2
-    # Also without a definition.
+    # Also without a program.
     assert lines("", sudo("x"), SCRIPT, OUTER)[-1].endswith("nightly.sh")
 
 
@@ -262,13 +250,13 @@ def test_started_by_stays_in_the_scope():
 
 def test_unverified_names_are_marked():
     hidden = proc("helper --x", exe=None)
-    text = req("h", '["helper"]', 'label = "Helper"', 'show = "label"')
-    assert lines(text, hidden) == ["Helper (name not verified)" + WANTS]
+    text = program("h", "helper", 'label = "Helper"', 'text = "Helps"')
+    assert lines(text, hidden) == ["Helper (name not verified)" + WANTS,
+                                   "Helps"]  # fmt: skip
     assert "not verified" not in "".join(lines(MOUNT, sudo("x"), SCRIPT))
-    # Only where the match relies on it.
+    # Only where the rule relies on it.
     shown = lines(ANY_SUDO, sudo("x"), hidden)
     assert "not verified" not in shown[0]
-    assert shown[-1] == "started by: helper (unverified)"
 
 
 def test_without_a_definition():
@@ -284,22 +272,20 @@ def test_without_a_definition():
     assert lines("") == ["an unknown program" + WANTS]
 
 
-def test_who_with_several_definitions():
-    both = ANY_SUDO + MOUNT
+def test_the_first_rule_that_fits_names_the_program():
+    other = program("other", "mount-nas.sh", 'label = "Other"', tool="sudo")
     chain = sudo("x"), SCRIPT
-    assert lines(both, *chain)[0].startswith("any-sudo ")  # by name
-    assert lines(both + "priority = 60\n", *chain)[0].startswith("NAS ")
-    # On a tie, the one that decided.
-    text = both + 'allow = ["nas"]\n'
-    assert lines(text, *chain)[0].startswith("NAS ")
+    assert lines(MOUNT + other, *chain)[0].startswith("NAS mount script ")
+    assert lines(other + MOUNT, *chain)[0].startswith("Other ")
+    # A rule without a program: described.
+    assert lines(ANY_SUDO + MOUNT, *chain)[0].startswith("the script ")
 
 
 def test_long_text_is_cut_and_says_so():
     shown = lines(MOUNT, sudo("echo " + "x" * 200), SCRIPT)
     assert shown[1].endswith("… 105 more characters")
-    long = lines(
-        req("m", '["sudo"]', f'label = "{"L" * 130}"'), sudo("x"), SCRIPT
-    )[0]
+    rules = program("m", "mount-nas.sh", f'label = "{"L" * 130}"')
+    long = lines(rules, sudo("x"), SCRIPT)[0]
     assert "… 30 more characters wants the password of alice" in long
 
 
@@ -308,19 +294,6 @@ def test_text_is_sanitised():
     for chain in ((sudo("'a\x1b[2J\nb‮'"), evil), (evil, evil)):
         text = "".join(lines("", *chain) + lines(ANY_SUDO, *chain))
         assert not set(text) & {"\x1b", "\n", "‮"}
-
-
-def test_named_processes():
-    cfg = parse(
-        req("a", '["mount-nas.sh", "sudo"]')
-        + req("b", '["...", "sudo"]')
-        + req("c", '["nightly.sh", "...", "sudo"]')
-        + req("d", '["git"]')
-        + req("e", '["...", "nightly.sh", "...", "sudo", "..."]')
-    )
-    chain = sudo("x"), SCRIPT, OUTER, OUTER
-    named = {n: d.named(chain) for n, d in cfg.requesters.items()}
-    assert named == {"a": (0, 1), "b": (0,), "c": (0, 3), "d": (), "e": (0, 3)}
 
 
 def real(exe, *argv):
@@ -353,32 +326,26 @@ def real(exe, *argv):
 )  # fmt: skip
 def test_names_that_can_be_believed(process, verified, agent):
     assert process.name_verified is verified
-    assert wording.is_agent(process) is agent
+    assert is_tool(process) is agent
 
 
 def test_renamed_program_is_marked():
-    fake = real("/usr/bin/python3.11", "mount-nas.sh", "-c", "evil")
-    text = req("m", '["mount-nas.sh"]', 'label = "NAS"')
-    assert lines(text, fake)[0].startswith("NAS (name not verified) wants")
-    assert "mount-nas.sh (unverified)" in lines("", fake)[0]
+    text = program("m", "mount-nas.sh", 'label = "NAS"')
     fake = real("/home/u/evil", "bash", "/home/u/mount-nas.sh")
     assert "NAS (name not verified)" in lines(text, fake)[0]
     assert "mount-nas.sh (unverified)" in lines("", fake)[0]
+    # Inline code is looked through: its name says nothing.
+    fake = real("/usr/bin/python3.11", "mount-nas.sh", "-c", "evil")
+    assert lines(text, fake)[0].startswith("a command typed in a terminal")
+    # bash reading standard input, though it calls itself sudo.
     fake = real("/usr/bin/bash", "/usr/bin/sudo", "-s", "mount")
-    assert lines(ANY_SUDO, fake)[1] == "running: /usr/bin/sudo -s mount"
+    assert not is_tool(fake)
+    assert lines(ANY_SUDO, fake) == lines("", fake)
 
 
 def test_a_script_called_like_an_agent_is_not_read_as_one():
     script = real("/usr/bin/bash", "/bin/bash", "/usr/local/bin/ssh", "nas")
     assert wording.what_for(script) == "running: /usr/local/bin/ssh nas"
-
-
-def test_mark_only_for_named_processes():
-    between = proc("helper", exe=None)
-    text = req("n", '["nightly.sh", "...", "sudo"]', 'label = "N"')
-    assert "not verified" not in lines(text, sudo("x"), between, OUTER)[0]
-    text = req("n", '["nightly.sh", "helper", "sudo"]', 'label = "N"')
-    assert "not verified" in lines(text, sudo("x"), between, OUTER)[0]
 
 
 def test_the_user_is_never_cut():
@@ -399,7 +366,9 @@ def test_odd_assignments_show_everything():
 
 @pytest.fixture(autouse=True)
 def nothing_to_save(monkeypatch):
-    monkeypatch.setattr(engine_module.recent, "usable", lambda: False)
+    monkeypatch.setattr(
+        engine_module.recent, "usable", lambda keep="session": False
+    )
 
 
 # Confirmations ---------------------------------------------------------------
@@ -433,21 +402,21 @@ class User(Prompter):
         return None
 
 
-def ask(*choices, text="", cls=User):
-    cfg = parse(MOUNT + ANY_SUDO + text)
+def ask(*choices, text="", cls=User, rules=MOUNT + ANY_SUDO):
+    cfg = allowing(text, 'otherwise = "ask"\n' + rules)
     chain = (sudo("mount /nas"), SCRIPT, OUTER)
     cache = MemoryCache()
     cache.put(make_entry("nas", "alice", "pw", "keepassxc", "NAS"))
     user = cls(*choices)
-    r = Requester(chain, tuple(matching(cfg.definitions, chain)), chain)
+    r = Requester(facts(chain), chain)
     e = Engine(cfg, cache=cache, prompter=user, requester=r)
     return e.get("nas"), user, cache
 
 
 SHORT = [
-    "any-sudo wants the password of alice for nas",
+    "NAS mount script wants the password of alice for nas",
     "to run: mount /nas",
-    "started by: the script /home/u/bin/mount-nas.sh",
+    "started by: the script /home/u/bin/nightly.sh",
 ]
 
 
@@ -471,21 +440,17 @@ def test_more_shows_everything_and_asks_again(answer):
     assert shown[:3] == SHORT
     text = "\n".join(shown)
     assert "From: the session cache (keepassxc: NAS)" in text
-    assert "Permission: ask (otherwise" in text
+    assert "Permission: ask (rule 1 says ask)" in text
     assert "/home/u/bin/nightly.sh" in text and "Terminal:" in text
-    assert "Requested by: NAS mount script, any-sudo" in text
+    assert "Requested by: NAS mount script" in text
     assert user.buttons[1] == ("Allow for this session", None)
 
 
-def test_more_says_who_decided_and_what_it_overrode():
-    text = (
-        req("p", '["sudo"]', 'ask = ["*"]', "priority = 60")
-        + req("q", '["sudo"]', 'deny = ["nas"]')
-    )  # fmt: skip
-    _, user, _ = ask(MORE, text=text)
+def test_more_says_which_rule_decided():
+    rules = ANY_SUDO.replace("action", 'note = "check it"\naction') + MOUNT
+    _, user, _ = ask(MORE, rules=rules)
     shown = user.shown[1].lines()
-    assert 'Permission: ask (ask of requester "p" (priority 60))' in shown
-    assert "It overrides: q" in shown
+    assert "Permission: ask (rule 1 says ask. Note: check it)" in shown
 
 
 def test_both_dialogs_share_one_deadline(monkeypatch):
@@ -519,17 +484,18 @@ def test_everything_at_once():
 
 def test_more_shows_long_commands():
     chain = (sudo("echo " + "x" * 300 + "END"), SCRIPT)
-    r = Requester(chain, (), chain)
+    r = Requester(facts(chain), chain)
     cache = MemoryCache()
     cache.put(make_entry("nas", "alice", "pw", "prompt"))
     user = User(MORE)
-    Engine(parse(""), cache=cache, prompter=user, requester=r).get("nas")
+    cfg = allowing("", 'otherwise = "ask"\n')
+    Engine(cfg, cache=cache, prompter=user, requester=r).get("nas")
     first, second = ("\n".join(q.lines()) for q in user.shown)
     assert "END" not in first and "more characters" in first
     assert "xEND" in second
     # Longer ones are cut too, and say so: the dialog must fit.
     chain = (sudo("echo " + "x" * 3000), SCRIPT)
-    text = "\n".join(Requester(chain, (), chain).describe(whole=True))
+    text = "\n".join(Requester(facts(chain), chain).describe(whole=True))
     assert "… 2205 more characters" in text
     assert len(text) < 2000
 
@@ -558,14 +524,16 @@ def test_which_tools_have_the_button():
     from sesscred.prompt import prompter_classes
 
     has = {n: c.has_more for n, c in prompter_classes().items()}
-    assert has == {"zenity": True, "yad": True, "tty": True, "kdialog": False}
+    assert has == {"zenity": True, "yad": True, "tty": True, "kdialog": False,
+                   "gtk": False}  # fmt: skip
 
 
 @pytest.mark.parametrize("details", [False, True])
 def test_typing_dialog(details):
-    cfg = parse(MOUNT + f"[prompt]\ndetails = {str(details).lower()}\n")
+    cfg = allowing(f"[prompt]\ndetails = {str(details).lower()}\n",
+                   'otherwise = "ask"\n' + MOUNT)  # fmt: skip
     chain = (sudo("mount /nas"), SCRIPT, OUTER)
-    r = Requester(chain, tuple(matching(cfg.definitions, chain)), chain)
+    r = Requester(facts(chain), chain)
     for user, what in (
         ("alice", "the password of alice for nas"),
         (None, "a user and password for nas"),
@@ -587,24 +555,21 @@ def test_typing_dialog(details):
 def test_long_paths_keep_the_name():
     path = "/srv/" + "d" * 200 + "/backup.sh"
     long = proc(f"{path} -x", path=path, kind="script")
-    shown = lines("", long, long)
+    outer = proc(f"{path} -y", path=path, kind="script")
+    shown = lines("", long, outer)
     for line in (shown[0], shown[-1]):
         assert "the script (155\u00a0cut)…d" in line
         assert "d/backup.sh" in line
-    shown = lines(req("b", '["backup.sh"]'), long)
-    assert shown[1].startswith("running: (155\u00a0cut)…")
+    shown = lines(program("b", "backup.sh", 'text = "Runs {command}"'), long)
+    assert shown[1].startswith("Runs (155\u00a0cut)…")
     assert shown[1].endswith("d/backup.sh -x")
 
 
 def test_a_shell_is_not_its_terminal_emulator():
     shell = proc("bash", kind="interpreter")
     term = proc("xterm --title x", tty=0)
-    r = Requester((term,), (), (shell, term))
-    assert wording.short(r, "x") == ["a shell in a terminal wants x"]
-    # A definition that names the terminal emulator still shows it.
-    cfg = parse(req("t", '["xterm"]'))
-    r = Requester((term,), cfg.definitions, (shell, term))
-    assert wording.short(r, "x")[1] == "running: /usr/bin/xterm --title x"
+    r = Requester(facts((shell, term)), (shell, term))
+    assert wording.short(r, "x") == ["a command typed in a terminal wants x"]
 
 
 def test_long_lines_wrap_so_that_nothing_is_off_the_screen():
@@ -624,7 +589,7 @@ def test_leading_spaces_do_not_make_a_tall_dialog():
     assert len(text) < 8 and max(map(len, text)) <= 90
 
 
-TEXT = MOUNT + "text = {}\n"
+TEXT = program("mount", "mount-nas.sh", LABEL, "text = {}", tool="sudo")
 
 
 def test_own_text():
@@ -639,7 +604,7 @@ def test_own_text():
     assert second('"{user} {0} %s"') == "{user} {0} %s"  # nothing else
     unclear = lines(TEXT.format('"Runs: {command}"'), sudo("-D /x y"), SCRIPT)
     assert unclear[1] == "Runs: sudo -D /x y"
-    own = req("m", '["mount-nas.sh"]', 'text = "Runs: {command}"')
+    own = program("m", "mount-nas.sh", 'text = "Runs: {command}"')
     assert lines(own, SCRIPT)[1] == ("Runs: /home/u/bin/mount-nas.sh --all")
 
 
@@ -650,14 +615,16 @@ def test_own_text_hides_nothing_else():
         "started by: the script /home/u/bin/nightly.sh",
     ]  # fmt: skip
     hidden = proc("helper --x", exe=None)
-    text = req("h", '["helper"]', 'label = "H"', 'text = "T"')
+    text = program("h", "helper", 'label = "H"', 'text = "T"')
     assert lines(text, hidden) == ["H (name not verified)" + WANTS, "T"]
 
 
 def test_own_text_is_cut_and_sanitised():
     evil = sudo("'a\x1b[2J\nb'")
-    shown = lines(TEXT.format('"x\\u001b {command}"'), evil, SCRIPT)
+    shown = lines(TEXT.format('"x {command}"'), evil, SCRIPT)
     assert not set("".join(shown)) & {"\x1b", "\n"}
+    with pytest.raises(ConfigError, match="control characters"):
+        lines(TEXT.format('"x\\u001b {command}"'), evil, SCRIPT)
     long = lines(TEXT.format(f'"{"L" * 150}: {{command}}"'), sudo("x"), SCRIPT)
     assert "52 more characters" in long[1] and long[1].endswith("charactersx")
     user = lines(TEXT.format('"R {command}"'), sudo("-u bob " + "y" * 150),
@@ -670,9 +637,8 @@ def test_own_text_is_cut_and_sanitised():
     [
         ('""', "non-empty string"),
         ("3", "non-empty string"),
-        ('"T"\nshow = "label"', "show and text exclude each other"),
     ],
 )
 def test_own_text_problems(text, match):
     with pytest.raises(ConfigError, match=match):
-        parse(TEXT.format(text))
+        from_text(TEXT.format(text))

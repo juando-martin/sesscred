@@ -7,14 +7,14 @@ import dataclasses
 import logging
 
 import pytest
-from test_wording import OUTER, SCRIPT, proc, req, sudo
+from test_wording import OUTER, SCRIPT, program, proc, ruled, sudo
 
 from sesscred import ui, wording
-from sesscred.config import parse
-from sesscred.policy import decide
-from sesscred.prompt import EXTRA, INFO, MORE, NO, YES, Answer, Field
+from helpers import allowing
+from sesscred.prompt import ABORT, EXTRA, INFO, MORE, NO, YES, Answer, Field
 from sesscred.prompt import Prompter
-from sesscred.requester import Requester, matching
+from sesscred.recognize import facts
+from sesscred.requester import Requester
 from sesscred.ui import (
     DENY, ONCE, SESSION, UI, Confirm, Details, Form, LineUI, Notice,
     Subject, Text, Type, YesNo,
@@ -23,13 +23,12 @@ from sesscred.ui import (
 # Subject: the same text as before ------------------------------------------
 
 
-def requester(text, *chain, scoped=None):
-    cfg = parse(text)
-    matched = tuple(matching(cfg.definitions, chain))
-    ruling = decide(
-        cfg.resolve("nas", "alice").policy, matched, "nas", "alice"
-    )
-    return Requester(chain, matched, scoped or chain), ruling
+def requester(rules, *chain):
+    return ruled(rules, chain)
+
+
+def parse(text):
+    return allowing(text, 'otherwise = "ask"\n')
 
 
 SHELL = proc("bash", kind="interpreter")
@@ -39,13 +38,13 @@ CASES = {
     "a script": ("", SCRIPT),
     "started by another": ("", SCRIPT, OUTER),
     "through sudo": ("", sudo("mount /mnt/nas"), SCRIPT, OUTER),
-    "a definition": (req("m", '["mount-nas.sh"]'), SCRIPT, OUTER),
+    "a program": (program("m", "mount-nas.sh"), SCRIPT, OUTER),
     "its own text": (
-        req("m", '["mount-nas.sh"]', 'text = "Mount: {command}"'),
+        program("m", "mount-nas.sh", 'text = "Mount: {command}"'),
         SCRIPT, OUTER,
     ),
-    "its label only": (
-        req("m", '["mount-nas.sh"]', 'show = "label"'), SCRIPT, OUTER
+    "its label": (
+        program("m", "mount-nas.sh", 'label = "Mount"'), SCRIPT, OUTER
     ),
     "a long argument": ("", proc("/usr/bin/rsync " + "x" * 400)),
     "control characters": ("", proc("/usr/bin/evil \x1b[2J‮")),
@@ -69,19 +68,19 @@ def test_subject_lines_are_the_short_dialog(case, user, wants):
 
 
 def test_a_shell_in_a_terminal():
-    r = Requester((TERM,), (), (SHELL, TERM))
+    r = Requester(facts((SHELL, TERM)), (SHELL, TERM))
     s = wording.subject(r, "alice", "nas")
     assert wording.lines(s) == wording.short(
         r, "the password of alice for nas"
     )
-    assert s.who == "a shell in a terminal" and s.doing is None
+    assert s.who == "a command typed in a terminal" and s.doing is None
 
 
 def test_subject_fields_are_separate_and_cut():
-    r, ruling = requester(req("m", '["mount-nas.sh"]'), SCRIPT, OUTER)
+    r, ruling = requester(program("m", "mount-nas.sh"), SCRIPT, OUTER)
     s = wording.subject(r, "a" * 100, "d" * 200, ruling)
     assert s.who == "m" and s.marks == ()
-    assert s.doing == ("running: ", "/home/u/bin/mount-nas.sh --all")
+    assert s.doing == ("with arguments: ", "--all")
     assert s.started_by.startswith("the script")
     assert s.user.startswith("a" * 60 + "…") and len(s.user) < 100
     assert s.domain.startswith("d" * 120 + "…")
@@ -90,7 +89,7 @@ def test_subject_fields_are_separate_and_cut():
 
 
 def test_a_long_key_path_still_asks_a_passphrase():
-    r = Requester((TERM,), (), (SHELL, TERM))
+    r = Requester(facts((SHELL, TERM)), (SHELL, TERM))
     key = "/home/u/" + "deep/" * 30 + "id_ed25519[ssh]"
     s = wording.subject(r, None, key)
     assert not s.domain.endswith("[ssh]") and s.secret == "passphrase"
@@ -101,7 +100,7 @@ def test_a_long_key_path_still_asks_a_passphrase():
 def test_a_name_not_verified_is_a_mark_of_its_own():
     script = proc("/tmp/x/mount-nas.sh", exe=None)  # unreadable
     assert not script.name_verified
-    r, ruling = requester(req("m", '["mount-nas.sh"]'), script)
+    r, ruling = requester(program("m", "mount-nas.sh"), script)
     s = wording.subject(r, "alice", "nas", ruling)
     assert s.who == "m" and s.marks == (wording.NOT_VERIFIED,)
     assert wording.lines(s)[0].startswith("m (name not verified) wants")
@@ -342,8 +341,7 @@ class Tool(Prompter):
 DETAILS = Details(
     origin="the session cache",
     permission="ask",
-    reason="no requester decides",
-    overridden=("b",),
+    reason="no rule covers it",
     processes=("~/bin/mount-nas.sh  (pid 7)",),
 )
 
@@ -372,8 +370,7 @@ def test_line_confirmation_more_and_save():
     assert save == "Save request" and last is None  # only once
     assert whole.details == (
         "From: the session cache",
-        "Permission: ask (no requester decides)",
-        "It overrides: b",
+        "Permission: ask (no rule covers it)",
         "~/bin/mount-nas.sh  (pid 7)",
     )
     assert again.details == ("Saved.", *whole.details)
@@ -556,7 +553,7 @@ def test_a_failing_save_request_is_said_and_the_dialog_goes_on(monkeypatch):
     monkeypatch.setattr(recent, "save", broken)
     e = engine_module.Engine(
         parse(""), cache=MemoryCache(), prompter=Tool(),
-        requester=Requester((), ()),
+        requester=Requester(facts(())),
     )  # fmt: skip
     assert e._save_request("nas", "alice") == (
         None, "Not saved: PermissionError"
@@ -581,3 +578,121 @@ def test_engine_takes_a_ui_or_a_prompter_not_both():
     tool = Tool()
     e = Engine(parse(""), prompter=tool)
     assert e.ui.prompter is tool and e.prompter is tool
+
+
+# Always… -------------------------------------------------------------------
+
+
+class Always(Tool):
+    has_always = True
+
+    def choose(self, req, extra=None, more=None, always=None):
+        return self._next("choose", req, extra, more, always) or NO
+
+
+class Proposed:
+    def __init__(self, fail=None):
+        self.lines = ("Add a rule to rules.toml, at the end:", "  the rule")
+        self.added, self.fail = [], fail
+
+    def add(self, action):
+        if self.fail:
+            raise self.fail
+        self.added.append(action)
+        return f"Rule added: always {action}"
+
+
+@pytest.mark.parametrize(
+    "second,expected,added",
+    [(YES, ONCE, ["allow"]), (EXTRA, DENY, ["deny"])],
+)
+def test_always_adds_a_rule_on_a_click(second, expected, added):
+    from sesscred.prompt import ALWAYS
+
+    proposal = Proposed()
+    tool = Always(ALWAYS, second)
+    q = confirm(always=lambda: proposal)
+    assert LineUI(tool).ask(q) == expected and proposal.added == added
+    (_, first, _, _, label), (_, rule, extra, _, _) = tool.asked
+    assert label == "Always…"
+    assert rule.message == "\n".join(proposal.lines)
+    assert (rule.accept, rule.reject, extra) == (
+        "Always allow", "Cancel", "Always deny",
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("second", [NO, ABORT, MORE])
+def test_always_adds_nothing_by_default(second):
+    """Cancel (Enter, Escape, a timeout) goes back to the question."""
+    from sesscred.prompt import ALWAYS
+
+    proposal = Proposed()
+    tool = Always(ALWAYS, second, YES)
+    assert LineUI(tool).ask(confirm(always=lambda: proposal)) == ONCE
+    assert proposal.added == [] and len(tool.asked) == 3
+    assert tool.asked[2][3] == "Save request" or tool.asked[2][3] is None
+
+
+def test_what_stops_a_rule_is_said():
+    from sesscred.errors import SesscredError
+    from sesscred.prompt import ALWAYS
+
+    def fails():
+        raise SesscredError("the name of x is not verified")
+
+    tool = Always(ALWAYS, NO)
+    assert LineUI(tool).ask(confirm(always=fails, details=DETAILS)) == DENY
+    assert tool.asked[1][1].details[0] == (
+        "No rule can be made: the name of x is not verified"
+    )
+    proposal = Proposed(SesscredError("rules.toml changed meanwhile"))
+    tool = Always(ALWAYS, YES, NO)
+    assert LineUI(tool).ask(confirm(always=lambda: proposal)) == DENY
+    assert tool.asked[2][1].details[0] == (
+        "Not added: rules.toml changed meanwhile"
+    )
+
+
+def test_always_only_where_it_fits():
+    tool = Tool(YES)  # a prompter without the button
+    assert LineUI(tool).ask(confirm(always=lambda: 1 / 0)) == ONCE
+    tool = Always(YES)
+    assert LineUI(tool).ask(confirm()) == ONCE
+    assert tool.asked[0][4] is None
+
+
+class Remember(Always):
+    """A prompter whose confirmation has a Remember choice (gtk)."""
+
+    has_remember = True
+
+    def choose(self, req, extra=None, more=None, always=None,
+               remember=False):  # fmt: skip
+        answer = self._next("choose", req, extra, more, always, remember)
+        if isinstance(answer, tuple):  # (ALWAYS, the action chosen)
+            answer, self.always_action = answer
+        return answer or NO
+
+
+@pytest.mark.parametrize("action,expected", [("allow", ONCE), ("deny", DENY)])
+def test_remember_always_confirms_the_action_chosen(action, expected):
+    from sesscred.prompt import ALWAYS
+
+    proposal = Proposed()
+    tool = Remember((ALWAYS, action), YES)
+    q = confirm(always=lambda: proposal, sessions=True)
+    assert LineUI(tool).ask(q) == expected and proposal.added == [action]
+    (_, _, extra, _, label, remember), (_, rule, extra2, *_) = tool.asked
+    assert remember is True and label == "Always…"
+    assert extra == "Allow for this session"
+    assert extra2 is None  # only Add the rule, or Cancel
+    assert rule.accept == f"Always {action}" and rule.reject == "Cancel"
+
+
+def test_remember_always_cancelled_asks_again():
+    from sesscred.prompt import ALWAYS
+
+    proposal = Proposed()
+    tool = Remember((ALWAYS, "allow"), NO, NO)
+    assert LineUI(tool).ask(confirm(always=lambda: proposal)) == DENY
+    assert proposal.added == [] and len(tool.asked) == 3

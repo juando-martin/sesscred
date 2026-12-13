@@ -15,15 +15,7 @@ arguments: it never guesses where the command starts.
 import re
 import shlex
 
-from .requester import (
-    COMMAND,
-    SHOW_COMMAND,
-    SHOW_LABEL,
-    _actor,
-    argument_text,
-    is_agent,
-    short_path,
-)
+from .requester import COMMAND, actor, argument_text, short_path
 from .values import cut, secret_word
 
 #: Longest line of other programs' text, in characters.
@@ -263,10 +255,10 @@ def agent_command(p):
     return None if found is None else "".join(found)
 
 
-def _doing(p):
-    """What a process is doing, as (introduction, text): an agent's
+def _doing(p, tool=False):
+    """What a process is doing, as (introduction, text): a tool's
     command, else its own command line; sanitised and cut."""
-    found = _read(p) if is_agent(p) else None
+    found = _read(p) if tool and p.name in _READERS else None
     if found is not None:
         return found
     text = short_path(p.path)
@@ -275,88 +267,62 @@ def _doing(p):
     return "running: ", text
 
 
-def what_for(p):
-    """Return what a process is doing: an agent's command, else its own
+def what_for(p, tool=False):
+    """Return what a process is doing: a tool's command, else its own
     command line; sanitised and cut."""
-    return "".join(_doing(p))
+    return "".join(_doing(p, tool))
 
 
-def own_text(text, p):
-    """Return a definition's ``text``, with what ``p`` does in it."""
-    command = _doing(p)[1] if p is not None else UNKNOWN_COMMAND
+def own_text(text, p, tool=False):
+    """Return a program's ``text``, with what ``p`` does in it."""
+    command = _doing(p, tool)[1] if p is not None else UNKNOWN_COMMAND
     # Each part is cut on its own, so a long one cannot hide the command.
     parts = [cut(part, LINE) for part in text.split(COMMAND)]
     return command.join(parts)
 
 
-def leading(matched, ruling=None):
-    """Return the definition that names the requester in dialogs.
-
-    Args:
-        matched: The matching definitions.
-        ruling: The :class:`~sesscred.policy.Ruling`, if known.
-
-    Returns:
-        sesscred.requester.Definition or None: Of the highest priority;
-        on a tie, the one that decided; then the first by name.
-    """
-    decided = ruling.requester if ruling is not None else None
-    return min(
-        matched,
-        key=lambda d: (-d.priority, d is not decided, d.name),
-        default=None,
-    )
-
-
 def _parts(requester, ruling):
     """The parts of a short dialog: (who, marks, doing, own_text,
-    started_by), as :class:`~sesscred.ui.base.Subject` has them."""
-    chain = requester.processes
-    definition = leading(requester.matched, ruling)
-    marks, named_only, text = (), None, None
-    if definition is not None:
-        named = definition.named(chain)
-        covered = named[-1] + 1 if named else 0
-        who = cut(definition.title, LINE)
-        if any(
-            not chain[i].name_verified and not is_agent(chain[i])
-            for i in named
-        ):
+    started_by), as :class:`~sesscred.ui.base.Subject` has them.
+
+    When the deciding rule names a program, the dialog names it by its
+    label; otherwise by the description of who asks.
+    """
+    f = requester.facts
+    steps = f.steps
+    program = getattr(ruling, "program", None)
+    named = getattr(ruling, "named", ())
+    marks, text = (), None
+    tool = f.tool_step.process if f.tool_step is not None else None
+    if program is not None and named:
+        i = named[0]
+        who = cut(program.title, LINE)
+        if not steps[i].recognized.verified:
             marks = (NOT_VERIFIED,)
-        subject = chain[0] if chain else None
-        text, show = definition.text, definition.show
-        if show == SHOW_LABEL:
-            subject = None
-        elif show is not None:
-            name = show[len(SHOW_COMMAND) :]
-            subject = next(
-                (chain[i] for i in named if chain[i].name == name), subject
-            )
+        text = program.text
+        subject = tool if tool is not None else steps[i].process
+        outer = steps[i + 1 :]
+        if tool is None:
+            subject = None if text is None else subject
     else:
-        # As the description: what is outside the scope (the terminal
-        # emulator of a shell) is not the requester.
-        chain = requester.scoped
-        covered = 0
-        while covered < len(chain) - 1 and is_agent(chain[covered]):
-            covered += 1
-        covered += 1  # the one the description names
         who = cut(requester.words, 2 * LINE) if requester.words else UNKNOWN
-        subject = chain[0] if chain else None
-        if subject is not None and covered == 1 and not is_agent(subject):
-            # The description has named it.
-            named_only, subject = subject, None
+        outer = steps[1:]
+        # The description has named the nearest program: say what it
+        # does only through a tool, or with its arguments.
+        subject = tool
     doing = own = started_by = None
     if text is not None:
-        own = own_text(text, subject)
+        own = own_text(text, subject, tool is not None)
     elif subject is not None:
-        doing = _doing(subject)
-    elif named_only is not None and named_only.args:
-        words = argument_text(named_only)
-        line = cut(f"{WITH_ARGUMENTS}{words}", LINE)
-        doing = (WITH_ARGUMENTS, line[len(WITH_ARGUMENTS) :])
-    outer = requester.scoped[covered:]
+        doing = _doing(subject, True)
+    elif steps:
+        step = steps[named[0]] if program is not None and named else steps[0]
+        if step.args:
+            words = shlex.join(step.args)
+            line = cut(f"{WITH_ARGUMENTS}{words}", LINE)
+            doing = (WITH_ARGUMENTS, line[len(WITH_ARGUMENTS) :])
     if outer:
-        line = cut(STARTED_BY + _actor(outer[0]), 2 * LINE)
+        line = cut(STARTED_BY + actor(outer[0]), 2 * LINE)
         started_by = line[len(STARTED_BY) :]
     return who, marks, doing, own, started_by
 
@@ -368,7 +334,7 @@ def short(requester, wants, ruling=None):
         requester: The :class:`~sesscred.requester.Requester`.
         wants: What it wants, sanitised, e.g. ``the password of alice
             for nas``.
-        ruling: The :class:`~sesscred.policy.Ruling`, if known.
+        ruling: The :class:`~sesscred.rules.Ruling`, if known.
 
     Returns:
         list: The lines, sanitised: who wants it, what for (unless the
@@ -385,7 +351,7 @@ def subject(requester, user, domain, ruling=None):
         requester: The :class:`~sesscred.requester.Requester`.
         user: The user; None when the dialog asks for one.
         domain: The domain.
-        ruling: The :class:`~sesscred.policy.Ruling`, if known.
+        ruling: The :class:`~sesscred.rules.Ruling`, if known.
     """
     from .ui.base import Subject
 

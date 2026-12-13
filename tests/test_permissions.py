@@ -1,227 +1,62 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
-"""Permissions of requester definitions (DESIGN §7)."""
+"""Rules deciding in the engine, and the commands that show them
+(DESIGN §7b.5)."""
 
-import itertools
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from helpers import allowing
 
-from sesscred.cache.memory import MemoryCache
 from sesscred.cache import make_entry
-from sesscred.config import EXAMPLE, describe_catch_all, explain, parse
+from sesscred.cache.memory import MemoryCache
 from sesscred.engine import Engine, Status
-from sesscred.errors import ConfigError
-from sesscred.policy import Decision, decide
-from sesscred.process import requester_chain
 from sesscred.prompt import EXTRA, NO, YES, Answer, Prompter, Request
+from sesscred.recognize import facts
 from sesscred.requester import Requester
 from sesscred.stores import Found, Reader, register, unregister
 from test_session_allow import fp, terminal_chain
 
 SESSCRED = str(Path(sys.executable).parent / "sesscred")
-ALLOW, ASK, DENY = Decision.ALLOW, Decision.ASK, Decision.DENY
 
 
-def rule(text, matched=None, domain="nas", user="alice"):
-    cfg = parse(text)
-    defs = [d for d in cfg.definitions if matched is None or d.name in matched]
-    results = {
-        decide(cfg.resolve(domain, user).policy, p, domain, user)
-        for p in itertools.permutations(defs)
-    }
-    assert len(results) == 1  # no order matters
-    return results.pop()
-
-
-def req(name, *lines):
-    return f'[requester.{name}]\nchain = ["sudo"]\n' + "".join(
-        line + "\n" for line in lines
-    )
-
-
-# Decision --------------------------------------------------------------------
-
-
-def test_catch_all():
-    assert rule("").decision is ASK
-    for word in ("ask", "allow", "deny"):
-        r = rule(f'[defaults]\notherwise = "{word}"\n')
-        assert r.decision is Decision(word) and r.rule == "otherwise"
-
-
-def test_label_only_changes_nothing():
-    assert rule(req("a", 'label = "A"', "priority = 100")).rule == "otherwise"
-
-
-@pytest.mark.parametrize("word", ["deny", "ask", "allow"])
-def test_one_verdict(word):
-    r = rule(req("a", f'{word} = ["n*"]'))
-    assert (r.decision, r.rule) == (Decision(word), "priority")
-    assert r.requester.name == "a"
-    assert rule(req("a", f'{word} = ["x"]')).rule == "otherwise"
-
-
-def test_strictest_list_of_one_requester():
-    both = req("a", 'allow = ["*"]', 'ask = ["nas"]')
-    assert rule(both).decision is ASK
-    assert rule(both + 'deny = ["n?s", "nas"]\n').decision is DENY
-    assert rule(both, domain="other").decision is ALLOW
-
-
-def test_priority_and_ties():
-    low = req("a", 'deny = ["*"]')
-    r = rule(low + req("b", 'allow = ["nas"]', "priority = 60"))
-    assert r.decision is ALLOW and [d.name for d in r.overridden] == ["a"]
-    assert rule(low + req("b", 'allow = ["nas"]')).decision is DENY
-    tie = req("a", 'allow = ["*"]') + req("b", 'ask = ["*"]')
-    assert rule(tie).decision is ASK
-
-
-def test_final():
-    text = req("a", 'deny = ["nas"]', "final = true", "priority = 0") + req(
-        "b", 'allow = ["*"]', "priority = 100"
-    )
-    r = rule(text)
-    assert (r.decision, r.rule) == (DENY, "final")
-    # Only where it denies.
-    assert rule(text, domain="x").decision is ALLOW
-    trusted = '[defaults]\ntrusted = ["b"]\n' + text
-    assert rule(trusted).decision is DENY
-
-
-def test_trusted_and_blocked():
-    text = req("a", 'deny = ["*"]', "priority = 100")
-    r = rule('[defaults]\ntrusted = ["a"]\n' + text)
-    assert (r.decision, r.rule) == (ALLOW, "trusted")
-    text = req("a", 'allow = ["*"]')
-    r = rule('[defaults]\ntrusted = ["a"]\nblocked = ["a"]\n' + text)
-    assert (r.decision, r.rule) == (DENY, "blocked")
-
-
-def test_user():
-    text = req("a", 'deny = [{ domain = "nas", user = "alice" }]')
-    assert rule(text).decision is DENY
-    assert rule(text, user="bob").decision is ASK
-    assert rule(text, user=None).decision is ASK
-
-
-def test_provisional_deny():
-    text = '[defaults]\notherwise = "deny"\n'
-    assert not rule(text, user=None).provisional
-    text += req("a", 'allow = [{ domain = "nas", user = "alice" }]')
-    r = rule(text, user=None)
-    assert r.decision is DENY and r.provisional
-    assert not rule(text, user="bob").provisional
-    assert rule(text, user="alice").decision is ALLOW
-    blocked = text.replace("deny", 'deny"\nblocked = ["a"]#', 1)
-    r = rule(blocked, user=None)
-    assert r.rule == "blocked" and not r.provisional
-
-
-def test_provisional_only_if_a_user_could_lift_it():
-    bob = 'allow = [{ domain = "nas", user = "bob" }]'
-    assert not rule(req("a", 'deny = ["*"]', bob), user=None).provisional
-    low = req("a", 'deny = ["*"]', "priority = 100") + req("b", bob)
-    assert not rule(low, user=None).provisional
-    high = req("a", 'deny = ["*"]') + req("b", bob, "priority = 60")
-    r = rule(high, user=None)
-    assert r.provisional and r.possible == {DENY, ALLOW}
-    final = high.replace('deny = ["*"]', 'deny = ["*"]\nfinal = true')
-    assert not rule(final, user=None).provisional
-
-
-# Configuration ---------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "lines,fragment",
-    [
-        ("priority = 101", "between 0 and 100"),
-        ("priority = true", "expected an integer"),
-        ('deny = "nas"', "expected a list"),
-        ("ask = [3]", "item 1: expected a domain pattern"),
-        ('allow = [{ domain = "nas" }]', 'missing "user"'),
-        ('allow = [{ domain = "nas", usr = "a" }]', 'did you mean "user"'),
-        ('allow = [{ domain = 3, user = "a" }]', "expected a pattern"),
-        ('allow = [{ domain = "nas", user = 3 }]', "expected a string"),
-        ("final = true", "final needs a deny"),
-        ("final = true\ndeny = []", "final needs a deny"),
-        ("final = 1", "expected true or false"),
-    ],
-)
-def test_problems(lines, fragment):
-    with pytest.raises(ConfigError, match=fragment):
-        parse(req("a", lines))
-
-
-def test_confirm_is_the_old_name():
-    def get(text, domain="nas"):
-        return parse(text).resolve(domain).policy.otherwise
-
-    assert get("[defaults]\nconfirm = true\n") == "ask"
-    assert get("[defaults]\nconfirm = false\n") == "allow"
-    block = '[[credential]]\ndomain = "nas"\n'
-    old, new = "[defaults]\nconfirm = {}\n", '[defaults]\notherwise = "{}"\n'
-    # The block wins, whichever name each uses.
-    assert get(new.format("deny") + block + "confirm = false\n") == "allow"
-    assert get(old.format("false") + block + 'otherwise = "deny"\n') == "deny"
-    assert get(old.format("false") + block) == "allow"
-    with pytest.raises(ConfigError, match="otherwise replaces confirm"):
-        parse('[defaults]\nconfirm = true\notherwise = "ask"\n')
-    with pytest.raises(ConfigError, match="confirm: expected true or false"):
-        parse(block + 'confirm = "yes"\n')
-    with pytest.raises(ConfigError, match='expected one of "ask"'):
-        parse('[defaults]\notherwise = "maybe"\n')
-
-
-def test_explain_and_note():
-    text = req("low", 'ask = ["*"]', "priority = 10") + req(
-        "high",
-        'deny = [{ domain = "nas", user = "bob" }]',
-        "final = true",
-    )
-    lines = explain(parse(text), "nas")
-    assert lines[-2:] == ["   50 high: deny bob@nas  final",
-                          "   10 low: ask *"]  # fmt: skip
-    assert "high" not in "".join(explain(parse(text), "nas", "alice"))
-    assert describe_catch_all(parse(""))
-    assert not describe_catch_all(parse("[defaults]\nconfirm = true\n"))
-    assert not describe_catch_all(parse(EXAMPLE))
+def rule(*lines):
+    """A [[rule]] table."""
+    return "[[rule]]\n" + "".join(line + "\n" for line in lines)
 
 
 def test_requester_command(write_config):
-    cfg = write_config(
-        '[requester.any]\nchain = ["..."  , "*"]\nallow = ["nas"]\n'
-        "priority = 60\n"
-        '[requester.db]\nchain = ["...", "*"]\ndeny = ["db"]\npriority = 10\n'
-        '[requester.bob]\nchain = ["*"]\n'
-        'allow = [{ domain = "db", user = "bob" }]\n'
-        '[requester.no]\nchain = ["*"]\ndeny = ["nas"]\n'
+    rules = (
+        rule('domain = "nas"', 'action = "allow"')
+        + rule('domain = "db"', 'user = "bob"', 'action = "allow"')
+        + rule('domain = "db"', 'action = "deny"')
     )
+    cfg = write_config("", rules='otherwise = "ask"\n' + rules)
 
     def run(*args):
         return subprocess.run(
-            [SESSCRED, "requester", "-c", str(cfg),
-             *args],
+            [SESSCRED, "requester", "-c", str(cfg), *args],
             capture_output=True, text=True, env=dict(os.environ),
         )  # fmt: skip
 
     out = run("show", "nas", "alice").stdout
-    assert 'Permission: allow (allow of requester "any" (priority 60))' in out
-    assert "it overrides: no" in out
-    assert "Permission: ask" in run("show", "other").stdout
-    assert "unknown user" not in run("show", "other").stdout
+    assert "Permission: allow (rule 1 says allow)" in out
+    out = run("show", "other").stdout
+    assert 'Permission: ask (no rule covers it; otherwise = "ask")' in out
+    assert "unknown user" not in out
     out = run("show", "db").stdout
     assert "Permission: deny" in out and "possibly: allow, deny" in out
-    assert "Permission" not in run().stdout
+    assert "? rule 2" in out and "the user is not known yet" in out
+    assert "Permission" not in run().stdout and "Started from:" in run().stdout
     assert run("clear", "nas").returncode == 2
     assert "Permission: allow" in run("show", "-v", "nas").stdout
-    assert "Permission: allow" in run("show", "-c", str(cfg), "nas").stdout
     assert run("recent").returncode == 0
+    r = subprocess.run([SESSCRED, "rule", "-c", str(cfg), "explain", "db",
+                        "bob"], capture_output=True, text=True)  # fmt: skip
+    assert "Permission: allow (rule 2 says allow)" in r.stdout, r.stderr
 
 
 # Engine ----------------------------------------------------------------------
@@ -265,19 +100,20 @@ def vault():
     unregister("vault")
 
 
-DENY_ALICE = req("a", 'deny = [{ domain = "nas", user = "alice" }]')
-VAULT = '[defaults]\nstores = ["vault"]\notherwise = "allow"\n'
+ASK = 'otherwise = "ask"\n'
+DENY_ALICE = ASK + rule(
+    'tool = "sudo"', 'domain = "nas"', 'user = "alice"', 'action = "deny"'
+)
+VAULT = '[defaults]\nstores = ["vault"]\n'
 
 
-def engine(text="", answer=None, *choices, cache=None):
-    cfg = parse(text)
+def engine(rules=ASK, answer=None, *choices, cache=None, text=""):
+    cfg = allowing(text, rules)
     raw = tuple(terminal_chain())
     user = User(answer, *choices)
     cache = MemoryCache() if cache is None else cache
-    e = Engine(
-        cfg, cache=cache, prompter=user,
-        requester=Requester(tuple(requester_chain(raw)), cfg.definitions, raw),
-    )  # fmt: skip
+    e = Engine(cfg, cache=cache, prompter=user,
+               requester=Requester(facts(raw), raw))  # fmt: skip
     return e, user, cache
 
 
@@ -305,7 +141,7 @@ def test_late_deny_on_retry_keeps_the_entry():
 
 
 def test_late_deny_from_a_store():
-    e, u, cache = engine(VAULT + DENY_ALICE)
+    e, u, cache = engine(DENY_ALICE.replace(ASK, ""), text=VAULT)
     assert e.get("nas").status is Status.DENIED
     assert cache.get("nas") is None and not u.questions and not u.typing
 
@@ -326,45 +162,47 @@ def test_denied_put_and_save():
 
 
 def test_provisional_deny_waits_for_the_user():
-    text = '[defaults]\notherwise = "deny"\nstores = ["vault"]\n' + req(
-        "a", 'allow = [{ domain = "nas", user = "alice" }]'
+    rules = 'otherwise = "deny"\n' + rule(
+        'domain = "nas"', 'user = "alice"', 'action = "allow"'
     )
-    e, u, _ = engine(text)
+    e, u, _ = engine(rules, text=VAULT)
     assert e.get("nas").ok and not u.questions
-    assert engine(text)[0].get("nas", "bob").status is Status.DENIED
-    other = text.replace("alice", "bob")
-    assert engine(other)[0].get("nas").status is Status.DENIED
-    assert engine(text)[0].get("x").status is Status.DENIED
-    typed = text.replace('stores = ["vault"]\n', "")
-    e, u, cache = engine(typed, Answer("eve", "x"))
+    assert engine(rules, text=VAULT)[0].get("nas", "bob").status is (
+        Status.DENIED
+    )
+    other = rules.replace("alice", "bob")
+    assert engine(other, text=VAULT)[0].get("nas").status is Status.DENIED
+    assert engine(rules, text=VAULT)[0].get("x").status is Status.DENIED
+    e, u, cache = engine(rules, Answer("eve", "x"))
     assert e.get("nas").status is Status.DENIED and cache.get("nas") is None
 
 
 def test_typing_under_deny_is_not_shown():
-    e, u, _ = engine(req("a", 'deny = ["nas"]'), TYPED)
+    e, u, _ = engine(rule('domain = "nas"', 'action = "deny"'), TYPED)
     assert e.get("nas").status is Status.DENIED and not u.typing
 
 
 def test_typing_under_allow_offers_nothing():
-    e, u, cache = engine(req("a", 'allow = ["nas"]'), TYPED_SESSION)
+    e, u, cache = engine(rule('domain = "nas"', 'action = "allow"'),
+                         TYPED_SESSION)  # fmt: skip
     assert e.get("nas").ok and not u.typing[0].offer_session
     assert cache.get("nas").allowed == ()
 
 
 def test_typing_under_ask_once():
-    e, u, cache = engine("", TYPED)
+    e, u, cache = engine(ASK, TYPED)
     assert e.get("nas").ok and u.typing[0].offer_session
     assert not u.questions  # the typing dialog was the confirmation
     assert cache.get("nas").allowed == ()
-    e, u, _ = engine("", None, NO, cache=cache)
+    e, u, _ = engine(ASK, None, NO, cache=cache)
     assert e.get("nas").status is Status.DENIED and len(u.questions) == 1
 
 
 def test_typing_under_ask_this_session():
-    e, u, cache = engine("", TYPED_SESSION)
+    e, u, cache = engine(ASK, TYPED_SESSION)
     assert e.get("nas").ok
     assert cache.get("nas").allowed == (fp(terminal_chain()),)
-    e, u, _ = engine("", None, cache=cache)
+    e, u, _ = engine(ASK, None, cache=cache)
     assert e.get("nas").ok and not u.questions
     # A session allow lifts an ask, never a deny.
     e, u, _ = engine(DENY_ALICE, None, cache=cache)
@@ -373,27 +211,29 @@ def test_typing_under_ask_this_session():
 
 @pytest.mark.parametrize("line", ["allow_session = false", "cache = false"])
 def test_session_not_offered_is_not_granted(line):
-    e, u, cache = engine(f"[defaults]\n{line}\n", TYPED_SESSION)
+    e, u, cache = engine(ASK, TYPED_SESSION, text=f"[defaults]\n{line}\n")
     assert e.get("nas").ok and not u.typing[0].offer_session
     hit = cache.get("nas")
     assert hit is None or hit.allowed == ()
 
 
 def test_ask_without_a_dialog_refuses():
-    cfg = parse("[prompt]\nui = []\n")
-    e = Engine(cfg, cache=cached(), prompter=None, requester=Requester((), ()))
+    from helpers import requester
+
+    cfg = allowing("[prompt]\nui = []\n", ASK)
+    e = Engine(cfg, cache=cached(), prompter=None, requester=requester())
     assert e.get("nas").status is Status.DENIED
 
 
 def test_store_under_ask():
     for choice, ok in ((YES, True), (EXTRA, True), (NO, False)):
-        e, u, _ = engine('[defaults]\nstores = ["vault"]\n', None, choice)
+        e, u, _ = engine(ASK, None, choice, text=VAULT)
         assert e.get("nas").ok is ok and len(u.questions) == 1
 
 
 def test_ask_for_the_typed_user_offers_the_session():
-    text = req(
-        "a", 'allow = ["nas"]', 'ask = [{ domain = "nas", user = "alice" }]'
+    text = rule('domain = "nas"', 'user = "alice"', 'action = "ask"') + rule(
+        'domain = "nas"', 'action = "allow"'
     )
     e, u, cache = engine(text, TYPED_SESSION)
     assert e.get("nas").ok and u.typing[0].offer_session
@@ -405,10 +245,11 @@ def test_ask_for_the_typed_user_offers_the_session():
 def test_typed_and_denied_is_recorded_as_denied(monkeypatch):
     for answer, text, how in (
         (TYPED, DENY_ALICE, "denied"),
-        (TYPED, "", "typed"),
-        (None, "", "cancelled"),
+        (TYPED, ASK, "typed"),
+        (None, ASK, "cancelled"),
     ):
-        e, _, _ = engine("[prompt]\nremember_requests = true\n" + text, answer)
+        remember = "[prompt]\nremember_requests = true\n"
+        e, _, _ = engine(text, answer, text=remember)
         seen = []
         monkeypatch.setattr(e, "_remember", lambda d, u, h: seen.append(h))
         e.get("nas")
@@ -419,7 +260,7 @@ def test_cached_confirmation_holds_the_lock_and_looks_again(monkeypatch):
     """Parallel requests show one dialog at a time, and a session allow
     given to the first one counts for the others."""
     cache = cached()
-    e, u, _ = engine("", None, EXTRA, cache=cache)
+    e, u, _ = engine(ASK, None, EXTRA, cache=cache)
     held = []
 
     class Lock:
@@ -438,8 +279,8 @@ def test_cached_confirmation_holds_the_lock_and_looks_again(monkeypatch):
 
     # While the second one waits for the lock, the first is allowed.
     cache = cached()
-    e, u, _ = engine("", None, cache=cache)
-    allowed = engine("", None, EXTRA, cache=cache)[0]
+    e, u, _ = engine(ASK, None, cache=cache)
+    allowed = engine(ASK, None, EXTRA, cache=cache)[0]
 
     class Waiting(Lock):
         def __enter__(self):
@@ -451,7 +292,7 @@ def test_cached_confirmation_holds_the_lock_and_looks_again(monkeypatch):
 
 
 def test_allowed_cache_hits_need_no_lock(monkeypatch):
-    e, _, _ = engine('[defaults]\notherwise = "allow"\n', cache=cached())
+    e, _, _ = engine('otherwise = "allow"\n', cache=cached())
     monkeypatch.setattr(e, "lock", lambda: 1 / 0)
     assert e.get("nas").ok
 
@@ -549,3 +390,51 @@ def test_terminal_session_question_unanswered(error, monkeypatch):
         os.close(slave)
     once = Answer("alice", "pw", False)
     assert answer == (once if error == "cancelled" else None)
+
+
+def test_recorded_requests_say_what_the_rules_decide_now():
+    from sesscred.cli import _with_rulings
+    from sesscred.recent import Seen, SeenProcess
+
+    sudo = SeenProcess("sudo", "mount /nas", False, False, ("mount", "/nas"))
+    script = SeenProcess("/home/alice/bin/nas.sh", "", True, True, ())
+    seen = [
+        Seen(0, "nas", "alice", (sudo, script), "w", "allowed",
+             origin="terminal", tool="sudo"),
+        Seen(0, "other", None, (script,), "w", "denied"),
+    ]  # fmt: skip
+    rules = ASK + '[program.nas]\npath = "/home/alice/bin/nas.sh"\n' + rule(
+        'program = "nas"', 'tool = "sudo"', 'command = "mount *"',
+        'from = "terminal"', 'action = "allow"',
+    )  # fmt: skip
+    out = _with_rulings(allowing("", rules), seen, ["a", "b"])
+    assert out == ["a\n      now: allow (rule 1)",
+                   "b\n      now: ask (otherwise)"]  # fmt: skip
+
+
+def test_a_record_of_0_10_finds_its_tool():
+    """0.10 recorded no tool: a sudo it could not read is taken for the
+    tool, as recognition would; a program of the same name elsewhere is
+    not."""
+    from sesscred.recent import _decode
+    from sesscred.rules import Request as Asked
+    from sesscred.rules import decide
+
+    def item(path, verified, **kw):
+        return {
+            "time": 0, "domain": "nas", "user": "alice", "words": "w",
+            "answer": "allowed", **kw,
+            "processes": [{"path": path, "args": "-A ls",
+                           "verified": verified}],
+        }  # fmt: skip
+
+    assert _decode(item("sudo", False)).tool == "sudo"
+    assert _decode(item("/usr/bin/sudo", True)).tool == "sudo"
+    assert _decode(item("/home/alice/bin/sudo", True)).tool is None
+    assert _decode(item("sudo", False, tool=None)).tool is None  # 0.11
+    s = _decode(item("sudo", False))
+    rules = ASK + rule('tool = "sudo"', 'action = "allow"')
+    cfg = allowing("", rules)
+    r = decide(cfg.rules.rules, cfg.rules.programs,
+               Asked(s.facts(), "nas", "alice"), "ask")  # fmt: skip
+    assert r.decision.value == "allow"

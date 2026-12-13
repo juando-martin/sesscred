@@ -6,7 +6,7 @@ and ``Engine.save`` (DESIGN §7a)."""
 import os
 
 import pytest
-from helpers import no_confirm
+from helpers import allowing, requester
 
 from sesscred import engine as engine_module
 from sesscred.cache.memory import MemoryCache
@@ -15,7 +15,6 @@ from sesscred.engine import Asker, Engine, Status
 from sesscred.errors import ConfigError
 from sesscred.process import read_process
 from sesscred.prompt import Answer, Field, Prompter
-from sesscred.requester import Requester
 from sesscred.stores import (
     Conflict,
     Found,
@@ -119,10 +118,10 @@ OTHER = Asker(ME.pid + 1, 1)
 def make(text=SAVE, cache=None, asker=None, guess_retries=False, **prompts):
     prompter = FakePrompter(**prompts)
     e = Engine(
-        parse(no_confirm(text)),
+        allowing(text),
         cache=cache if cache is not None else MemoryCache(),
         prompter=prompter,
-        requester=Requester((), ()),
+        requester=requester(),
         asker=asker or Asker(ME.pid, ME.start),
         guess_retries=guess_retries,
     )
@@ -544,10 +543,10 @@ def test_put_known_only_ignores_unknown_credentials():
 
 
 def test_put_is_refused_for_a_blocked_requester():
-    text = SAVE + 'blocked = ["evil"]\n[requester.evil]\nchain = ["x"]\n'
-    cfg = parse(text)
+    rules = '[program.evil]\npath = "/bin/x"\n[[rule]]\nprogram = "evil"\n'
+    cfg = allowing(SAVE, rules + 'action = "deny"\n')
     e = Engine(cfg, cache=MemoryCache(), prompter=FakePrompter(),
-               requester=Requester((), (cfg.requesters["evil"],)),
+               requester=requester("/bin/x"),
                asker=Asker(ME.pid, ME.start))  # fmt: skip
     assert e.put("host", "alice", "pw").status is Status.DENIED
 

@@ -7,7 +7,7 @@ descriptions only (:meth:`sesscred.cache.Cache.keys`), so the window never
 holds a password, and forgets them.
 """
 
-from ..define import Refused
+from .files import Refused
 from ..errors import SesscredError
 
 
@@ -38,7 +38,7 @@ class Cached:
         """The (domain, user) pairs cached, sorted; no password is read.
 
         Raises:
-            sesscred.define.Refused: The cache cannot be read here.
+            sesscred.editor.files.Refused: The cache cannot be read here.
         """
         cache = self._cache()
         try:
@@ -56,7 +56,7 @@ class Cached:
             int: How many were forgotten (others were gone already).
 
         Raises:
-            sesscred.define.Refused: The cache cannot be changed here.
+            sesscred.editor.files.Refused: The cache cannot be changed here.
         """
         cache = self._cache()
         try:
@@ -73,7 +73,7 @@ class Cached:
             int: How many.
 
         Raises:
-            sesscred.define.Refused: The cache cannot be changed here.
+            sesscred.editor.files.Refused: The cache cannot be changed here.
         """
         cache = self._cache()
         try:

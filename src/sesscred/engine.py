@@ -45,15 +45,15 @@ from .errors import (
     StoreNotRunning,
     StoreUnavailable,
 )
-from .policy import Decision, decide
 from .process import (
     is_alive,
     is_interactive_shell,
     process_chain,
     read_process,
-    requester_chain,
 )
-from .requester import Requester, matching
+from .recognize import facts as read_facts
+from .requester import Requester
+from .rules import Decision, Request, decide
 from .runtime import FileLock, runtime_dir, store_state_dir
 from . import hardening, refusals
 from .config import ANY_WRITER
@@ -76,8 +76,8 @@ log = logging.getLogger("sesscred")
 TITLE = "sesscred"
 #: What Save request says (DESIGN §8.7).
 SAVED = (
-    "Saved, with its command lines, until you log out. To define a "
-    "requester from it: sesscred requester define"
+    "Saved, with its command lines, until you log out. See it with: "
+    "sesscred requester recent"
 )
 #: Seconds added to the longest lock hold when waiting for the lock.
 LOCK_GRACE = 30
@@ -189,22 +189,25 @@ class Asker:
 def current_requester(config, start_pid):
     """Identify the requester starting at a process.
 
+    Each process is read once (DESIGN §8.3), then checked again: if
+    one went away or was replaced meanwhile, the chain read may not be
+    the one asking (:attr:`~sesscred.requester.Requester.changed`).
+
     Args:
-        config: The :class:`~sesscred.config.Config` (wrappers and
-            requester definitions).
+        config: The :class:`~sesscred.config.Config` (its
+            ``[recognize]`` entries).
         start_pid: The nearest process to consider.
 
     Returns:
-        Requester: The requester chain and the matching definitions.
+        Requester: Who is asking.
+
+    Raises:
+        sesscred.recognize.RecognizerError: A recognizer failed.
     """
-    raw = process_chain(start_pid)
-    chain = requester_chain(raw, config.wrappers)
-    return Requester(
-        tuple(chain),
-        tuple(matching(config.definitions, chain)),
-        tuple(raw),
-        config.scope_limits,
-    )
+    raw = tuple(process_chain(start_pid))
+    facts = read_facts(raw, config.table)
+    changed = not all(is_alive(p.pid, p.start) for p in raw)
+    return Requester(facts, raw, changed)
 
 
 #: How many times stores that could not be asked are tried again, at
@@ -317,6 +320,8 @@ class Engine:
         self._asker = asker
         self.guess_retries = guess_retries
         self._handout_entry = None
+        #: True once this query's confirmation was recorded or answered.
+        self._recorded = False
 
     # Collaborators -------------------------------------------------------
 
@@ -359,7 +364,8 @@ class Engine:
 
     def ask(self, question):
         """Ask through the UI (:func:`sesscred.ui.ask`)."""
-        recent.purge(mode=self.config.remember_requests)
+        recent.purge(mode=self.config.remember_requests,
+                     keep=self.config.keep_requests)  # fmt: skip
         return uis.ask(self.ui, question)
 
     @property
@@ -481,10 +487,12 @@ class Engine:
 
     # Dialog requests ---------------------------------------------------------
 
-    def _details(self, whole=False, **kw):
+    def _details(self, whole=False, title=None, **kw):
         """The :class:`~sesscred.ui.base.Details` of a question: ``kw``
-        and the processes asking."""
-        return Details(processes=tuple(self.requester.describe(whole)), **kw)
+        and the processes asking (headed by ``title``, a program's
+        label)."""
+        lines = self.requester.describe(whole, title)
+        return Details(processes=tuple(lines), **kw)
 
     def _confirm(self, domain, user, origin, ruling, session=False):
         """Ask whether to release a credential (DESIGN §7.2).
@@ -505,7 +513,7 @@ class Engine:
         can_save = (
             self.config.remember_requests != "none"
             and self.config.timeout >= AFTER_SAVE
-            and recent.recordable(self.requester)
+            and recent.recordable(self.requester, self.config.keep_requests)
         )
         saved = []
 
@@ -513,6 +521,19 @@ class Engine:
             request, note = self._save_request(domain, user)
             saved.append(request)
             return note
+
+        def always():
+            from .always import propose
+
+            return propose(self.config, self.requester, domain, user, ruling)
+
+        # A rule is never made from a chain that changed while it was
+        # read: what it would name may not be what asked.
+        can_always = (
+            self.config.rules_dir is not None
+            and not self.requester.changed
+            and not ruling.lowered
+        )
 
         answer = self.ask(Confirm(
             title=TITLE,
@@ -523,18 +544,20 @@ class Engine:
                 origin=origin,
                 permission=ruling.decision.value,
                 reason=ruling.explain(),
-                overridden=tuple(d.name for d in ruling.overridden),
+                title=ruling.program.title if ruling.program else None,
             ),
             sessions=session,
             save=save if can_save else None,
+            always=always if can_always else None,
         ))  # fmt: skip
         answer = {uis.ONCE: YES, uis.SESSION: EXTRA}.get(answer, NO)
         text = {YES: "allowed", EXTRA: "allowed for this session"}.get(
             answer, "refused"
         )
         log.debug("confirmation: %s", text)
+        self._recorded = True  # recorded, or saved and answered
         if saved and saved[0] is not None:
-            recent.answer(saved[0], text)
+            recent.answer(saved[0], text, self.config.keep_requests)
         else:
             self._remember(domain, user, text)
         return answer
@@ -549,7 +572,8 @@ class Engine:
             return (
                 recent.save(
                     domain, user, self.requester,
-                    unsaved=self.config.remember_requests == "all",
+                    unsaved=self.config.remember_requests != "saved",
+                    keep=self.config.keep_requests,
                 ),
                 SAVED,
             )  # fmt: skip
@@ -560,16 +584,31 @@ class Engine:
             return None, f"Not saved: {type(e).__name__}"
 
     def _remember(self, domain, user, answer):
-        """Record a request that showed a dialog (DESIGN §8.7)."""
-        if self.requester.defined:
-            return
+        """Record a request that showed a dialog (DESIGN §8.7), unless
+        ``remember_requests`` is "saved" or "none"."""
+        self._recorded = True
+        if self.config.remember_requests in ("asked", "all"):
+            recent.record(domain, user, self.requester, answer,
+                          self.config.keep_requests)  # fmt: skip
+
+    def _remember_unasked(self, domain, user, result):
+        """Record a request decided without a dialog, with
+        ``remember_requests = "all"``: its answer is how it ended."""
         if self.config.remember_requests == "all":
-            recent.record(domain, user, self.requester, answer)
+            recent.record(domain, user, self.requester,
+                          f"{result.status.value}, not asked",
+                          self.config.keep_requests)  # fmt: skip
 
     def _decide(self, policy, domain, user):
-        """The :class:`~sesscred.policy.Ruling` for the current
-        requester (logged)."""
-        ruling = decide(policy, self.requester.matched, domain, user)
+        """The :class:`~sesscred.rules.Ruling` for the current
+        requester (logged). ``policy`` is not used: rules decide."""
+        rules = self.config.rules
+        ruling = decide(
+            rules.rules, rules.programs,
+            Request(self.requester.facts, domain, user), rules.otherwise,
+        )  # fmt: skip
+        if self.requester.changed:
+            ruling = ruling.lower("the processes changed while being read")
         log.debug("permission: %s", ruling.explain())
         return ruling
 
@@ -652,7 +691,10 @@ class Engine:
         user = check_user(user)
         try:
             self._handout_entry = None
+            self._recorded = False
             result = self._get(domain, user, retry, interactive, refused_from)
+            if not self._recorded:  # decided without a dialog
+                self._remember_unasked(domain, user, result)
             if result.ok and self.guess_retries:
                 self._record_handed(result)
             return result
@@ -669,10 +711,7 @@ class Engine:
             log.debug("matching block: %s", res.block.describe())
         else:
             log.debug("no matching block: using [defaults]")
-        log.debug(
-            "requester: %s",
-            ", ".join(sorted(req.names)) or "(no definition matches)",
-        )
+        log.debug("requester: %s", req.words or "(nothing known)")
         # While the user is unknown this may not be the last word: every
         # release below decides again for the user it is about.
         ruling = self._decide(policy, domain, user)

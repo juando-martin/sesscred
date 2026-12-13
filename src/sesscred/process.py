@@ -17,8 +17,6 @@ import re
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
-from .values import Pattern
-
 #: Maximum number of processes walked up from the requester.
 MAX_HOPS = 32
 
@@ -104,16 +102,6 @@ _FAMILIES = (
     ),
 )
 
-#: Programs always looked through when finding the requester; the
-#: ``wrappers`` setting adds more.
-BUILTIN_WRAPPERS = tuple(
-    Pattern(name)
-    for name in (
-        "env", "nice", "ionice", "nohup", "setsid", "stdbuf", "timeout",
-        "time", "flock", "xargs", "chrt", "taskset",
-    )
-)  # fmt: skip
-
 
 @dataclass(frozen=True)
 class Process:
@@ -152,6 +140,11 @@ class Process:
     #: The arguments one by one, a tuple; None if not known. Empty ones
     #: at the end cannot be told from padding and are left out.
     arg_list: Optional[tuple] = None
+    #: True if it runs as another user (its effective user ID, from
+    #: ``status``, is not ours): a set-uid program such as ``sudo``, or
+    #: root's cron. False if it runs as us, or that cannot be read; None
+    #: if not known (built in tests).
+    foreign: Optional[bool] = None
 
     @property
     def verified(self):
@@ -382,6 +375,8 @@ def read_process(pid, proc="/proc"):
     argv = tuple(p.decode("utf-8", "surrogateescape") for p in parts)
     exe = _readlink(os.path.join(base, "exe"))
     cwd = _readlink(os.path.join(base, "cwd"))
+    foreign = _effective_uid(base)
+    foreign = foreign is not None and foreign != os.geteuid()
     if not argv:
         argv = (comm,)
     path, arguments, kind = identify(exe, argv, cwd)
@@ -398,7 +393,26 @@ def read_process(pid, proc="/proc"):
         args=" ".join(arguments),
         kind=kind,
         arg_list=arguments,
+        foreign=foreign,
     )
+
+
+def _effective_uid(base):
+    """The effective user ID in ``status``, or None. Unlike the owner of
+    ``/proc/PID``, which is root for a process that made itself not
+    dumpable, it is the user the process runs as."""
+    try:
+        text = _read(os.path.join(base, "status")).decode("ascii", "replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Uid:"):
+            fields = line.split()
+            try:
+                return int(fields[2])
+            except (IndexError, ValueError):
+                return None
+    return None
 
 
 def process_chain(start_pid, proc="/proc", max_hops=MAX_HOPS):
@@ -428,55 +442,6 @@ def process_chain(start_pid, proc="/proc", max_hops=MAX_HOPS):
         chain.append(info)
         pid = info.ppid
     return chain
-
-
-def annotate(processes, wrappers=()):
-    """Explain which processes of a chain are meaningful (DESIGN §8.3).
-
-    Looked through: interpreters without a script, wrappers
-    (:data:`BUILTIN_WRAPPERS` and ``wrappers``), and a process with the
-    same command as the next meaningful one (a subshell such as
-    ``$(...)``; the outer one is kept).
-
-    Args:
-        processes: Chain from :func:`process_chain`, nearest first.
-        wrappers: Extra wrapper patterns
-            (:class:`~sesscred.values.Pattern`).
-
-    Returns:
-        list: ``(process, reason)`` pairs in the same order; ``reason``
-        is None for meaningful processes, else a short explanation
-        (shown by ``sesscred requester``).
-    """
-    patterns = BUILTIN_WRAPPERS + tuple(wrappers)
-    out = []
-    for p in processes:
-        if p.kind == "interpreter":
-            out.append((p, "shell or interpreter without a script"))
-        elif any(w.match_path(p.path, p.verified) for w in patterns):
-            out.append((p, "wrapper"))
-        else:
-            out.append((p, None))
-    # A subshell appears as a child with its parent's exact command;
-    # keep the outer one (the later one in nearest-first order).
-    kept = [i for i, (_, reason) in enumerate(out) if reason is None]
-    for inner, outer in zip(kept, kept[1:]):
-        if out[outer][0].same_command(out[inner][0]):
-            out[inner] = (out[inner][0], "subshell of the next process")
-    return out
-
-
-def requester_chain(processes, wrappers=()):
-    """Return the meaningful processes of a chain (the requester chain).
-
-    Args:
-        processes: Chain from :func:`process_chain`, nearest first.
-        wrappers: Extra wrapper patterns.
-
-    Returns:
-        list: The processes :func:`annotate` keeps, nearest first.
-    """
-    return [p for p, reason in annotate(processes, wrappers) if reason is None]
 
 
 def tty_name(tty_nr):

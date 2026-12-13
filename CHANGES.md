@@ -1,5 +1,70 @@
 # Changes
 
+## 0.11.0
+
+- New permissions: rules. Who gets which credential is now in
+  `rules.toml` beside `config.toml`: one ordered list where the first
+  rule that fits decides, and `otherwise` when none does. A rule can want
+  a program (`[program.NAME]`, with its arguments), the program that
+  started it (`under`), the tool (`sudo`, `ssh`...) and its command,
+  where the request started (`from`: terminal, desktop, cron, service,
+  ssh), the domain and the user. `sesscred rule explain DOMAIN` walks
+  the rules for a request from where it is run; `sesscred config check`
+  warns about rules that the ones before them hide.
+- Packages can add rules for their own programs in `rules.d`; their
+  `allow` asks until you approve the file (`sesscred rule approve`).
+- `[recognize.NAME]` tables in `config.toml` say what a process is when
+  sesscred cannot tell: an interpreter and which argument is its
+  program (`java -jar app.jar`), a wrapper, a tool, or where requests
+  start (your window manager).
+- Removed: `[requester.NAME]`, `requesters.d`, `requester_dir`,
+  `trusted`, `blocked`, `otherwise` and `confirm` in `config.toml`,
+  `wrappers`, `scope_limits`, and `sesscred requester define`. sesscred
+  refuses them and says so; `tools/convert-rules.py` writes the rules
+  that do the same.
+- `sesscred edit` is a new GTK3 window (PyGObject: `python3-gi`); the Tk
+  one is gone, and tkinter is no longer needed. Its pages: Rules,
+  Requests and Programs for `rules.toml` (rules as sentences with
+  warnings, a form for each, rules made from recent requests, testing a
+  request, and what a change does before it is saved), and Passwords
+  (`[defaults]` and the credential blocks), Stores, Dialogs and Cached
+  for `config.toml`. The font chooser is gone: `[look] font` is on the
+  Dialogs page.
+- Writing `rules.toml` (the editor, *Always…*, `rule approve`) keeps
+  its comments.
+- Dialogs of sesscred's own, in GTK3: `gtk`, now first in
+  `[prompt] ui`. Each runs as a child process (the same Python), killed
+  after its timeout like the other tools. A confirmation has a
+  *Remember* choice (no, for this session, always…) above Deny and
+  Allow; with *always…*, the rule is shown, then added with the action
+  chosen. A `ui` list in your configuration that does not name `gtk`
+  keeps the dialogs it names. PyGObject comes from your system: install
+  sesscred with `pipx install --system-site-packages` (or a virtual
+  environment with system packages) to use them; otherwise zenity and
+  the others are used as before.
+- `sesscred requester recent` says what the rules would decide now for
+  each recorded request.
+- In rules, `~` is your home directory as the system knows it, never
+  `$HOME` as the program asking set it, and paths are compared after
+  resolving symbolic links.
+- Confirmations in zenity, yad and the terminal offer **Always…**: it
+  shows the narrowest rule for the request, and "Always allow" or
+  "Always deny" adds it to `rules.toml`; Cancel, the default, adds
+  nothing.
+- A rule whose kind fails denies the request and names the rule.
+- A process's own name (`argv[0]`) makes it a tool such as sudo, a
+  wrapper or an origin only when it runs as another user: a program of
+  yours that hides its executable is no longer taken for sudo.
+- `remember_requests` now defaults to `"asked"`: every request that
+  showed a dialog is recorded, for `requester recent` and rules. `"all"`
+  now also records what the rules decided without asking (it used to
+  mean what `"asked"` means now); `true` means `"asked"`.
+- `[prompt] keep_requests = "disk"` keeps recorded requests after you
+  log out, in the state directory: at most 200, for 30 days. The
+  default, `"session"`, keeps them in memory as before.
+- Requests recorded by 0.10 are read with their tool (sudo, ssh...), so
+  `requester recent` judges them as the rules would.
+
 ## 0.10.0
 
 - Security fix: with kdialog, Enter answered Allow to a confirmation.

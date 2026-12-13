@@ -53,6 +53,17 @@ try:
     import keyring  # noqa: F401
 except ImportError:
     autodoc_mock_imports = ["keyring"]
-nitpick_ignore_regex = [(r"py:.*", r"keyring\..*")]
+# The GTK editor needs PyGObject, which the docs extra does not install.
+try:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk  # noqa: F401
+except (ImportError, ValueError):
+    autodoc_mock_imports = [*globals().get("autodoc_mock_imports", []), "gi"]
+nitpick_ignore_regex = [
+    (r"py:.*", r"keyring\..*"),
+    (r"py:.*", r"(Gtk|Pango|gi)\..*"),
+]
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False

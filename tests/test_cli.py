@@ -139,14 +139,14 @@ def test_confirmation_on_cache_hit(env, write_config, tmp_path):
 
     child = spawn(env, sh(env, "get", "h3", "alice", out=tmp_path / "o"))
     child.expect("wants the password of alice for h3")
-    child.expect(r"Allow\? \[y(/[sm])*/N\] ")
+    child.expect(r"Allow\? \[y(/[sma])*/N\] ")
     child.sendline("")
     child.expect(pexpect.EOF)
     child.close()
     assert child.exitstatus == 1
 
     child = spawn(env, sh(env, "get", "h3", "alice", out=tmp_path / "o"))
-    child.expect(r"Allow\? \[y(/[sm])*/N\] ")
+    child.expect(r"Allow\? \[y(/[sma])*/N\] ")
     child.sendline("y")
     child.expect(pexpect.EOF)
     child.close()
@@ -154,7 +154,7 @@ def test_confirmation_on_cache_hit(env, write_config, tmp_path):
     assert (tmp_path / "o").read_text() == "alice\npw\n"
 
 
-def test_askpass_ssh_and_retry(env, tmp_path):
+def test_askpass_ssh_and_retry(env, write_config, tmp_path):
     prompt = shlex.quote("alice@nas's password: ")
     name = " ".join(name_args(env))
     script = (
@@ -163,12 +163,11 @@ def test_askpass_ssh_and_retry(env, tmp_path):
     )
     env = dict(env)
     # The helper takes no options: select the test cache via the config.
-    cfg = tmp_path / "ap.toml"
-    cfg.write_text(
-        '[defaults]\nconfirm = false\n[prompt]\nui = ["tty"]\ntimeout = 10\n'
-        f'[session]\nname = "{name.split()[1]}"\n'
+    cfg = write_config(
+        '[prompt]\nui = ["tty"]\ntimeout = 10\n'
+        f'[session]\nname = "{name.split()[1]}"\n',
+        "ap.toml",
     )
-    cfg.chmod(0o600)
     env["SESSCRED_CONFIG"] = str(cfg)
     child = spawn(env, script)
     child.expect("password of alice for nas\\[ssh\\]")
@@ -201,12 +200,12 @@ def test_askpass_refusal_is_not_a_retry(env, write_config, tmp_path):
     child = spawn(env, f"{ASKPASS} {prompt} > {tmp_path}/a1; "
                        f"{ASKPASS} {prompt} > {tmp_path}/a2")  # fmt: skip
     child.expect("wants the password of alice for nas\\[ssh\\]")
-    child.expect(r"Allow\? \[y(/[sm])*/N\] ")
+    child.expect(r"Allow\? \[y(/[sma])*/N\] ")
     child.sendline("n")
     # ssh asks again after the refusal: still a confirmation, and the
     # cached password is kept.
     child.expect("wants the password of alice for nas\\[ssh\\]")
-    child.expect(r"Allow\? \[y(/[sm])*/N\] ")
+    child.expect(r"Allow\? \[y(/[sma])*/N\] ")
     child.sendline("y")
     child.expect(pexpect.EOF)
     assert (tmp_path / "a1").read_text() == ""
@@ -307,7 +306,7 @@ def test_askpass_refused_confirmation_exits_1(env):
     e = dict(env, SSH_ASKPASS_PROMPT="confirm")
     child = pexpect.spawn(ASKPASS, ["Allow use of key?"], env=e,
                           encoding="utf-8", timeout=15)  # fmt: skip
-    child.expect(r"Allow\? \[y(/[sm])*/N\] ")
+    child.expect(r"Allow\? \[y(/[sma])*/N\] ")
     child.sendline("n")
     child.expect(pexpect.EOF)
     child.close()

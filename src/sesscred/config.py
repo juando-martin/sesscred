@@ -5,20 +5,19 @@
 The file format is described in DESIGN §10 and in the user manual. In
 short: optional ``[session]``, ``[prompt]`` and ``[defaults]`` tables,
 an ordered list of ``[[credential]]`` blocks (the first one matching a
-request wins), ``[requester.NAME]`` definitions and ``[store.NAME]``
-settings.
+request wins), ``[recognize.NAME]`` entries (what a process is) and
+``[store.NAME]`` settings. Who gets which credential is in the rules
+files beside it (:mod:`sesscred.rulefiles`).
 
-The schemas below (:data:`POLICY`, :data:`SESSION`, :data:`PROMPT`,
-:data:`REQUESTER`) are the single description of every setting:
-checking, ``sesscred config explain``, ``config example``, the manual's
-configuration reference and the future editor all use them.
+The schemas below (:data:`POLICY`, :data:`SESSION`, :data:`PROMPT`) are
+the single description of every setting: checking, ``sesscred config
+explain``, ``config example``, the manual's configuration reference and
+the editor all use them.
 
-Loading reads that file and the requester files (see
-:mod:`sesscred.reqfiles`), and imports the installed store plug-ins (to
-check their settings); it has no other side effects.
+Loading reads that file and the rules files, and imports the installed
+store plug-ins (to check their settings); it has no other side effects.
 """
 
-import errno
 import os
 import re
 import tomllib
@@ -26,23 +25,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from . import reqfiles
+from . import recognize as R
+from . import rulefiles
 from . import schema as S
 from .errors import ConfigError, UsageError
-from .requester import (
-    ANY,
-    DEFAULT_PRIORITY,
-    SHOW_COMMAND,
-    SHOW_LABEL,
-    Definition,
-    Element,
-    Target,
-)
 from .schema import Setting, check_table, suggestion
 from .values import Pattern, check_user, display, format_duration
 
 #: Dialog programs, in the default order of preference.
-UIS = ("zenity", "kdialog", "yad", "tty")
+UIS = ("gtk", "zenity", "kdialog", "yad", "tty")
 #: Available cache backends.
 BACKENDS = ("keyring",)
 _NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -96,25 +87,6 @@ POLICY = {
         "Keep the credential for the session (true), never (false), or "
         'at most this long ("8h").',
     ),
-    "otherwise": Setting(
-        S.choice("ask", "allow", "deny"),
-        "ask",
-        "What to do when no requester definition decides: ask before"
-        " releasing, allow without asking, or deny.",
-        dangerous=True,
-    ),
-    "trusted": Setting(
-        S.list_of(_name),
-        (),
-        "Requesters released to without confirmation.",
-        dangerous=True,
-    ),
-    "blocked": Setting(
-        S.list_of(_name),
-        (),
-        "Requesters always refused, without asking.",
-        dangerous=True,
-    ),
     "input": Setting(
         S.boolean,
         True,
@@ -148,11 +120,12 @@ SESSION = {
 def _remember(value):
     """Check function for ``remember_requests``."""
     if isinstance(value, bool):
-        return "all" if value else "none"
-    return S.choice("saved", "all", "none")(value)
+        return "asked" if value else "none"
+    return S.choice("asked", "saved", "all", "none")(value)
 
 
-_remember.kind, _remember.options = "choice", ("saved", "all", "none")
+_remember.kind = "choice"
+_remember.options = ("asked", "saved", "all", "none")
 _remember.legacy_booleans = True
 
 
@@ -175,215 +148,54 @@ PROMPT = {
     ),
     "remember_requests": Setting(
         _remember,
-        "saved",
-        'Requests kept for "sesscred requester define": those you save in'
-        ' a dialog ("saved"), also the last ones that showed a dialog and'
-        ' that no requester covers wholly ("all", or true), or "none" (or'
-        " false). They include command lines,"
-        " which may hold secrets of other programs. Only kept in memory"
-        " (tmpfs).",
+        "asked",
+        "Requests kept to make rules from: every one that showed a"
+        ' dialog ("asked", or true), only those you save in a dialog'
+        ' ("saved"), also those decided without asking ("all"), or'
+        ' "none" (or false). They include command lines, which may hold'
+        " secrets of other programs.",
+    ),
+    "keep_requests": Setting(
+        S.choice("session", "disk"),
+        "session",
+        "Where recorded requests are kept: in memory until you log out"
+        ' ("session", only where $XDG_RUNTIME_DIR is a tmpfs), or in a'
+        ' file only you can read ("disk", at most 200 and 30 days), so'
+        " that those made while you were away are still there. On disk,"
+        " command lines that hold secrets stay there too.",
+        dangerous=True,
     ),
 }
 
-
-def _args(value):
-    """Check the ``args`` of a chain element.
-
-    Returns:
-        What :attr:`sesscred.requester.Element.args` holds.
-    """
-    if value is None or value == "":
-        return value
-    if not isinstance(value, list):
-        return Pattern(value)
-    out = []
-    for i, item in enumerate(value):
-        if item == "":
-            out.append("")
-        elif item != ANY:
-            try:
-                out.append(Pattern(item))
-            except ValueError as e:
-                raise ValueError(f"args, item {i + 1}: {e}") from None
-        elif i < len(value) - 1:
-            raise ValueError('args: "..." is only allowed at the end')
-        else:
-            out.append(ANY)
-    if out and out[-1] == "":
-        raise ValueError(
-            'args: "" cannot be the last: empty arguments at the end of a '
-            "command line are not seen"
-        )
-    return tuple(out)
-
-
-def _chain(value):
-    """Check function for a requester ``chain`` (DESIGN §8.4).
-
-    Returns:
-        tuple: :class:`~sesscred.requester.Element` objects and
-        :data:`~sesscred.requester.ANY` markers, outermost first.
-    """
-    if not isinstance(value, list) or not value:
-        raise ValueError(
-            'expected a non-empty list such as ["mount-nas.sh", "sudo"]'
-        )
-    out = []
-    for i, item in enumerate(value):
-        where = f"item {i + 1}"
-        if item == ANY:
-            out.append(ANY)
-        elif isinstance(item, str):
-            try:
-                out.append(Element(Pattern(item)))
-            except ValueError as e:
-                raise ValueError(f"{where}: {e}") from None
-        elif isinstance(item, dict):
-            unknown = set(item) - {"path", "args"}
-            if unknown:
-                key = sorted(unknown)[0]
-                raise ValueError(
-                    f'{where}: unknown key "{key}"'
-                    + suggestion(key, ("path", "args"))
-                )
-            if "path" not in item:
-                raise ValueError(f'{where}: missing "path"')
-            try:
-                out.append(
-                    Element(Pattern(item["path"]), _args(item.get("args")))
-                )
-            except ValueError as e:
-                raise ValueError(f"{where}: {e}") from None
-        else:
-            raise ValueError(
-                f'{where}: expected a pattern, "...", or a table '
-                "{ path = ..., args = ... }"
-            )
-    if all(e == ANY for e in out):
-        raise ValueError('a chain needs at least one pattern besides "..."')
-    return tuple(out)
-
-
-def _target(value):
-    """Check function for an item of ``deny``, ``ask`` or ``allow``.
-
-    Returns:
-        sesscred.requester.Target: The domain pattern and the user.
-    """
-    if isinstance(value, str):
-        return Target(S.pattern(value))
-    if not isinstance(value, dict):
-        raise ValueError(
-            "expected a domain pattern or a table "
-            "{ domain = ..., user = ... }"
-        )
-    for key in value:
-        if key not in ("domain", "user"):
-            raise ValueError(
-                f'unknown key "{key}"' + suggestion(key, ("domain", "user"))
-            )
-    for key in ("domain", "user"):
-        if key not in value:
-            raise ValueError(f'missing "{key}"')
-    return Target(
-        S.pattern(value["domain"]), check_user(S.string(value["user"]))
-    )
-
-
-def _check_show(value):
-    """Check function for a requester's ``show``."""
-    if value == SHOW_LABEL:
-        return value
-    if (
-        isinstance(value, str)
-        and value.startswith(SHOW_COMMAND)
-        and value[len(SHOW_COMMAND) :].strip()
-    ):
-        return value
-    raise ValueError('expected "label" or "command of NAME"')
-
-
-#: Settings of a ``[requester.NAME]`` table.
-REQUESTER = {
-    "chain": Setting(
-        _chain,
-        help="Processes, outermost first; the last one called sesscred.",
-        required=True,
-    ),
-    "label": Setting(S.nonempty_string, None, "Name shown in dialogs."),
-    "priority": Setting(
-        S.integer(0, 100),
-        DEFAULT_PRIORITY,
-        "Of the matching requesters, the highest decides (0 to 100); on a"
-        " tie, the strictest.",
-    ),
-    "deny": Setting(
-        S.list_of(_target),
-        (),
-        "Domains it is refused, without asking.",
-    ),
-    "ask": Setting(
-        S.list_of(_target),
-        (),
-        "Domains to ask about before releasing.",
-    ),
-    "allow": Setting(
-        S.list_of(_target),
-        (),
-        "Domains released without asking.",
-    ),
-    "final": Setting(
-        S.boolean,
-        False,
-        "No priority, and not trusted either, beats its deny.",
-    ),
-    "show": Setting(
-        _check_show,
-        None,
-        'What dialogs show with its label: nothing else ("label"), what'
-        ' the process NAME of its chain does ("command of NAME"), or, if'
-        " not set, what the nearest process does.",
-    ),
-    "text": Setting(
-        S.nonempty_string,
-        None,
-        'Text dialogs show instead of what "show" chooses; "{command}" in'
-        " it becomes what the nearest process does.",
-    ),
-}
 
 #: Top-level keys and tables, with a one-line description each.
 TOP = {
-    "version": "Format version; optional, only 1 exists.",
-    "wrappers": "Extra programs to look through when finding the requester.",
-    "scope_limits": "Extra programs a request's scope stops below.",
-    "requester_dir": "Directory of requester files, instead of the default.",
+    "version": "Format version; optional: 2 (1 is read the same).",
     "session": "Cache settings.",
     "prompt": "Dialog settings.",
     "defaults": "Policy for every domain without its own setting.",
     "credential": "Per-domain blocks; the first match is used.",
-    "requester": "Named requester definitions.",
+    "recognize": "What a process is: interpreters, wrappers, tools, origins.",
     "store": "Settings of each password store.",
     "look": "Appearance of the graphical interface.",
 }
 
-
-#: The top-level keys the editor changes, as settings.
-TOP_SETTINGS = {
-    "wrappers": Setting(
-        S.list_of(S.pattern), (), TOP["wrappers"], dangerous=True
-    ),
-    "scope_limits": Setting(
-        S.list_of(S.pattern), (), TOP["scope_limits"], dangerous=True
-    ),
-    "requester_dir": Setting(
-        S.nonempty_string, None, TOP["requester_dir"], dangerous=True
-    ),
+#: Settings of before 0.11, now in the rules file; a file using them
+#: must be converted.
+REMOVED = {
+    "requester": "[program.NAME] and [[rule]] in rules.toml",
+    "requester_dir": "rules.d",
+    "wrappers": '[recognize.NAME] with role = "wrapper"',
+    "scope_limits": '[recognize.NAME] with role = "origin"',
 }
+#: Policy settings of before 0.11, now rules.
+REMOVED_POLICY = ("otherwise", "trusted", "blocked", "confirm")
+#: The conversion script, for messages.
+CONVERT = "tools/convert-rules.py (in sesscred's sources)"
 
 
 def _font(value):
-    """Check ``Family 12``: a Tk font family and point size 8..24."""
+    """Check ``Family 12``: a font family and point size 8..24."""
     if not isinstance(value, str) or value != value.strip():
         raise ValueError('expected "Family 12"')
     try:
@@ -401,7 +213,7 @@ def _font(value):
 _font.kind = "text"
 
 
-#: The shared look of the Tk interface. More settings will be added with UI.
+#: ``[look]``, settings of the editor (GTK3).
 LOOK = {
     "font": Setting(
         _font, None, 'Font family and point size, such as "Ubuntu 12".'
@@ -461,13 +273,6 @@ class Policy:
     stores: tuple
     #: True (until the session ends), False (never), or seconds.
     cache: object
-    #: ``"ask"``, ``"allow"`` or ``"deny"``, used when no requester
-    #: definition decides.
-    otherwise: str
-    #: Requester names released to without confirmation.
-    trusted: tuple
-    #: Requester names always refused.
-    blocked: tuple
     #: Whether the user may be asked to type the credential.
     input: bool
     #: Whether confirmations offer "Allow for this session".
@@ -517,17 +322,11 @@ class Config:
 
     #: The file it was read from, or None.
     path: Optional[Path]
-    #: Extra wrapper patterns (top-level ``wrappers``).
-    wrappers: tuple = ()
-    #: Extra scope limits (top-level ``scope_limits``).
-    scope_limits: tuple = ()
-    #: The directory of requester files in use, or None.
-    requester_dir: Optional[Path] = None
-    #: Requester name to the file (``pathlib.Path``) that defines it, for
-    #: those not in the main file.
-    requester_files: dict = field(default_factory=dict)
-    #: The requester files read (``pathlib.Path`` objects).
-    requester_file_list: tuple = ()
+    #: The user's ``[recognize.NAME]`` entries
+    #: (:class:`~sesscred.recognize.Entry`), in file order.
+    recognize: tuple = ()
+    #: The programs and rules (:class:`~sesscred.rulefiles.RuleSet`).
+    rules: rulefiles.RuleSet = field(default_factory=rulefiles.RuleSet)
     #: ``session.backend``.
     backend: str = "keyring"
     #: ``session.name``: the default cache name.
@@ -539,15 +338,15 @@ class Config:
     #: ``prompt.details``: confirmations show everything at once.
     details: bool = False
     #: ``prompt.remember_requests``.
-    remember_requests: str = "saved"
-    #: Shared Tk look, as ``[look] font``; None uses the desktop defaults.
+    remember_requests: str = "asked"
+    #: ``prompt.keep_requests``.
+    keep_requests: str = "session"
+    #: The editor's font, ``[look] font``; None uses the desktop's.
     font: Optional[str] = None
     #: Policy settings present in ``[defaults]``.
     defaults: dict = field(default_factory=dict)
     #: The ``[[credential]]`` blocks (:class:`Block`), in file order.
     blocks: tuple = ()
-    #: Requester name to :class:`~sesscred.requester.Definition`.
-    requesters: dict = field(default_factory=dict)
     #: Store instance name to its checked ``[store.NAME]`` settings.
     store_tables: dict = field(default_factory=dict)
     #: Store instance name to its type name, for every ``[store.NAME]``
@@ -697,9 +496,19 @@ class Config:
         return {k: s.default for k, s in cls.SETTINGS.items()}
 
     @property
-    def definitions(self):
-        """The requester definitions, in file order (a tuple)."""
-        return tuple(self.requesters.values())
+    def table(self):
+        """The recognition table (:class:`~sesscred.recognize.Table`)."""
+        return R.Table(self.recognize)
+
+    @property
+    def otherwise(self):
+        """What decides when no rule fits."""
+        return self.rules.otherwise
+
+    @property
+    def rules_dir(self):
+        """The directory of the rules files, or None."""
+        return None if self.rules.path is None else self.rules.path.parent
 
 
 # Loading ----------------------------------------------------------------
@@ -745,7 +554,7 @@ def config_path(path=None):
 
 
 def load(path=None):
-    """Load and check the configuration file and the requester files.
+    """Load and check the configuration file and the rules files.
 
     A missing file at the default location means all defaults. The file
     must be a regular file owned by the user and not writable by group
@@ -769,119 +578,29 @@ def load(path=None):
     except FileNotFoundError:
         if explicit:
             raise ConfigError("file not found", p) from None
-        link = reqfiles.broken_link(p)
+        link = rulefiles.broken_link(p)
         if link is not None:  # not "no file": its rules would be lost
             raise ConfigError(f"{link} is a broken link", p) from None
         try:
-            cfg = _build({}, p, requester_files=True)
+            cfg = _build({}, p, rule_files=True)
         except ConfigError as e:
             raise ConfigError(e.problems) from None  # not in that file
         cfg.path = None
         return cfg
     except OSError as e:
         raise ConfigError(f"cannot read: {e.strerror}", p) from None
-    bad = reqfiles.problem(st, p)
+    bad = rulefiles.problem(st, p)
     if bad:
         raise ConfigError(bad, p)
     try:
         text = p.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise ConfigError(f"cannot read: {e}", p) from None
-    return parse(text, p, requester_files=True)
-
-
-def _is_standard(path):
-    """Return True if ``path`` is the default configuration file, by any
-    name; it need not exist.
-
-    Raises:
-        OSError: It cannot be told.
-    """
-    standard = standard_path()
-    if os.path.abspath(path) == os.path.abspath(standard):
-        return True
-    try:
-        there = os.stat(standard)
-    except NotADirectoryError:
-        return False  # it cannot exist
-    except FileNotFoundError:
-        link = reqfiles.broken_link(standard)
-        if link is not None:
-            raise OSError(errno.ENOENT, f"{link} is a broken link") from None
-        return False
-    try:
-        return os.path.samestat(os.stat(path), there)
-    except FileNotFoundError:
-        return False
-
-
-def _requester_dir_value(value, problems):
-    """Check the ``requester_dir`` setting; return the path as a string
-    (``~`` expanded), or None if it is absent or invalid."""
-    if value is None:
-        return None
-    try:
-        value = os.path.expanduser(S.nonempty_string(value))
-        try:
-            os.fsencode(value)
-        except UnicodeEncodeError:
-            raise ValueError("not a path in this locale") from None
-        if "\0" in value:
-            raise ValueError("invalid path")
-    except ValueError as e:
-        problems.append(f"requester_dir: {e}")
-        return None
-    return value
-
-
-def _requester_dir(value, path, problems):
-    """Return the directory of requester files to read, or None.
-
-    The default configuration has ``requesters.d`` beside it, if it
-    exists. Any other file has none unless it says so: a file tried out
-    in ``/tmp`` must not pick up a directory that happens to be there.
-    A directory that cannot be examined is a problem, not "none": its
-    denies would be lost.
-
-    Args:
-        value: The checked ``requester_dir`` setting, or None.
-        path: The configuration file (it need not exist), or None.
-        problems: List of problem messages, extended.
-    """
-    if value is not None and os.path.isabs(value):
-        return Path(value)
-    if path is None:
-        if value is not None:
-            problems.append("requester_dir: no file to be relative to")
-        return None
-    try:
-        is_standard = _is_standard(path)
-    except OSError as e:
-        problems.append(
-            "cannot tell whether this is the default configuration "
-            f"({standard_path()}: {e.strerror}), which would have requester "
-            "files; fix that, or set requester_dir to an absolute path"
-        )
-        return None
-    base = (standard_path() if is_standard else Path(path)).parent
-    if value is not None:
-        return base / value
-    if not is_standard:
-        return None
-    directory = base / reqfiles.DIRECTORY
-    try:
-        os.lstat(directory)
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except OSError as e:
-        problems.append(f"{directory}: cannot read: {e.strerror}")
-        return None
-    return directory
+    return parse(text, p, rule_files=True)
 
 
 def _new_names(data, problems):
-    """Replace names from before 0.6 (*sources* for *stores*, and
-    ``confirm`` for ``otherwise``).
+    """Replace names from before 0.6 (*sources* for *stores*).
 
     Args:
         data: The parsed file; not changed.
@@ -896,18 +615,6 @@ def _new_names(data, problems):
     def policy(table, where):
         if not isinstance(table, dict):
             return table
-        if "confirm" in table:
-            old["confirm = true (or false)"] = 'otherwise = "ask" (or "allow")'
-            value = table["confirm"]
-            if not isinstance(value, bool):
-                problems.append(f"{where}.confirm: expected true or false")
-            if "otherwise" in table:
-                problems.append(
-                    f"{where}: otherwise replaces confirm; keep only "
-                    "otherwise"
-                )
-            rest = {k: v for k, v in table.items() if k != "confirm"}
-            table = {"otherwise": "allow" if value is False else "ask", **rest}
         if "sources" not in table:
             return table
         old["sources"] = "stores"
@@ -941,16 +648,16 @@ def _new_names(data, problems):
     return data, old
 
 
-def parse(text, path=None, requester_files=False, replace=None):
+def parse(text, path=None, rule_files=False, rules_data=None):
     """Parse and check configuration text.
 
     Args:
         text: TOML text.
         path: File name used in messages and stored in the result.
-        requester_files: Also read the requester files that belong to
-            ``path``; otherwise only the text counts.
-        replace: Requester files to take instead of those read: file
-            path to its requester tables, or None to leave it out.
+        rule_files: Also read the rules files beside ``path`` (beside
+            the default location when ``path`` is None).
+        rules_data: The rules file's bytes to take instead of reading it
+            (``b""``: none), with ``rule_files``.
 
     Returns:
         Config: The checked configuration.
@@ -962,16 +669,15 @@ def parse(text, path=None, requester_files=False, replace=None):
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"invalid TOML: {e}", path) from None
-    return _build(data, path, requester_files, replace)
+    return _build(data, path, rule_files, rules_data)
 
 
 def build(data, path=None):
     """Check parsed TOML data and build a :class:`Config`, without
-    requester files.
+    rules files.
 
-    Checks every table against its schema, every store name and lookup
-    against the installed plug-ins, and every requester name used in
-    ``trusted`` and ``blocked`` against the definitions.
+    Checks every table against its schema, and every store name and
+    lookup against the installed plug-ins.
 
     Args:
         data: The ``dict`` produced by ``tomllib.loads``.
@@ -986,8 +692,8 @@ def build(data, path=None):
     return _build(data, path)
 
 
-def _build(data, path=None, requester_files=False, replace=None):
-    """:func:`build`, optionally with the requester files."""
+def _build(data, path=None, rule_files=False, rules_data=None):
+    """:func:`build`, optionally with the rules files."""
     from .stores import (
         RESERVED,
         START_KEY,
@@ -999,26 +705,61 @@ def _build(data, path=None, requester_files=False, replace=None):
 
     problems = []
     data, old_names = _new_names(data, problems)
+    removed = []
     for key in data:
-        if key not in TOP:
+        if key in REMOVED:
+            removed.append(f"{key} (now {REMOVED[key]})")
+        elif key not in TOP:
             problems.append(f'unknown key "{key}"' + suggestion(key, TOP))
+    tables = [("[defaults]", data.get("defaults"))]
+    if isinstance(data.get("credential"), list):
+        tables += [
+            (f"[[credential]] #{i}", b)
+            for i, b in enumerate(data["credential"], 1)
+        ]
+    for where, table in tables:
+        if isinstance(table, dict):
+            removed += [
+                f"{where}.{k} (now rules)"
+                for k in REMOVED_POLICY
+                if k in table
+            ]
+
+    def strip(table):
+        if not isinstance(table, dict):
+            return table
+        return {k: v for k, v in table.items() if k not in REMOVED_POLICY}
+
+    # Reported once, above: not again as unknown keys.
+    data = {k: v for k, v in data.items() if k not in REMOVED}
+    if "defaults" in data:
+        data["defaults"] = strip(data["defaults"])
+    if isinstance(data.get("credential"), list):
+        data["credential"] = [strip(b) for b in data["credential"]]
+    if removed:
+        problems.append(
+            "settings of before 0.11, now in the rules files: "
+            + "; ".join(removed)
+            + f". Convert the file with {CONVERT}"
+        )
     cfg = Config(path=path, old_names=old_names)
 
     version = data.get("version", 1)
-    if version != 1 or isinstance(version, bool):
-        problems.append("version: only version = 1 exists")
+    if version not in (1, 2) or isinstance(version, bool):
+        problems.append("version: expected 1 or 2")
 
-    if "wrappers" in data:
+    entries = data.get("recognize", {})
+    if not isinstance(entries, dict):
+        problems.append("recognize: must be tables [recognize.NAME]")
+        entries = {}
+    found = []
+    for name, table in entries.items():
         try:
-            cfg.wrappers = S.list_of(S.pattern)(data["wrappers"])
+            _name(name)
+            found.append(R.check_entry(name, table))
         except ValueError as e:
-            problems.append(f"wrappers: {e}")
-
-    if "scope_limits" in data:
-        try:
-            cfg.scope_limits = S.list_of(S.pattern)(data["scope_limits"])
-        except ValueError as e:
-            problems.append(f"scope_limits: {e}")
+            problems.append(f"[recognize.{display(name, 64)}]: {e}")
+    cfg.recognize = tuple(found)
 
     session = check_table(data.get("session", {}), SESSION, "[session]",
                           problems)  # fmt: skip
@@ -1029,64 +770,14 @@ def _build(data, path=None, requester_files=False, replace=None):
     cfg.ui = prompt.get("ui", UIS)
     cfg.timeout = prompt.get("timeout", 120)
     cfg.details = prompt.get("details", False)
-    cfg.remember_requests = prompt.get("remember_requests", "saved")
+    cfg.remember_requests = prompt.get("remember_requests", "asked")
+    cfg.keep_requests = prompt.get("keep_requests", "session")
     look = check_table(data.get("look", {}), LOOK, "[look]", problems)
     cfg.font = look.get("font")
 
     cfg.defaults = check_table(
         data.get("defaults", {}), POLICY, "[defaults]", problems, False
     )
-
-    reqs = data.get("requester", {})
-    if not isinstance(reqs, dict):
-        problems.append("requester: must be tables [requester.NAME]")
-        reqs = {}
-    wanted = _requester_dir_value(data.get("requester_dir"), problems)
-    origin, unread = {}, False
-    if requester_files:
-        before = len(problems)
-        cfg.requester_dir = _requester_dir(wanted, path, problems)
-        files = {}
-        if cfg.requester_dir is not None:
-            files = reqfiles.read(cfg.requester_dir, problems)
-        for file, tables in (replace or {}).items():
-            files.pop(file, None)
-            if tables is not None:
-                files[file] = tables
-        if replace and len(files) > reqfiles.MAX_FILES:
-            problems.append(
-                f"{cfg.requester_dir}: more than {reqfiles.MAX_FILES} files"
-            )
-        unread = len(problems) > before
-        cfg.requester_file_list = tuple(Path(f) for f in files)
-        reqs, origin = reqfiles.merge(reqs, path, files, problems)
-        cfg.requester_files = {n: Path(p) for n, p in origin.items()}
-    for name, table in reqs.items():
-        where = f"[requester.{name}]"
-        if name in origin:
-            where = f"{display(origin[name], 300)}: {where}"
-        try:
-            _name(name)
-        except ValueError as e:
-            problems.append(f"{where}: {e}")
-            continue
-        values = check_table(table, REQUESTER, where, problems)
-        if "chain" in values:
-            # A setting that failed its check is already a problem.
-            cfg.requesters[name] = Definition(name, **values)
-            if values.get("final") and not table.get("deny"):
-                problems.append(f"{where}: final needs a deny")
-            show = values.get("show")
-            if show is not None and values.get("text") is not None:
-                problems.append(f"{where}: show and text exclude each other")
-            if show is not None and show != SHOW_LABEL:
-                wanted = show[len(SHOW_COMMAND) :]
-                known = cfg.requesters[name].literal_names()
-                if wanted not in known:
-                    problems.append(
-                        f'{where}.show: no program of its chain is named "'
-                        f'{wanted}"' + suggestion(wanted, known)
-                    )
 
     stores = registry()
     usable = {n for n, r in stores.items() if r.cls is not None}
@@ -1239,14 +930,6 @@ def _build(data, path=None, requester_files=False, replace=None):
         (f"[[credential]] #{b.index}", b.settings) for b in cfg.blocks
     ]
     for where, settings in places:
-        for key in ("trusted", "blocked"):
-            for name in settings.get(key, ()):
-                # One whose file or table is bad was reported above.
-                if name not in reqs and not unread:
-                    problems.append(
-                        f"{where}.{key}: no [requester.{name}] is defined"
-                        + suggestion(name, cfg.requesters)
-                    )
         for name in settings.get("stores", ()):
             if check_store_name(name, f"{where}.stores") and (
                 "read" not in capabilities(store_class(name),
@@ -1266,6 +949,10 @@ def _build(data, path=None, requester_files=False, replace=None):
                     f'{where}.save: the store "{name}" cannot save '
                     "credentials"
                 )
+
+    if rule_files:
+        base = (path if path is not None else default_path()).parent
+        cfg.rules = rulefiles.load(base, problems, main_data=rules_data)
 
     if problems:
         raise ConfigError(problems, path)
@@ -1313,10 +1000,8 @@ def explain(cfg, domain, user=None):
     """
     res = cfg.resolve(domain, user)
     lines = [f"Configuration: {cfg.path or '(none: built-in defaults)'}"]
-    if cfg.requester_dir is not None:
-        lines.append(
-            f"Requester files: {display(str(cfg.requester_dir), 300)}"
-        )
+    if cfg.rules.path is not None:
+        lines.append(f"Rules: {display(str(cfg.rules.path), 300)}")
     lines.append(f"Domain: {domain}")
     if res.user_origin == "request":
         lines.append(f"User: {res.user}")
@@ -1347,29 +1032,33 @@ def explain(cfg, domain, user=None):
 
 
 def describe_permissions(cfg, domain, user=None):
-    """Describe the requesters that mention a domain, for ``explain``.
+    """Describe the rules that may decide for a domain, for ``explain``.
 
     Args:
         cfg: The configuration.
         domain: The domain.
-        user: The user, or None: permissions for any user are shown.
+        user: The user, or None: rules for any user are shown.
 
     Returns:
-        list: Text lines, the highest priority first; empty if none.
+        list: Text lines, in the order rules are tried.
     """
+    from .rules import describe_rule
+
     lines = []
-    for d in sorted(cfg.definitions, key=lambda d: (-d.priority, d.name)):
-        found = [
-            f"{name} {t}"
-            for name, t in d.mentions(domain)
-            if user is None or t.user in (None, user)
-        ]
-        if found:
-            final = "  final" if d.final else ""
-            lines.append(
-                f"  {d.priority:>3} {d.name}: {', '.join(found)}{final}"
-            )
-    return ["Requesters with permissions on it:", *lines] if lines else []
+    for rule in cfg.rules.rules:
+        if rule.domains is not None and not any(
+            d.match(domain) for d in rule.domains
+        ):
+            continue
+        if (
+            user is not None
+            and rule.user is not None
+            and not rule.user.match(user)
+        ):
+            continue
+        lines.append("  " + describe_rule(rule, cfg.rules.programs))
+    lines.append(f"  otherwise: {cfg.otherwise}")
+    return ["Rules that may decide, in order:", *lines]
 
 
 def describe_stores(cfg):
@@ -1401,28 +1090,25 @@ def describe_stores(cfg):
     return lines
 
 
-def describe_requester_files(cfg):
-    """Describe the requester files in use (a list of lines), for
-    ``config check``."""
-    if cfg.requester_dir is None:
-        return []
-    lines = [f"Requester files: {display(str(cfg.requester_dir), 300)}"]
-    for path in cfg.requester_file_list:
-        names = [n for n, p in cfg.requester_files.items() if p == path]
-        what = ", ".join(names) or "(no definitions)"
-        lines.append(f"  {display(path.name, 100)}: {what}")
-    return lines if len(lines) > 1 else [lines[0] + " (none)"]
+def describe_rule_files(cfg):
+    """Describe the rules files in use and their warnings (a list of
+    lines), for ``config check``."""
+    from .rules import warnings
 
-
-def describe_catch_all(cfg):
-    """Return a note (a list of lines) when the file leaves ``otherwise``
-    to the built-in default, for ``config check``."""
-    if "otherwise" in cfg.defaults:
+    rs = cfg.rules
+    if rs.path is None:
         return []
-    return [
-        "Note: [defaults] does not set otherwise: sesscred asks before "
-        "releasing a credential that no requester definition decides on"
-    ]
+    own = len(rs.own_rules)
+    there = "" if rs.digest is not None else " (none yet)"
+    lines = [f"Rules: {display(str(rs.path), 300)}{there}: {own} rules,"
+             f" otherwise {rs.otherwise}"]  # fmt: skip
+    for pkg in rs.packages:
+        state = "approved" if pkg.approved else "NOT APPROVED: its allows ask"
+        lines.append(
+            f"  {display(pkg.path.name, 100)}: {len(pkg.rules)} rules, {state}"
+        )
+    lines += [f"Warning: {w}" for w in warnings(rs.rules, rs.programs)]
+    return lines
 
 
 #: The commented example printed by ``sesscred config example``.
@@ -1430,13 +1116,12 @@ EXAMPLE = """\
 # sesscred configuration: ~/.config/sesscred/config.toml
 # Every setting is optional. Check this file with: sesscred config check
 # See how a domain is handled with:            sesscred config explain DOMAIN
+# Who gets which credential is in rules.toml, beside this file
+# (sesscred rule example).
 
 [defaults]                 # policy for every domain...
 stores = ["keepassxc"]     # ask KeePassXC before asking you
 cache = true               # keep credentials until you log out
-otherwise = "ask"          # if no requester below decides: ask, allow, deny
-trusted = []               # requesters that never need confirmation
-blocked = []               # requesters always refused
 input = true               # you may be asked to type a credential
 
 # ...unless the first [[credential]] block matching the domain says
@@ -1452,25 +1137,22 @@ domain = ["example.com", "*.example.com"]
 keepassxc = "https://example.com"
 cache = "8h"               # keep for at most 8 hours
 
-# Requesters: who asked, as a chain of processes, outermost first.
-# The last one is the process that called sesscred. "..." means any
-# number of processes. Patterns with "/" match full paths, others the
-# program or script name. See them with: sesscred requester
-# They can also be in files of their own, requesters.d/*.toml.
+# What a process is, when sesscred cannot tell: an interpreter that
+# runs the program named in its arguments, a wrapper to look through,
+# a tool that asks for others, or where requests start.
+# See what sesscred makes of a request with: sesscred requester
 
-# deny, ask and allow list the domains it may have; of the requesters
-# that match, the highest priority decides (50 if not set).
-
-[requester.mount-nas]
-label = "NAS mount script"
-chain = ["mount-nas.sh", "sudo"]
-allow = ["myhost[sudo]", { domain = "nas", user = "me" }]
+[recognize.java]
+path = "java"
+role = "runs"
+program = { option = "-jar" }    # the program is the value of -jar
+value_options = ["-cp", "-classpath"]
 
 [session]
 name = "default"           # several independent caches: sesscred -n NAME
 
 [prompt]
-ui = ["zenity", "kdialog", "yad", "tty"]   # first one usable is used
+ui = ["gtk", "zenity", "kdialog", "yad", "tty"]   # first usable is used
 timeout = 120              # seconds
 
 [store.keepassxc]

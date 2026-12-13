@@ -45,118 +45,147 @@ A ``[[credential]]`` block also has ``domain`` (a pattern or a list of
 patterns, required), an optional ``user``, and one lookup per store,
 such as ``keepassxc = ...``.
 
-Releasing a credential to the program asking for it:
+Who gets the credential is not set here but by the rules
+(:ref:`rules`). A refusal ends the query: sesscred never falls back to
+another store or to the password dialog. All of this applies to cached
+credentials too.
 
-1. a requester listed in ``blocked``, or whose ``deny`` is ``final``, is
-   refused, without asking;
-2. a requester listed in ``trusted`` gets it without asking;
-3. of the requesters with permissions on it, the one with the highest
-   ``priority`` decides (see :ref:`permissions`);
-4. otherwise ``otherwise`` decides: ``"ask"`` unless you change it.
+.. _rules:
+
+Rules: ``rules.toml``
+---------------------
+
+Who gets which credential is decided by the rules, in ``rules.toml``
+beside the configuration file (``~/.config/sesscred/rules.toml``). It
+has its own file because dialogs and the editor write it; comments in it
+are not kept, so use ``note``. ``sesscred rule example`` prints a
+commented one. Without the file, every request asks.
+
+The rules are one list, tried in order: **the first rule that fits a
+request decides**, and when none does, ``otherwise`` does (``"ask"``
+unless you change it)::
+
+   version = 2
+   otherwise = "ask"          # allow, ask or deny
+
+   [program.nas]
+   label = "NAS mount script"     # shown in dialogs
+   path = "~/bin/nas.sh"
+
+   [[rule]]                   # nas.sh may sudo mount /mnt/..., from cron
+   program = "nas"
+   tool = "sudo"
+   command = "mount /mnt/*"
+   from = "cron"
+   domain = "myhost[sudo]"
+   action = "allow"
+
+   [[rule]]                   # anything else nas.sh does with sudo: ask
+   program = "nas"
+   domain = "myhost[sudo]"
+   action = "ask"
+   note = "check the mount point"
 
 To *ask* needs an explicit "yes". "No", closing the dialog, a timeout, or
 having no way to show a dialog all refuse. When you type the credential,
-the dialog where you type it is the question. ``confirm = true`` and
-``confirm = false`` are the old names of ``otherwise = "ask"`` and
-``"allow"``.
+the dialog where you type it is the question.
 
-With sudo, every different command counts as a different requester, so
-you may prefer ``otherwise = "allow"`` in a block, or a requester with
-``allow``, for what you use all the time.
+What a request is
+~~~~~~~~~~~~~~~~~
 
-A refusal ends the query: sesscred never falls back to another store
-or to the password dialog. All of this applies to cached credentials
-too.
+sesscred reads the processes that led to the request and makes of them:
 
-Requesters: ``[requester.NAME]``
---------------------------------
+the tool
+   ``sudo``, ``su``, ``doas``, ``pkexec``, ``ssh`` or ``git``, when it
+   is the process that asked, with its *command* (for sudo, what it
+   will run; for ssh, where it connects);
+the program
+   the nearest program or script past the tool, with its arguments;
+   the others further out are looked at by ``under``;
+the origin
+   where the chain starts: ``terminal``, ``desktop``, ``cron``,
+   ``service`` (systemd), ``ssh`` (a remote login), or ``unknown``.
 
-.. sesscred-config:: requester
+Shells without a script, subshells and wrappers (``env``, ``nice``,
+``timeout``, ``nohup``, ``setsid``, ``flock``, ``xargs`` and the like)
+are looked through. An interpreter running a script is that script.
+``sesscred requester``, run from anywhere, shows what sesscred makes of
+it.
 
-A requester definition names the processes that asked for a
-credential, so that it can have permissions, ``trusted`` and
-``blocked`` can refer to it and dialogs can show a label::
+Programs: ``[program.NAME]``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-   [requester.mount-nas]
-   label = "NAS mount script"
-   chain = ["mount-nas.sh", "sudo"]
+``path``
+   What it is: a path with ``/`` is a file (``~`` is your home
+   directory), a name without one is that program anywhere. Paths are
+   compared after resolving symbolic links. Required, unless ``name``
+   is given.
+``name``
+   In place of ``path``: what a recognizer calls it, such as
+   ``flatpak:org.example.App``.
+``args``
+   Its arguments, when they tell it apart (see below).
+``label``
+   Shown in dialogs instead of its path.
+``text``
+   Shown in dialogs instead of what it does; ``{command}`` in it
+   becomes that.
 
-``chain`` lists processes from the outside in; the last one is the
-process that called sesscred (for the askpass helper, ``sudo`` or
-``ssh``). ``"..."`` stands for any number of processes, including none:
-``["backup.sh", "..."]`` means "backup.sh, at any distance". Each
-element is a pattern, or ``{ path = "PATTERN", args = "PATTERN" }`` to
-match the arguments too. A pattern containing ``/`` matches a full
-path, otherwise a program or script name. Programs whose executable
-cannot be read, such as ``sudo``, match only by name.
+Rules: ``[[rule]]``
+~~~~~~~~~~~~~~~~~~~
 
-``args`` as a string is matched against the arguments joined by spaces,
-so ``args = "--mount *"`` also matches ``--mount x --force``. As a list it
-has one pattern per argument, and must match each of them; ``"..."`` at
-the end means "and any more", and ``[]`` no arguments::
+A rule has an ``action`` (``"allow"``, ``"ask"`` or ``"deny"``) and the
+conditions it needs. What a rule leaves out fits anything.
 
-   chain = [{ path = "/home/alice/bin/nas.sh", args = ["--mount", "*"] }, "sudo"]
+``program``
+   A ``[program.NAME]``: the program must be that one. ``"none"``: no
+   program past the tool (``sudo`` typed in a terminal).
+``args``
+   With ``program``: its arguments.
+``tool``
+   ``"sudo"``, ``"ssh"``... or ``"none"`` (no tool asked).
+``command``
+   With ``tool``: what it does.
+``from``
+   An origin, or a list of them.
+``under``
+   With ``program``: another program further out, "``program``, run by
+   this one". A name, or ``{ program = "NAME", args = ... }``.
+``only``
+   ``true``: there are no programs but ``program`` (and ``under``).
+``domain``
+   A pattern, or a list of them.
+``user``
+   The user. A rule with ``user`` cannot decide while the user is not
+   known yet (the dialog asks for it): it is decided once you type it.
+``note``
+   A note, shown with the rule.
+``id``
+   A short name the editor and the dialogs use; sesscred adds one.
 
-In both, ``*`` is always a wildcard: a literal one cannot be written.
+Patterns have one wildcard, ``*``; ``{ exact = "..." }`` is a value with
+no wildcard. ``args`` and ``command`` as a string are matched against
+the arguments joined by spaces, so ``"--mount *"`` also matches
+``--mount x --force``. As a list they have one pattern per argument and
+must match each of them; ``"..."`` at the end means "and any more", and
+``[]`` (or ``""``) no arguments::
+
+   args = ["--mount", "*"]
+
 Empty arguments at the end of a command line are not seen: a list cannot
 end with ``""``, and ``["--mount", "*"]`` does not match ``--mount ""``
 (write ``["--mount", "..."]``).
 
-When finding the requester, sesscred looks through shells without a
-script, subshells, and wrappers (``env``, ``nice``, ``ionice``,
-``nohup``, ``setsid``, ``stdbuf``, ``timeout``, ``time``, ``flock``,
-``xargs``, ``chrt``, ``taskset``). The top-level ``wrappers`` list adds
-more. ``sesscred requester`` shows the result from wherever it is run.
+A program fits by what sesscred made of it, or by its own executable
+with all its arguments: a deny for ``java`` covers every jar.
 
-Requester files
-~~~~~~~~~~~~~~~
-
-Requester definitions can also be in separate files, in
-``~/.config/sesscred/requesters.d``. Every ``*.toml`` file there may hold
-``[requester.NAME]`` tables and nothing else; a name may be defined only
-once in all the files::
-
-   mkdir -m 700 ~/.config/sesscred/requesters.d
-   # then write, for example, requesters.d/nas.toml
-
-The directory and its files must be yours and not writable by group or
-others. A file with any problem stops sesscred, as the main file does:
-leaving it out could lose a ``deny``. Files starting with ``.`` are
-ignored. ``sesscred config check`` lists the files in use.
-
-A file given with ``-c`` or ``$SESSCRED_CONFIG``, other than the default
-one, does not use that directory unless it names one with the top-level
-``requester_dir = "PATH"`` (relative to the file), which must be before
-any ``[table]``.
-
-.. _permissions:
-
-Permissions
-~~~~~~~~~~~
-
-``deny``, ``ask`` and ``allow`` list what a requester may have: domain
-patterns, or ``{ domain = "PATTERN", user = "USER" }``::
-
-   [requester.my-scripts]
-   chain = ["/home/alice/bin/*", "..."]
-   deny = ["*"]
-
-   [requester.mount-nas]
-   chain = ["/home/alice/bin/mount-nas.sh", "sudo"]
-   priority = 60
-   allow = ["myhost[sudo]", { domain = "nas", user = "alice" }]
-
-When several requesters match, the highest ``priority`` decides; on a
-tie, or within one requester, the strictest. The order in the file does
-not matter. A requester without these lists, only a label say, changes
-nothing. ``final = true`` makes its ``deny`` hold against any priority.
-
-.. warning::
-
-   ``trusted`` is checked before priorities, so a trusted requester gets
-   the credential even if another matching one denies it at priority
-   100. Only ``blocked`` and a ``final`` deny beat it. Check your
-   ``trusted`` lists before relying on a ``deny``.
+``sesscred config check`` warns about a rule that can never decide
+because the ones before it cover it, and about one that is partly
+overridden. ``sesscred rule explain DOMAIN [USER]`` walks the rules for
+a request from where it is run: each rule tried, why it does not fit,
+and the one that decides. ``sesscred requester show DOMAIN`` says the
+same in short. ``sesscred config explain DOMAIN`` lists the rules that
+may decide for a domain.
 
 .. warning::
 
@@ -165,16 +194,144 @@ nothing. ``final = true`` makes its ``deny`` hold against any priority.
    ``timestamp_timeout`` in sudoers says otherwise), so sesscred is not
    asked either. An ``allow`` for ``sudo safe-thing`` thus also lets
    ``sudo unsafe-thing`` run after it, even with a ``deny`` for that one.
-   Permissions for single sudo commands only work as they read with
+   Rules for single sudo commands only work as they read with
    ``Defaults timestamp_timeout=0``, with which sudo always asks.
 
-``sesscred requester show DOMAIN [USER]`` tells the permission of the
-place it is run from and why; ``sesscred config explain DOMAIN`` lists
-the requesters with permissions on it.
-
-Requester identification is a safety check against mistakes, not
+Telling programs apart is a safety check against mistakes, not
 protection from programs running as you: such programs can forge their
-command line.
+command line. A process's own name for itself (its ``argv[0]``) counts
+for a tool, a wrapper or where requests start only when its executable
+cannot be read because it runs as another user, as ``sudo`` (set-uid)
+and root's cron do; a program of yours that hides its executable is not
+believed. Such names are marked *(name not verified)* in dialogs. cron
+and sshd, which rewrite their command lines, are recognised by their
+kernel name.
+
+Package files: ``rules.d``
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A package can add rules for its own programs in a file of
+``~/.config/sesscred/rules.d``; the files are read by name, after
+``rules.toml``. Such a file may only name programs it defines, each a
+full path without ``*``, and its ``allow`` counts as ``ask`` until you
+approve it::
+
+   sesscred rule approve 50-backup.toml
+
+which shows its programs and rules first. Approval is kept in
+``rules.toml`` with the file's checksum: a changed file must be approved
+again. The directory and its files must be yours and not writable by
+group or others, and a file with any problem stops sesscred, as the
+main one does: leaving it out could lose a ``deny``. Files starting with
+``.`` are ignored. ``sesscred config check`` lists the files in use.
+
+A configuration file given with ``-c`` or ``$SESSCRED_CONFIG`` uses the
+``rules.toml`` and ``rules.d`` beside it.
+
+Recognizing programs: ``[recognize.NAME]``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+In ``config.toml``, tables of ``[recognize.NAME]`` say what processes
+are, when sesscred cannot tell by itself. ``path`` is a pattern as in
+``[program.NAME]``, and ``role`` one of:
+
+``"runs"``
+   An interpreter: the program is the script it runs. ``program`` says
+   which argument that is: ``"first"`` (the first that is not an
+   option, the default), ``{ option = "-jar" }`` (the one after it), or
+   ``{ after = "run" }`` (the first after that subcommand).
+   ``value_options`` are options that take a value, and ``no_program``
+   options that mean there is no script to name (``-c``). An option it
+   does not know leaves the interpreter as the program.
+``"wrapper"``
+   Looked through, like ``nice``.
+``"tool"``
+   A tool, like ``sudo``.
+``"origin"``
+   Where requests start, with ``origin = "desktop"`` (or ``terminal``,
+   ``cron``, ``service``, ``ssh``): your window or session manager, if
+   sesscred does not know it.
+
+For example::
+
+   [recognize.java]
+   path = "java"
+   role = "runs"
+   program = { option = "-jar" }
+   value_options = ["-cp", "-classpath"]
+
+   [recognize.mywm]
+   path = "/usr/bin/mywm"
+   role = "origin"
+   origin = "desktop"
+
+Programs that run others on your behalf (shells, ``sudo``, your
+scripts) are not origins: what is above them would no longer tell
+requests apart.
+
+Upgrading from 0.10
+~~~~~~~~~~~~~~~~~~~
+
+``[requester.NAME]``, ``requesters.d``, ``requester_dir``,
+``trusted``, ``blocked``, ``otherwise`` and ``confirm`` in
+``config.toml``, ``wrappers`` and ``scope_limits`` are gone: sesscred
+refuses to run while the configuration has any of them, and says so.
+Nothing is handed out meanwhile, but ``sudo -A``, ssh and git fail
+through sesscred until the configuration is converted, so convert it
+first, then upgrade.
+
+``tools/convert-rules.py`` writes the rules that decide as 0.10 did. It
+is in sesscred's sources, not in the installed package, and it needs a
+git clone of them: it takes 0.10.0's own code from the ``v0.10.0`` tag
+and runs it in a separate process to get the old decisions (or give
+``--old-src DIR``, a directory holding 0.10's ``sesscred`` package). It
+needs Python 3.11 or later and nothing else.
+
+1. With 0.10 still installed, in your desktop session (it also compares
+   the requests recorded in it), convert into a new directory::
+
+      git clone https://github.com/juando-martin/sesscred.git
+      cd sesscred
+      python3 tools/convert-rules.py --out ~/sesscred-converted
+
+   It reads ``~/.config/sesscred/config.toml`` and its
+   ``requesters.d`` (give another file as an argument) and never
+   changes them. It writes:
+
+   - ``rules.toml``: the rules, in an order that gives 0.10's decisions
+     (``blocked`` and ``final`` denies first, then ``trusted``, then
+     each requester's lists by descending priority), leaving out those
+     that decide nothing the others do not;
+   - ``config.toml``: your file without the removed settings, comments
+     kept, with ``[recognize.NAME]`` tables for the old ``wrappers`` and
+     ``scope_limits``;
+   - ``report.txt``: what could not be converted (a chain naming three
+     or more programs, which a rule cannot say), what is wider than
+     before, and every request on which the old and the new rules
+     decide differently, among sample requests for each old requester
+     and domain and the requests recorded this session.
+
+2. Read ``report.txt``. Fix ``rules.toml`` there by hand if something is
+   wider than you want; ``sesscred rule example`` shows the format.
+
+3. Keep a copy of your configuration, upgrade, and put the two files in
+   place::
+
+      cp -a ~/.config/sesscred ~/.config/sesscred.bak-0.10
+      pipx upgrade sesscred          # or however you installed it
+      cp ~/sesscred-converted/rules.toml ~/sesscred-converted/config.toml ~/.config/sesscred/
+      sesscred config check
+
+4. See what decides a request: ``sesscred rule explain 'myhost[sudo]'``
+   from where it is made, and ``sesscred requester recent`` for the
+   recent ones. ``sesscred edit`` shows the rules as sentences.
+
+The old ``requesters.d`` is no longer read; delete it when you are
+satisfied. If ``[prompt] ui`` lists dialogs, sesscred's own (``gtk``)
+are used only if you add it there. To go back, reinstall 0.10.0 and
+restore the copy::
+
+   rm -rf ~/.config/sesscred && cp -a ~/.config/sesscred.bak-0.10 ~/.config/sesscred
 
 Dialogs: ``[prompt]``
 ---------------------
@@ -363,29 +520,43 @@ When sesscred has to ask, the confirmation dialog offers three answers:
 one also remembers the program that asked: the same program, with the
 same arguments, gets that credential without asking again until it
 leaves the cache (you log out, ``sesscred forget``, a wrong password,
-or its ``cache`` time). "The same program" is judged from the processes
-in the request's *scope*: those in the same terminal (any terminal
-window); without a terminal, those below your window or session manager.
-A program started from a terminal and the same one started from a
-launcher are asked separately.
-
-The scope stops below the first program in a built-in list of session
-and window managers installed under ``/usr`` (``/usr/*-session``,
-``/usr/*/gnome-shell``, ``/usr/*/openbox``...), or ``systemd --user``.
-Add yours if it isn't recognised, as a full path, where ``*`` matches
-any text, or as a name; ``sesscred requester`` shows where the scope
-ends::
-
-   scope_limits = ["/usr/bin/mywm", "/opt/desktop/*-session"]
-
-Put it at the top of the file, before any ``[table]``. Don't list
-programs that run others on your behalf, such as shells, ``sudo`` or
-your scripts: what is above them would no longer tell requesters apart.
+or its ``cache`` time). "The same program" is judged from what sesscred made of the request
+(:ref:`rules`): the tool and its command, each program with its
+arguments, and the origin. A program started from a terminal and the
+same one started from a launcher are asked separately.
 
 The dialog where you type a password offers the same choice, except with
 kdialog. A deny always wins, and saving always asks. ``allow_session =
 false`` in a block removes the choice for that credential;
 ``sesscred list`` shows how many programs an entry is allowed for.
+
+Always…
+-------
+
+sesscred's own dialog (``gtk``) has a *Remember* choice under the
+question: *no*, *for this session* (when offered) and *always…*.
+Choose *always…* and press **Allow** or **Deny**: it shows the rule it
+would add, and **Always allow** (or **Always deny**) adds it and
+answers; *Cancel*, the default, goes back to the question.
+
+zenity, yad and the terminal offer an **Always…** button (``a`` in a
+terminal) instead. It does not answer yet: it shows the rule it would add to
+``rules.toml``, the narrowest one for this request: the program you or
+cron started, with exactly these arguments; the tool with exactly this
+command; where the request started; the domain; and the user. The rule
+goes just above the rule that asked, or at the end when no rule of
+``rules.toml`` did, and any rule it would hide, or be hidden by, is
+named. Press **Always allow** or **Always deny** to add it and answer
+this request the same way; *Cancel*, the default, as for Escape or a
+timeout, goes back to the question without adding anything.
+
+A program sesscred cannot verify (its file could not be read) or that
+is not a full path gets no rule, and neither does a request whose
+processes changed while sesscred read them; the dialog says why. If
+``rules.toml`` changed since the request was decided, nothing is added.
+A new program gets a ``[program.NAME]`` table of its own, and the rule a
+``note`` with the date. Edit the rule afterwards to widen it: without
+its ``args``, say, it fits any arguments (:ref:`rules`).
 
 What dialogs show
 -----------------
@@ -398,33 +569,25 @@ that program::
    started by: the script ~/bin/nightly.sh
 
 *More…* asks the same question showing the rest: where the password comes
-from, the processes, the requesters that match and which one decided.
-kdialog has no room for that button, so it shows everything at once; so
-do the others with ``details = true`` in ``[prompt]``.
+from, the processes, where the request started, and which rule decided.
+sesscred's own dialog shows it all at once, the rest in a box that
+scrolls; kdialog has no room for the button, so it shows everything at
+once too; so do the others with ``details = true`` in ``[prompt]``.
 
 When a password is asked again because the last one was wrong, the
 dialog where you type it says so: *The last password was refused.* For
 an ssh key it asks for *the passphrase of the ssh key PATH*.
 
-Who is the ``label`` of the matching ``[requester.NAME]`` with the
-highest priority; without one, words such as *the script
-~/bin/mount-nas.sh, through sudo (run from a terminal)*. What for is
-chosen by the requester's ``show``:
+Who is the ``label`` of the program the deciding rule names; without
+one, words such as *the script ~/bin/mount-nas.sh, through sudo (run
+from a terminal)*. What for is what the tool does: the command of
+``sudo``, ``su``, ``doas`` or ``pkexec``, or where ``ssh`` connects;
+without a tool, the program's arguments. A program's ``text`` replaces
+it; ``{command}`` in it becomes what the tool, or the program, does::
 
-not set
-   what the nearest process does: the command of ``sudo``, ``su``,
-   ``doas`` or ``pkexec``, where ``ssh`` connects, else its command line;
-``"command of NAME"``
-   what the program NAME, which must be in the ``chain``, does;
-``"label"``
-   nothing besides the label.
-
-Or write your own with ``text``, in place of ``show``; ``{command}`` in it
-becomes what the nearest process does::
-
-   [requester.any-sudo]
+   [program.admin]
    label = "Administration"
-   chain = ["...", "sudo"]
+   path = "/usr/local/bin/admin"
    text = "It will run: {command}"
 
 If an option of ``sudo`` or the like is not known to sesscred, all its
@@ -434,100 +597,123 @@ list in a way that cannot be told from a command: keep variables as said in
 :ref:`sudo-variables` instead. The line
 *started by* and the mark *(name not verified)* are always shown.
 
-Defining a requester from a request you saw
--------------------------------------------
+Recorded requests
+-----------------
 
 In a confirmation, press *More…* and then **Save request**: sesscred
 records the request and asks again, so that you can still allow or deny
 it. In a script of yours, ``sesscred requester mark [DOMAIN [USER]]``
-saves the script itself, without a dialog; ``requester define`` then asks
-whether the script asks through ``sudo``, ``ssh`` or the like. Use it
-with kdialog, which has no room for the button.
+saves the script itself, without a dialog. Use it with kdialog, which
+has no room for the button. ``sesscred requester recent`` lists them,
+with the rule that would decide each now.
 
-Which requests are recorded is set in ``[prompt]``::
+Which requests are recorded, and where, is set in ``[prompt]``::
 
    [prompt]
-   remember_requests = "saved"    # or "all", every dialog, or "none"
+   remember_requests = "asked"   # or "saved", "all", "none"
+   keep_requests = "session"     # or "disk"
 
-Records include the command lines of the programs in the request's scope
-(see above), and some programs take passwords or tokens there. sesscred
-never records the passwords it handles. Records are only kept in memory
-(nothing is recorded unless ``$XDG_RUNTIME_DIR`` is a tmpfs; it can be
-swapped out), in a file that programs running as you can read. Saved ones
-last until you log out, at most 50. With ``"all"``, the last 20 others
-(one for each different request, and none of which a requester, even one
-that the dialog does not name, covers all the programs) are
-used for a day, and erased the next time sesscred shows a dialog or runs
-``requester recent`` or ``define``. ``sesscred requester clear`` erases
-them all; so do those with ``"none"``.
+``remember_requests`` says which: every request that showed a dialog
+(``"asked"``, the default), only those you save (``"saved"``), also
+those the rules decided without asking (``"all"``, so you can see what
+your rules let through), or none.
 
-``sesscred requester define`` (in a terminal; needs the ``edit`` extra)
-lists the recorded requests and makes a
-``[requester.NAME]`` from one: you choose which processes count and
-whether their arguments must be the same, it shows what else the
-definition would match, and adds it to your configuration, optionally
-with an ``allow`` for that domain and user or for every domain, after
-showing the change and asking: to a file of its own if you use
-``requesters.d``, else to the main file, whose comments are kept.
-``sesscred requester recent`` only lists the requests.
+Records include the command lines of the programs in the request, and
+some programs take passwords or tokens there. sesscred never records the
+passwords it handles.
 
-``sesscred edit`` (or ``sesscred requester edit``) does the same in a
-window, and also changes and removes requesters, in ``requesters.d`` or in
-the main file (it writes new ones in ``requesters.d`` if you use it). It shows, as you change it, what the requester
-would match, how the permission of each recorded request would change, the
-dialog and the file. Recorded requests can be deleted there. Nothing is allowed by default, and saving shows the
-change and asks. It needs tkinter (``python3-tk`` in Debian). **Reload** reads the files again, for example after you
-edited one. Requester files with comments or several requesters can be
-seen but not changed there; in the main file, comments are kept.
-Selecting a recorded request highlights the requester definitions that
-match its recorded process chain, with the one that decides it shown
-stronger. Selecting a requester highlights its recorded requests.
+``keep_requests`` says where:
 
-Its **Credentials** page lists your ``[[credential]]`` blocks, in the
-order they are tried (those that can never match in grey), and adds,
-changes, removes and moves them, keeping the comments of the file. An
-empty field is not set: beside it is what applies then, and whether it
-comes from ``[defaults]``. As you type it shows why the change cannot be
-saved, if it cannot, and what it would give that is not given now (in
-red: a laxer ``otherwise``, a requester trusted, caching for longer...).
-That is looked for in the blocks' own domains and your recorded requests
-only, so read **What changes**, which lists every setting, block and
-table the change adds, removes or changes, in words. Saving shows it
-again and asks; **Show the file change** there shows exactly what will
-be written to the file.
-**Try a domain** shows which block, and what policy, a request would get,
-as ``sesscred config explain``.
-Finite settings use controls rather than raw TOML: store and requester
-names use checklists, ordered lists have Up/Down buttons, a user is Any /
-This / No user, and a known lookup such as KeePassXC is separate URL,
-title and login fields. Unknown plug-in values can still be entered as
-TOML.
-The editor uses plain-language labels and shows defaults in words. The
-uncommon **input**, **allow_session** and **blocked** settings are under
-**Advanced**, and the fold opens by itself when the file already sets one.
-Resting on a field still identifies its TOML key.
+- ``"session"``: in memory, until you log out. Nothing is recorded
+  unless ``$XDG_RUNTIME_DIR`` is a tmpfs (it can be swapped out). Saved
+  ones last until you log out, at most 50; the last 20 others (one for
+  each different request) are kept for a day.
+- ``"disk"``: in ``requests.json`` in sesscred's state directory
+  (normally ``~/.local/state/sesscred``), so that requests made while
+  you were away, by cron say, are still there: at most 200 besides 50
+  saved ones, none older than 30 days. Command lines that hold secrets
+  then stay on disk too, which is why the editor counts the setting as
+  dangerous. Setting it back to ``"session"`` erases that file.
 
-The **General** page has every other setting: ``[defaults]``,
-``[prompt]``, ``[session]``, each store's ``[store.NAME]`` (add one with
-a name and a type, or remove it), and ``wrappers``, ``scope_limits`` and
-``requester_dir``. Settings marked (!) can release credentials without
-asking or run programs: tick **Allow dangerous changes** to change them.
-It is off each time the window opens.
-Finite choices are drop-downs or checklists and numeric settings are
-spinboxes; the values written remain ordinary TOML.
+Either way the file is one only you can read, though other programs
+running as you can. Old records are erased the next time sesscred shows
+a dialog or runs ``requester recent``. ``sesscred requester clear``
+erases them all, in memory and on disk; so does ``remember_requests =
+"none"``.
 
-The **Cached** page lists what is cached in the session, by domain and
-user (no password is read), and forgets the selected entries, or all.
-``sesscred edit -n NAME`` shows another cache.
+The editor
+----------
 
-Rest the pointer on a field or button, or move to it with Tab, to see
-what it is for: in a tooltip, and in the line at the bottom of the
-window.
-The mouse wheel never changes a choice it passes over; on the General
-page it scrolls the page. The **Aa** button opens a font chooser, and
-Ctrl+plus/minus changes the size. The editor asks before saving the
-family and size in ``[look] font = "Family 12"``; they are used again
-the next time it opens.
+``sesscred edit`` opens the editor, a GTK3 window (it needs PyGObject:
+``python3-gi`` and ``gir1.2-gtk-3.0`` in Debian). Its pages are on the
+left: three for ``rules.toml``, four for ``config.toml``.
+
+The rules pages keep their changes until **Save…** at the bottom,
+which lists what the changes do in words: the rules added, removed,
+moved and changed, and which recent requests would now be decided
+otherwise. A warning in red says when a password may now be given
+without asking: a recent request would get one, or an allow rule was
+added or changed, or, while something allows (an allow rule, *anything
+else*, or an approved package's rule), a rule that asks or denies was
+removed, changed or moved below an allow rule, or a program a rule
+names was changed. **Show the file change** there shows exactly what will be
+written. Comments in ``rules.toml`` are kept, and a change that would
+make the rules invalid is refused, saying why, in the line at the
+bottom. If ``rules.toml`` changed on disk meanwhile, nothing is saved:
+**Revert** reads it again, and you make your change anew. In a rule,
+``[]`` for the arguments means none at all; an empty field means any.
+
+- **Rules** lists the rules in order, as sentences: who (the program,
+  what runs it, where it started), how (the tool and its command), which
+  password, and the action. Rules from packages in ``rules.d`` are
+  shown in a read-only group, and the last row, *anything else*, is
+  ``otherwise``. A ⚠ marks a rule that earlier ones hide. Select a rule
+  to change it in the form below the list and **Apply**; the buttons
+  move, duplicate and delete it. **Test a request…** walks the rules,
+  with the changes not saved, for a recorded request (optionally with
+  another password or user), as ``sesscred rule explain``.
+- **Requests** lists the recent requests (as ``sesscred requester
+  recent``) and what the rules decide for each now. **Show its rule**
+  selects the rule that decides it; **Make a rule…** proposes the
+  narrowest rule for it, as *Always…* does, placed above the rule that
+  decides it now, and adds it with the action you choose.
+- **Programs** lists the ``[program.NAME]`` tables: name, label, path,
+  arguments and what dialogs say it does, and how many rules name each.
+  A program that rules name cannot be deleted.
+
+The ``config.toml`` pages make one change at a time: change a form, read
+below it what the change means, and **Save…** writes it at once, after
+showing it again and asking. **Discard** forgets it; leaving the page
+with a change asks first. As you type, the page says why the change
+cannot be saved, if it cannot, and what it would give that is not given
+now (in red: caching for longer, saving what you type, dialogs offering
+*Allow for this session*...). The file's comments are kept.
+
+- **Passwords** lists **Defaults for every password** (``[defaults]``)
+  and your ``[[credential]]`` blocks, in the order they are tried (those
+  that can never match in grey). Select one to change it; **Add**,
+  **Remove…**, **Up** and **Down** change the blocks. An empty field is
+  not set: beside it is what applies then, and whether it comes from
+  ``[defaults]``. Store names are checklists (ordered ones have Up and
+  Down), a user is Any / This / No user, and a known lookup such as
+  KeePassXC is separate URL, title and login fields; unknown plug-in
+  values can still be entered as TOML. The uncommon **input** and
+  **allow_session** settings are under **Advanced**, open by itself when
+  the file sets one. **Try a domain** shows which block, and what
+  policy, a request would get, as ``sesscred config explain``.
+- **Stores** has each store's ``[store.NAME]``: add one with a name and a
+  type, or remove it.
+- **Dialogs** has ``[prompt]``, and ``[look] font``, the editor's font
+  (``"Family 12"``; empty: the desktop's).
+- **Cached** has ``[session]``, and lists what is cached in the session,
+  by domain and user (no password is read), to forget the selected
+  entries, or all. ``sesscred edit -n NAME`` shows another cache.
+
+Settings marked (!) can run programs or decide who gets or keeps
+secrets: tick **Allow dangerous changes** at the bottom to change them.
+It is off each time the window opens. Rest the pointer on a field or
+button to see what it is for, and the key it sets in the file. The mouse
+wheel never changes a choice it passes over.
 
 Saving what you type: ``save``
 ------------------------------
@@ -612,9 +798,8 @@ Top level
 ---------
 
 ``version``
-   Optional; only ``1`` exists. Never required.
-``wrappers``
-   A list of extra wrapper patterns, as above.
+   Optional: ``1`` or ``2``, which are the same here. Never required.
+   (``rules.toml`` has ``version = 2``.)
 
 Example
 -------

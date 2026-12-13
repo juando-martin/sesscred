@@ -7,13 +7,12 @@ import json
 import pytest
 
 from fakekpxc import FakeKeePassXC
-from helpers import no_confirm
+from helpers import allowing, requester
 
 from sesscred.cache.memory import MemoryCache
 from sesscred.config import describe_stores, explain, parse
 from sesscred.engine import Engine
 from sesscred.errors import ConfigError
-from sesscred.requester import Requester
 from sesscred.runtime import state_dir
 from sesscred.schema import Setting, string
 from sesscred.sources import Source
@@ -92,10 +91,10 @@ def types():
 
 def engine(text):
     return Engine(
-        parse(no_confirm(text)),
+        allowing(text),
         cache=MemoryCache(),
         prompter=None,
-        requester=Requester((), ()),
+        requester=requester(),
     )
 
 
@@ -140,9 +139,9 @@ def test_old_python_names(monkeypatch):
     assert errors.SourceUnavailable is errors.StoreUnavailable
     assert sources.Reader is stores.Reader
     e = Engine(
-        parse('[defaults]\nconfirm = false\nstores = ["x"]\n'
-              '[store.x]\ntype = "echo"\n'),
-        cache=MemoryCache(), prompter=None, requester=Requester((), ()),
+        allowing('[defaults]\nstores = ["x"]\n'
+                 '[store.x]\ntype = "echo"\n'),
+        cache=MemoryCache(), prompter=None, requester=requester(),
         sources={"x": Echo},
     )  # fmt: skip
     assert e.get("d").credential[1] == "pw-x"

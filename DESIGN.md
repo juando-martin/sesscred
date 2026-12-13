@@ -63,9 +63,10 @@ proof of identity.
 | Cache | Where credentials are kept during the session. One *backend* implements it; `name` selects one of several independent caches. |
 | Store | Something that can produce a credential without asking the user: KeePassXC, or a plug-in. |
 | Prompt | The dialog (GUI or terminal) that asks the user to type a credential or to approve a release. |
-| Requester | The chain of processes that asked sesscred for the credential (§8). |
-| Requester definition | A named pattern over that chain, defined in the configuration, used by the policy and shown in prompts. |
-| Policy | Per-domain settings: may it be cached, must the release be confirmed, which requesters are trusted or blocked (§7). |
+| Requester | The chain of processes that asked sesscred for the credential (§8), and what recognition made of it: the tool, the programs, the origin. |
+| Rule | One entry of the ordered list in `rules.toml` that says who gets which credential: allow, ask or deny (§7). |
+| Program | A named description of a program (`[program.NAME]` in `rules.toml`) that rules refer to and dialogs show. |
+| Policy | Per-domain settings of `[[credential]]` blocks: may it be cached, typed, saved, which stores (§7, §10.4). Who gets it is the rules'. |
 
 ## 4. Sessions
 
@@ -102,7 +103,7 @@ Known limits, which the documentation must state:
  get(domain, user?)
    │  resolve policy, identify requester
    ▼
- requester blocked? ──yes──────────────────────────────► DENY
+ rules deny?    ──yes──────────────────────────────────► DENY
    │ no
    ▼
  --retry? ──yes──► forget cached entry ─────────────┐
@@ -125,8 +126,8 @@ Known limits, which the documentation must state:
  dialog asks to type ──typed──► OFFER WRITE ─► store if allowed ─► RETURN
    └──cancelled / timeout──────────────────────────► NOTHING
 
- CONFIRM: only when the policy requires it for this requester (§7);
-          otherwise "approved" without asking.
+ CONFIRM: only when the rules say ask (§7); "approved" without
+          asking when they say allow.
 OFFER WRITE: only with `save` stores (§7a): after a retry, "update
           the item it came from?"; otherwise the save form.
 ```
@@ -192,49 +193,27 @@ For each request the policy (§10.4) gives:
 | Setting | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `cache` | `true`, `false`, or a duration such as `"8h"` | `true` | Keep the credential for the session, never keep it, or keep it at most that long. |
-| `otherwise` | `"ask"`, `"allow"`, `"deny"` | `"ask"` | Permission when no requester definition decides. |
-| `trusted` | list of requester names | `[]` | Requesters released to without confirmation. |
-| `blocked` | list of requester names | `[]` | Requesters always refused, without asking. |
 | `input` | `true` / `false` | `true` | Whether the user may be asked to type this credential. |
 | `stores` | list of store names | `[]` | Stores to ask, in order. |
 | `save` | list of store names | `[]` | Stores that may save what the user types, always after asking (§7a). |
 | `allow_session` | `true` / `false` | `true` | Offer "Allow for this session" in confirmations (§7.1). |
 
-There are three permissions: **deny**, **ask** and **allow**. A requester
-definition (§8.4) has a *verdict* on a (domain, user): the strictest of
-its `deny`, `ask` and `allow` lists that mentions it, or none. An item
-naming a user does not match while the user is unknown. Decision for
-releasing a credential, from any store, the cache or typing:
+Who gets the credential is decided by **rules** (`rules.toml`, beside
+`config.toml`): one ordered list, the first rule that fits decides, and
+`otherwise` (default `"ask"`) when none does. §7b is the full design;
+the manual's "Rules" section is the user's view.
 
-1. A matching requester is in `blocked`, or is `final` with verdict deny
-   → **deny**.
-2. A matching requester is in `trusted` → **allow**. So `trusted` beats
-   every deny that is not `final`, whatever its priority.
-3. Some matching requesters have a verdict → that of the highest
-   `priority` (0–100, default 50); on a tie, the strictest.
-4. Otherwise → `otherwise`.
-
-The order of definitions never matters, and a definition without lists
-(a label) changes nothing. **Ask** shows a yes/no dialog: only an
-explicit "yes" allows; "no", closing it, a timeout, or having no dialog
-available (no display and no terminal) deny. The typing dialog is the
-confirmation when the user types the credential.
-
-A deny that names a user may appear only when the user becomes known (a
-cache entry, a store's answer, what was typed), so every release decides
-again, and before forgetting an entry on a retry. Conversely a deny with
-the user unknown is provisional when deciding for one of the users that
-matching definitions name gives another permission: the query goes on,
-and the decision with the user is final.
+**Ask** shows a yes/no dialog: only an explicit "yes" allows; "no",
+closing it, a timeout, or having no dialog available (no display and no
+terminal) deny. The typing dialog is the confirmation when the user types
+the credential.
 
 For sudo, a decision covers more than one command: having got the
 password, sudo does not ask again in that terminal for a while
 (`timestamp_timeout`, 15 minutes by default), so sesscred is not asked
-either, whatever its definitions say about later commands.
+either, whatever its rules say about later commands.
 
-`confirm = true` / `false` is the old name of `otherwise = "ask"` /
-`"allow"`; both in one table is an error. `put` and `save` refuse on
-deny only.
+`put` and `save` refuse on deny only.
 
 A denial ends the query: exit status 1, message on stderr.
 
@@ -260,6 +239,33 @@ a combo box in zenity and yad, a question after the password in the
 terminal; once is the default and the meaning of anything unclear.
 kdialog has no forms and always means once.
 
+### 7.1a Always…
+
+A confirmation can add a lasting rule (`always.py`, §7b.10). It never
+answers by itself: a second dialog shows the narrowest rule for the
+request (the outermost program with exactly its arguments, the tool with
+exactly its command, the origin, the domain and the user), where it goes
+(just above the rule that asked if that rule is in `rules.toml`, else at
+the end) and every warning it would raise or be the cause of.
+
+- sesscred's own dialog (`gtk`, §12.9) has a **Remember** choice under
+  the question: *no* (the default), *for this session* (when offered,
+  §7.1) and *always…*. With *always…*, Deny or Allow opens the second
+  dialog, which only confirms: **Always allow** (or **Always deny**), or
+  Cancel.
+- zenity, yad and the terminal have an **Always…** button (`a`) instead;
+  the second dialog offers **Always allow**, **Always deny** and Cancel.
+- Cancel is the default, as are Escape and a timeout: nothing is added
+  and the question is shown again.
+- The rule is added under the rules file's lock and only if the file is
+  still the one that decided (§10.6); the request is then answered the
+  same way. A new program gets a `[program.NAME]` table and the rule a
+  `note` with the date.
+
+The proposal is shown, not edited: a form where a step, "any arguments"
+or "only from cron" can be chosen before adding is left for later
+(§16). The rule is widened afterwards in the editor.
+
 ### 7.2 What dialogs show
 
 Confirmations and typing dialogs show at most three lines:
@@ -270,20 +276,16 @@ to run: mount /mnt/nas
 started by: the script ~/bin/nightly.sh
 ```
 
-- **Who**: the label (or name) of the matching definition with the
-  highest priority; on a tie the one that decided, then by name; with
-  none, the description (§8.6).
-- **What for**, from the definition's `show`: `"command of NAME"` (what
-  the process NAME of its chain does; NAME must be in it literally),
-  `"label"` (nothing), or, if not set, what the nearest process does: an
-  agent's command, else its command line. Or the definition's `text`,
-  instead of `show`, with `{command}` replaced by that; nothing else in
-  it is special.
-- **Started by**: the next process in the scope that the match does not
-  cover (an outermost `"..."` covers none). `show` never hides it: any
-  script could run another one under its label.
+- **Who**: when the deciding rule names a program, its label (or
+  name); otherwise the description of who asks (§8.6).
+- **What for**: the program's `text`, with `{command}` replaced by what
+  the tool does (nothing else in it is special); else what the tool does
+  (its command); else, without a tool, the program's arguments.
+- **Started by**: the next program out from the one the rule named, or
+  from the nearest when none was named. A program's `text` never hides
+  it: any script could run another one under its label.
 
-Nor does `show` hide the user, the domain, "(name not verified)", or that
+Nor does a program's `text` hide the user, the domain, "(name not verified)", or that
 text was cut (at 100 characters, saying how much; paths keep their end,
 with the name; the user a command runs as is never cut). Graphical
 dialogs get lines of at most 90 characters: forms do not wrap, and would
@@ -291,11 +293,11 @@ hide the domain off the screen.
 
 A name is verified if it is the executable's, or that of a script run by
 a real interpreter. `argv[0]` is not: programs choose it. The mark is
-shown when a process the match names (not one under `"..."`) has no
-verified name; agents, set-uid, are not marked. This concerns what is
-shown; matching (§8.4) is unchanged.
+shown when the program the deciding rule names has no
+verified name; tools, set-uid, are not marked. This concerns what is
+shown; rules match unverified names only by name (§8.4).
 
-The command of an agent (`sudo`, `doas`, `pkexec`, `su`, `ssh`: a program
+The command of a tool (`sudo`, `doas`, `pkexec`, `su`, `ssh`: a program
 that cannot be read, or a verified one under `/usr`, `/bin` or `/sbin`,
 never a script) is read from its arguments with a table of its options.
 An unknown or ambiguous option, an odd `VAR=value`, or an option that
@@ -307,9 +309,9 @@ may be in it, `-A`, `--` and `--preserve-env` too, but not `=`, with which
 sudo stops. So it is clear only when the next word contains `=`.
 
 **More…** asks the same question with the rest: where the credential
-comes from, the processes (§8.4) with nearly whole arguments (800
-characters of the nearest, 200 of the others), all matching definitions, the ruling
-and what it overrode. Both dialogs share one deadline; with under 5 s
+comes from, the processes with nearly whole arguments (800
+characters of the nearest, 200 of the others), what each was taken for,
+the origin, and the ruling with the rule that decided. Both dialogs share one deadline; with under 5 s
 left the answer is Deny, with a warning. A dialog without room for the button (kdialog,
 a plug-in without `has_more`), `[prompt] details = true`, or a timeout
 under 15 s, shows it all
@@ -396,6 +398,350 @@ holds a different password for the credential, nothing is written
 A failed write is a warning: the credential is still returned and
 cached.
 
+## 7b. Rules
+
+Permissions are thought of as "this program may use this password",
+sometimes only after asking, sometimes depending on its arguments. The
+processes above it serve to know which program is asking. Rules come
+mostly from dialogs (§7.1a); the editor is mainly for review (§8.8).
+
+### 7b.1 The model
+
+- A **program** is a name for something that asks: a path (or a name
+  given by a recognizer), and a label for dialogs.
+- A **rule** says: this program, asking this way, for this password,
+  gets allow, ask or deny.
+- The **rule list** is ordered: `rules.toml` top to bottom, then each
+  file of `rules.d` in file-name order. The first rule that fits
+  decides; if none does, `otherwise` (ask unless changed).
+
+This replaced 0.10's requesters, priorities, `final`, `trusted`,
+`blocked` and per-credential `otherwise` (§7b.11).
+
+### 7b.2 What is known of a request
+
+Taken from the process chain (§8.1, §8.3):
+
+| Fact | Meaning | Example |
+| --- | --- | --- |
+| tool | The nearest process, if it is a tool that asks for others: `sudo`, `su`, `doas`, `pkexec`, `ssh`, `git` (a `[recognize]` entry adds more) | `sudo` |
+| command | That tool's arguments | `mount /mnt/nas` |
+| steps | The other programs and scripts in the chain, nearest first, each with its arguments | `~/bin/nas.sh --mount nightly` |
+| origin | Where the chain starts: `terminal`, `desktop`, `cron`, `service` (systemd), `ssh` (a remote login), `unknown` | `cron` |
+| domain, user | The password asked for; the user may not be known yet | `myhost[sudo]`, `alice` |
+
+### 7b.3 Files
+
+```
+~/.config/sesscred/config.toml        stores, dialogs, cache, [[credential]]
+~/.config/sesscred/rules.toml         your programs and rules (dialogs and the editor write it)
+~/.config/sesscred/rules.d/NN-*.toml  programs and rules of packages, one file per package
+```
+
+`rules.toml` is plain TOML and may be edited by hand. Dialogs, the
+editor and `rule approve` keep its comments (§10.6); a rule also has a
+`note`, shown in dialogs and the editor. `[[credential]]` blocks keep
+`cache`, `stores`, `save`, `input`, `allow_session` and the store
+lookups.
+
+### 7b.4 Format
+
+```toml
+otherwise = "ask"
+
+[program.nas]
+label = "NAS mount script"
+path = "~/bin/nas.sh"
+
+[program.git]
+path = "git"                     # no "/": matched by name
+
+[program.backup]
+path = "~/bin/backup.sh"
+
+[program.rsync]
+path = "rsync"
+
+[[rule]]
+program = "nas"
+tool = "sudo"
+command = "mount /mnt/*"
+from = "cron"
+domain = "myhost[sudo]"
+user = "alice"
+action = "allow"
+
+[[rule]]
+program = "nas"
+domain = "myhost[sudo]"
+action = "ask"
+note = "check the mount point"   # shown in the dialog and the editor
+
+[[rule]]
+program = "rsync"                # rsync, but only when backup.sh runs it
+under = "backup"
+tool = "ssh"
+domain = "nas[ssh]"
+action = "allow"
+
+[[rule]]
+program = "none"                 # typed in a shell, no program of yours
+tool = "sudo"
+command = "apt *"
+from = "terminal"
+domain = "myhost[sudo]"
+action = "ask"
+```
+
+| Key | Fits when | Left out |
+| --- | --- | --- |
+| `program` | that program is one of the steps; `"none"`: there are no steps | any program |
+| `args` | that program's arguments fit (§8.4) | any arguments |
+| `tool` | the tool is this one; `"none"`: the program asked sesscred itself | any |
+| `command` | the tool's arguments fit | any |
+| `from` | the origin is this one, or one of a list | anywhere |
+| `under` | that other program is a step further out than `program`: "`program`, run by this one". A name, or `{ program = "A", args = "PATTERN" }` | whoever runs it |
+| `only` | `true`: the steps are this program (and the `under` one) and nothing else | other programs may be above or below it |
+| `domain`, `user` | the password fits (`domain` a pattern or a list) | any domain; any user |
+| `action` | required: `allow`, `ask`, `deny` | |
+| `note` | free text | |
+| `id` | a short name records and a kind's memory go by (§7b.9) | |
+| `type` | a kind of rule, which adds a condition and its own keys (§7b.8) | the plain rule |
+
+A `[program.NAME]` has `label`, `path` (a file, or a name without `/`)
+or `name` (a recognizer's name, a pattern), `args`, and `text` (what
+dialogs say it does, `{command}` replaced). Patterns are those of §8.4.
+The optional top-level `version` is 2.
+
+### 7b.5 Deciding
+
+1. Rules are tried in order. For each, sesscred matches the keys of
+   §7b.4; if they fit and the rule has a `type`, its kind is asked
+   whether its condition holds (§7b.8). A rule that does not fit, or
+   whose condition does not hold, is passed over.
+2. The first rule left decides, with the `action` written in the file.
+3. If none is left: `otherwise`.
+
+A decision is taken for every release (cache, store or typed); "ask"
+needs an explicit yes, and "Allow for this session" turns an ask into
+an allow (§7.1). When the user is not known yet, the walk has three
+answers: fits, does not fit, may fit (the rule names a user, or its kind
+says it depends on the user). The request is refused early only if the
+first rule that fits says deny and no rule before it may fit; otherwise
+the query goes on and every release decides again once the user is known
+(a cache entry, a store's answer, what was typed), as does forgetting an
+entry on a retry. An allow becomes an ask when the process chain changed
+while it was read (`Ruling.lower`).
+
+`sesscred rule explain DOMAIN [USER]` and the editor's **Test** show the
+walk: for each rule, whether it fits and, if not, which key does not.
+
+### 7b.6 Package files
+
+A file in `rules.d` holds `[program.X]` and `[[rule]]` tables. Its rules
+may name only programs of the same file (`under` too), each a full path
+without `*`. Each file is complete by itself, and so is `rules.toml`:
+to override a package rule, a rule for that program goes in
+`rules.toml`, which comes first.
+
+A package file is **approved** once seen: `sesscred rule approve FILE`
+prints its programs and rules and records the file's name and the
+SHA-256 of the bytes shown in `rules.toml` (`[approved]`). Until then,
+and again after the file changes, its `allow` rules decide ask; its
+`ask` and `deny` rules apply as written, and why it asks says "its file
+is not approved yet". The editor shows package rules as a read-only
+group.
+
+### 7b.7 Warnings
+
+Given by the editor and `sesscred config check`, and shown before a
+dialog adds a rule:
+
+- **Never applies**: an earlier rule fits everything this one fits
+  (decided for `*` patterns, one pair of rules at a time).
+- **Partly overridden**: an earlier rule with another action fits part
+  of what this one fits. A note only: a narrow rule above a wide one is
+  the normal way to write exceptions.
+- A rule with a `type` may or may not apply, so it never makes a later
+  rule "never applies"; it can itself be flagged by its keys.
+
+Warnings change nothing by themselves (§10.5).
+
+### 7b.8 Kinds of rule
+
+A rule is three parts, and only the middle one can be extended:
+
+1. **Who and what**: the keys of §7b.4, always matched by sesscred, so
+   the warnings, the limits on package files and "explain" work for
+   every kind.
+2. **A condition**, from the rule's kind: "only between these hours",
+   "at most three times a day". The plain rule has none.
+3. **The action**, written in the file.
+
+```toml
+[[rule]]
+type = "hours"                   # a kind
+program = "backup"
+tool = "ssh"
+domain = "nas[ssh]"
+between = "01:00-05:00"          # a key of that kind
+action = "allow"                 # outside those hours: the next rule
+```
+
+A kind is a class (`rules.Kind`) registered by name: `TITLE`, `SETTINGS`
+(as a store's, which check the file and give the editor its fields),
+`check(request, memory)` answering `Holds`, `Ignore` (each with a reason
+in words) or `DependsOnUser`, `decided(request, outcome, memory)` once
+per request when it is over, and `describe()` for the editor's row.
+
+- A kind sees the request of §7b.2 and its own settings, never the
+  password. `check` has no side effects: a request is decided more than
+  once, and the editor and "explain" run rules on recorded requests.
+- Errors refuse: a kind that is not installed is a mistake in the file
+  and stops sesscred; a kind that raises denies that request and names
+  the rule. Neither is passed over, which could lose a deny. A kind must
+  answer fast and without the network.
+- What a kind remembers is kept by sesscred, per rule `id`, not by the
+  kind; a lasting permission is always a rule in the file. Changing
+  anything but `note` and the position starts it anew. When a request is
+  about to be released, sesscred locks that rule's memory, asks `check`
+  once more and calls `decided` before unlocking, so that two requests
+  at once cannot both take the last of "three times a day".
+- "Allow for this session" and package approval change another rule's
+  answer, so they are not kinds.
+- A kind that gives its own verdict instead of a condition was left
+  out: the file would no longer say what happens.
+
+No kinds are installed yet, and the entry point group `sesscred.rules`
+opens once two real ones (say hours and a daily limit) have proved the
+interface; the memory, `decided` and its lock come with them (§16).
+
+### 7b.9 Details
+
+- **Exact values.** `*` is always a wildcard, so a rule made from a
+  request whose arguments contain `*` would be wider than the request.
+  Exact values are written apart: `args = { exact = ["--mount", "a*b"] }`,
+  and likewise `command`, `domain` and `user`. Dialogs write the exact
+  form; it is turned into a pattern in the editor.
+- **Which step.** A rule fits when some step fits `program` and `args`;
+  with `under`, when also some step further out fits it; with `only`,
+  there are no other steps. If a program appears twice in the chain, any
+  fitting pair will do. When a `[program.X]` and the rule both have
+  `args`, both must fit the same arguments.
+- **Rule ids.** Each rule may have an `id`, a short random name. Records
+  and a kind's memory go by it, so they follow a rule that is moved. One
+  is added to each rule that lacks it when the file is written anew
+  (§10.6).
+- **A chain that changed while it was read.** Each process is checked
+  again (PID and start time) after reading it. What could not be read is
+  unknown: a key that needs it does not fit, and if any process changed
+  or went away, an allow becomes an ask.
+- **Writing the files.** Dialogs, the editor and `rule approve` take a
+  lock, read the file again, apply their one change and replace the file
+  in one step; a change made on a copy that has since changed is refused
+  (§10.6).
+- **Nobody to ask.** When no dialog can be shown or nobody answers in
+  time, ask refuses. Recording such a request as "could not ask", so
+  that a cron job that failed for this shows on the Requests page, is
+  left for later (§16).
+- **Explain and Test are simulations when not run live.** `rule explain`
+  uses the chain of the place it runs from. On a recorded request, the
+  editor walks the rules with what the record holds, and what it cannot
+  know then (a kind's condition) is "depends".
+
+### 7b.10 Rules from dialogs
+
+"Always…" (§7.1a) proposes the narrowest rule for the request:
+
+- **Program**: the outermost step, the program that you or cron started.
+  A program not yet defined gets a `[program.NAME]` named after its file.
+  A program sesscred cannot verify, or that is not a full path, gets no
+  rule, nor does a request whose processes changed while they were
+  read; the dialog says why.
+- **Arguments and command**: exactly those of the request.
+- **Origin** and **password**: the request's.
+- **Place**: just above the first rule that would otherwise decide the
+  request; when that rule is in a package file, or nothing decides, at
+  the end of `rules.toml`.
+
+**A program that asks for the first time.** When no rule covers a
+request, `otherwise` decides and the dialog says so ("No rule covers
+this program yet"). It can be answered once, for the session, or with
+"always…"; or answered now and decided later: every request asked about
+is recorded (§8.7), and the editor's **Requests** page makes a rule from
+a record. This is what every "ask" does, whichever rule led to it.
+
+### 7b.11 Converting from 0.10
+
+No migration inside sesscred: `tools/convert-rules.py` converts a 0.10
+configuration once.
+
+| 0.10 | Becomes |
+| --- | --- |
+| `[requester.NAME]` with `chain` | `[program.NAME]` with `path`; the rest of the chain becomes `tool`, `command`, `args`, `from` in its rules |
+| `allow`, `ask`, `deny` lists | one rule each |
+| `priority`, `final`, "strictest on a tie" | the order of the list |
+| `trusted`, `blocked` in a block | rules for that program and that block's domains, placed first |
+| `otherwise` in a block | a rule for that domain without a program |
+| a chain naming two programs | `program` and `under` |
+| a chain naming three or more programs | not expressible; the script reports it |
+| `requesters.d` | `rules.d` |
+
+The script puts the rules in an order that gives 0.10's decisions:
+`blocked` and `final` denies; then `trusted`; then each requester's lists
+by descending `priority`, deny before ask before allow on a tie; then a
+block's `otherwise`. It then decides every recorded request, and every
+pair of old requester and domain, with the old and the new rules, and
+lists each difference and each chain it could not convert. It never
+widens a permission without saying so. A configuration with 0.10's
+permission settings is refused with a message naming the script (§10.3).
+
+### 7b.12 Flaws and risks
+
+1. **The list grows.** Exact-argument rules from dialogs pile up, one per
+   sudo command. Merging rules that differ only in arguments into one
+   pattern, and "not used" (no recorded request reached the rule), are
+   left for later (§16).
+2. **"Program in the chain" is broad.** A rule for `git` also applies
+   when a script you did not think of runs git; a rule for `make` covers
+   everything make runs. The outermost program by default, `only = true`,
+   and the editor's list of recent requests a rule decides limit it.
+3. **Two programs per rule at most.** A chain of three named programs
+   cannot be written; the conversion script reports such chains.
+4. **The origin is a guess from ancestors**: cron by the name of a root
+   process, `at` and systemd timers count as service, tmux as terminal.
+   The dialog and `sesscred requester` show what was found.
+5. **Warnings are per pair of rules.** A rule covered only by several
+   earlier rules together is not flagged.
+6. **Your catch-all rules hide package rules.** A rule such as "any
+   program, `myhost[sudo]` → allow" comes before every package rule for
+   that domain. The warning says so.
+7. **Package approval asks again after every update** that changes the
+   file, and a package could write `rules.toml` itself: approval guards
+   against rules never seen, not against a program that means harm.
+8. **Records end at logout** unless `keep_requests = "disk"`, which
+   writes command lines, which may hold passwords, to a file.
+9. **One click makes a lasting allow.** Mitigated by the second dialog
+   showing the rule, Cancel as its default, and the Requests page. Any
+   program running as you can also write the files itself.
+10. **sudo's own cache** still lets later sudo commands in a terminal run
+    without asking sesscred, whatever the rules say (§7).
+11. **Late refusal when the user is unknown**: you may choose a user and
+    then be refused (§7b.5).
+12. **GTK3** gets maintenance only, and PyGObject comes from system
+    packages. sesscred's own dialogs start a Python with GTK for each
+    question (some tenths of a second), and the other dialogs are kept
+    working as fallbacks.
+13. **Recognising programs stays a guess** (§8.3). The table cannot read
+    every command line (clustered options, `--opt=value`), so it gives up
+    often and the program is then the interpreter. A program can rewrite
+    its own arguments, and what a recognizer reads from the environment
+    or the control group is inherited by children.
+14. **Extension points cost something**: kinds and recognizers are
+    interfaces to keep stable, others' code runs in every decision, rules
+    with a condition weaken the warnings, and what a kind remembers is a
+    state to look at to know what will happen.
+
 ## 8. Requester identification
 
 ### 8.1 The process chain
@@ -431,152 +777,171 @@ Each process gets a **path**, used for matching and display:
 The process's **arguments** are the command-line words after the script
 (for scripts) or after `argv[0]` (for programs), joined by spaces.
 
-### 8.3 Meaningful processes
+### 8.3 Recognition: tool, programs, origin
 
-When matching and displaying, these processes are looked through:
+`recognize.py` turns the chain into the **facts** rules are matched
+against (§7b.2):
 
-- interpreters with no script (an interactive shell, `bash -c …`);
-- wrappers: `env nice ionice nohup setsid stdbuf timeout time flock
-  xargs chrt taskset`, plus any listed in the `wrappers` setting;
-- a process with the same path and arguments as its parent (a subshell
-  such as `$(…)`); only the outer one is kept.
+- the **tool**, when the nearest process asks on behalf of others
+  (`sudo su doas pkexec ssh git`), and its arguments, the **command**;
+- the **steps**: the other programs and scripts, nearest first;
+- the **origin**: `terminal`, `desktop`, `cron`, `service`, `ssh` or
+  `unknown`.
 
-What remains is the **requester chain**, nearest first.
+What a process is comes from one table of entries, the first that fits
+deciding: the user's `[recognize.NAME]` tables (in `config.toml`), then
+recognizers (a plug-in interface, not open yet), then the built-in ones.
+An entry has a `path` pattern and a role:
 
-### 8.4 Requester definitions
+- `runs`: an interpreter; its program is the first argument that is not
+  an option (knowing which options take a value), the value of an option
+  (`java -jar`), or the argument after a word (`uv run`). Options meaning
+  "inline code" (`-c`, `-e`...) mean nothing to name: it is looked
+  through.
+- `wrapper`: looked through (`env nice ionice nohup setsid stdbuf timeout
+  time flock xargs chrt taskset`).
+- `tool`: as above.
+- `origin`: where requests start (session and window managers, cron,
+  `systemd --user`, sshd); the chain is cut there.
 
-A requester definition names a pattern over the requester chain:
+An `argv[0]` name counts for a tool, wrapper or origin only when the
+executable cannot be read because the process runs as another user (its
+effective user ID in `/proc/PID/status`: `sudo` set-uid, root's cron); a
+process of the user's that made itself not dumpable cannot be read either,
+and is not believed. Such a process of another user whose command line
+was rewritten (`/usr/sbin/CRON -f`, `sshd: alice@pts/0`) matches a
+full-path entry whose last part is a plain name by its kernel name
+(`comm`). A program's `name` (a recognizer's identity) fits only a name a
+recognizer gave or a verified one. `systemd --user` is the user's service
+manager only if its executable, when readable, is `systemd`. Built-in
+tools that can be read must also be
+under `/usr/`, `/bin/` or `/sbin/`: a script of the user's called `sudo`
+is a program. A process nothing recognises is itself the program, with
+all its arguments: which argument is the program is never guessed.
 
-```toml
-[requester.mount-nas]
-label = "NAS mount script"
-chain = ["mount-nas.sh", "sudo"]
-```
+The chain is cut where the request comes from: at the first origin, or,
+when the nearest process has a terminal, at the first process outside it
+(the terminal emulator, tmux), the origin being `terminal`. Inside,
+wrappers and interpreters with nothing to name are looked through, and a
+process running exactly its parent's command (a subshell such as `$(…)`)
+is kept once. `~` in a `path` is the home directory from the password
+database, never `$HOME`, and paths are compared after resolving symbolic
+links.
 
-- `chain` lists processes **outermost first**, the way you would
-  describe it: "mount-nas.sh runs sudo, which asks sesscred". The last
-  pattern must match the nearest meaningful process, the one before it
-  the next, and so on. Processes further out are ignored.
-- `"..."` in the list stands for any number of processes (including
-  none): `["backup.sh", "..."]` means "backup.sh, at any distance".
-- Each element is a pattern string, or a table
-  `{ path = "PATTERN", args = "PATTERN" }` to match the arguments too
-  (`args = ""`: no arguments). A string is matched against the arguments
-  joined by spaces, so `"--mount *"` also matches `--mount x --force` and
-  an argument `a b` is the same as `a` and `b`. A list has one pattern
-  per argument (`""` for an empty one), the same number; a final `"..."`
-  stands for any more, and `[]` for none. Empty arguments at the end of a
-  command line cannot be told from padding and are not seen: a list
-  cannot end with `""`, nor does a final `"*"` match one.
-- Patterns use one wildcard, `*`, matching any run of characters;
-  everything else, including `[`, `]` and `?`, is literal. A pattern
-  containing `/` is matched against the full path; otherwise against
-  its basename. An `args` string is matched against the joined
-  arguments, a list as above.
-- Unverified paths (§8.1) only match basename patterns: write `"sudo"`,
-  not `"/usr/bin/sudo"`.
-- `label` is shown in prompts; it defaults to the definition's name.
+A process is not always the program (`python3 backup.py` is backup.py,
+`java -jar app.jar` is app.jar), and no list of interpreters is ever
+complete. So recognition has three layers:
 
-A request may match several definitions; the policy checks each list
-(`trusted`, `blocked`) against all matching names.
+1. **Never guess.** A process nothing recognises is itself the program,
+   and everything it was given is its arguments; so is a known one with
+   an option sesscred does not know. Rules still work, since the real
+   program is then in the arguments, and a program can be told apart by
+   them: `[program.accounts]` with `path = "java"` and
+   `args = "-jar /opt/accounts/app.jar *"`.
+2. **One table**: the built-in entries and the user's
+   `[recognize.NAME]` (`config.toml`; never package files, since an
+   entry changes how every rule fits).
+3. **Recognizers** (`recognize.Recognizer`, entry point group
+   `sesscred.recognizers`), for what a command line cannot tell: the
+   application of a flatpak or desktop launcher, the systemd unit of a
+   service, a Python module run with `-m`. A recognizer is given one
+   process and answers what it is (a name such as `flatpak:org.example.App`
+   or `unit:backup.timer`, which a `[program.X]` `name` fits), or
+   nothing. It must be fast, have no side effects and never see the
+   password; one that raises denies the request.
 
-What prompts show:
+- **Both names fit.** A `[program.X]` fits a step by its recognised name
+  or by its executable, each with its own arguments, so a rule written
+  before an entry existed keeps working, and a deny for `java` still
+  covers every jar.
+- **A program working through a child** is a child step: "rsync, but
+  only when backup.sh runs it" is `program` and `under`.
+- **Seeing it**: `sesscred requester` and "explain" say, for each
+  process, what it was taken for and by which entry.
 
-```
-Requested by: NAS mount script
-  sudo  (pid 4312)
-  /home/alice/bin/mount-nas.sh --all  (pid 4301)
-  xterm  (pid 2701)
-Terminal: /dev/pts/3
-```
+The plug-in group opens once a desktop-launcher and a systemd-unit
+recognizer have proved the interface. With it comes reading each
+process once per request: what a recognizer asks of a process
+(environment, control group, open files) read from `/proc` the first
+time and kept, a failed read too, so every recognizer sees the same
+facts (§16).
 
-The first line is present only when a definition matches. The chain is
-cut after four processes.
+### 8.4 Patterns
 
-Besides `chain` and `label`, a definition may set `priority`, `deny`,
-`ask`, `allow` (lists of domain patterns or `{ domain, user }`, the user
-literal) and `final` (needs a `deny`): see §7; and `show` or `text` (§7.2).
+Rules (§7), programs and recognition entries use one pattern language:
 
-`sesscred requester show DOMAIN [USER]` adds the permission for DOMAIN,
-why, and what it overrode.
+- One wildcard, `*`, matching any run of characters; everything else,
+  including `[`, `]` and `?`, is literal. A path pattern containing `/`
+  is matched against the full path; otherwise against its basename.
+  `{ exact = "..." }` is literal throughout.
+- Arguments: a string is matched against the arguments joined by spaces
+  (`""` or `[]`: none), so `"--mount *"` also fits `--mount x --force`. A
+  list has one pattern per argument, the same number; a final `"..."`
+  stands for any more. `{ exact = [...] }` is literal. Empty arguments at
+  the end of a command line cannot be told from padding and are not seen.
+- Unverified paths (§8.1) only fit basename patterns: write `"sudo"`, not
+  `"/usr/bin/sudo"`.
 
-`sesscred requester` prints the chain as sesscred sees it from where
-it is run, where the scope (§8.5) ends, and which definitions match; it
-is meant for writing definitions.
+`sesscred requester [show DOMAIN [USER]]` prints the chain as sesscred
+sees it from where it is run, what each process was taken for, the
+origin, and, with a domain, the ruling; `sesscred rule explain DOMAIN
+[USER]` walks the rules.
 
 ### 8.5 Requester fingerprint
 
-What "the same requester" means for §7.1. The **scope** is the part of
-the raw process chain (§8.1) that belongs to the request:
-
-- with a controlling terminal (that of the nearest process): the
-  processes attached to that terminal, up to the interactive shell; the
-  terminal emulator and everything above it are outside;
-- in both cases, only the processes below the first *limit*, a
-  process whose executable or script matches `SCOPE_LIMITS` (session and
-  window managers under `/usr`: `/usr/*-session`, `/usr/*/openbox`, ...)
-  or the top-level `scope_limits` setting, which adds to them, or the
-  user's `systemd --user`. A window manager started with `startx` shares
-  its terminal, so limits apply in a terminal too;
-- with neither: the whole chain.
-
-Built-in limits are full paths and so match only verified executables:
-by name, a script called `backup-session` would cut its own scope and
-hide from the fingerprint who ran `sudo`.
-
-The fingerprint is the SHA-256 of a canonical JSON of: whether there
-was a terminal, and the meaningful processes (§8.3) inside the scope,
-each as (path, arguments one by one, verified). No PIDs, no terminal device. So
-the same script with the same arguments matches from any terminal
-window; other arguments, a verified path instead of an unverified one,
-or the same command started without a terminal (a launcher) do not.
+What "the same requester" means for §7.1: the SHA-256 of a canonical JSON
+of the origin, the tool, whether its name was verified, its command, and
+each step as (name, arguments one by one, verified). No PIDs, no terminal
+device. So the same script with the same arguments matches from any
+terminal window; other arguments, a verified path instead of an
+unverified one, or the same command started from a launcher do not.
 
 ### 8.6 Readable description
 
-When no definition matches, the "Requested by:" line of every dialog
-says in words who asks, from the meaningful processes in the request's
-scope (§8.5), in English: *the script ~/bin/mount-nas.sh, through sudo
-(run from a terminal)*.
+When the deciding rule names no program, the "who" of every dialog says
+in words who asks, from the facts, in English: *the script
+~/bin/mount-nas.sh, through sudo (run from a terminal)*.
 
-- `sudo`, `su`, `doas`, `pkexec` and `ssh` nearest to the request are
-  "through NAME" when something else started them.
+- The tool is "through NAME" when something else started it.
 - A script is named by its path (home as `~`), a program by its name,
   with "(unverified)" when its executable could not be read.
-- The context is "run from a terminal", "run from the desktop" (below a
-  session manager) or "run from a service" (below `systemd --user`).
-- Nothing left in a terminal (a shell, `bash -c`) is "a shell in a
-  terminal": sesscred cannot tell that the user typed it.
+- The context is the origin: "run from a terminal", "run from the
+  desktop", "run from cron", "run from a service", "run over ssh".
+- Nothing left in a terminal (a shell, `bash -c`) is "a command typed in
+  a terminal": sesscred cannot tell more.
 
-The process list stays below it. Like the rest of §8 it is advisory, and
-all text is sanitised (§12.9). A matching definition's label replaces
-the sentence.
+Like the rest of §8 it is advisory, and all text is sanitised (§12.9). A
+program's label replaces the sentence when the deciding rule names one.
 
-### 8.7 Saved requests and `sesscred requester define`
+### 8.7 Recorded requests
 
 A record of a request says: time, domain, user (of a typing dialog, the
-*requested* one), the requester chain inside the scope (§8.5; nothing is
-recorded if that is empty), the description (§8.6), how the dialog ended
-and, if the user saved it, so and an id. Never what was typed. Records
-are in `requests.json` in the runtime directory (0600).
+*requested* one), the tool and the steps (nothing is recorded if there is
+neither), the origin, the description (§8.6), how it ended and, if the
+user saved it, so and an id. Never what was typed. Records written by
+0.10 have no tool: their first process is taken for one as recognition
+would.
 
 | `remember_requests` | Records |
 | --- | --- |
-| `"saved"` (default) | only requests the user saves |
-| `"all"` (= `true`) | also every query that shows a confirmation or typing dialog, unless a matching definition, not only the one the dialog names (§7.2), covers every process in scope |
+| `"asked"` (default, = `true`) | every request that showed a confirmation or typing dialog, and those the user saves |
+| `"saved"` | only requests the user saves |
+| `"all"` | also those decided without a dialog (answer "allowed, not asked"...) |
 | `"none"` (= `false`) | nothing |
 
-Command lines may hold secrets of other programs, so by default only what
-the user saves is recorded, and nothing is unless `$XDG_RUNTIME_DIR` is in
-use and is a tmpfs (by its device in `/proc/self/mountinfo`; unknown
-counts as no). Programs running as the user can read the file, and tmpfs
-may be swapped out. At most 20 not saved, ignored after 24 hours and
-erased when a dialog is shown or `requester recent` or `define` runs; at
-most 50 saved, until logout: when full, saving is refused rather than
-dropping the oldest; the same request (credential and processes)
-replaces the earlier one, also when saved, and stays saved, and marked
-(below), if it was. A dialog, `requester recent` or `define` with `"saved"`
-erases those not saved, with `"none"` all, as does `requester clear`. A chain with a text over
-1000 characters is not recorded: cut, it would give a wrong definition.
+| `keep_requests` | Where |
+| --- | --- |
+| `"session"` (default) | `requests.json` in the runtime directory, only if `$XDG_RUNTIME_DIR` is in use and is a tmpfs (by its device in `/proc/self/mountinfo`; unknown counts as no). At most 20 not saved, ignored after 24 hours; at most 50 saved, until logout. Erases a file left on disk. |
+| `"disk"` | `requests.json` in the state directory: at most 200 not saved and 50 saved, none older than 30 days. A dangerous setting: command lines may hold secrets of other programs. |
+
+Either file is 0600, though programs running as the user can read it.
+Old ones are erased when a dialog is shown or `requester recent` runs;
+with `"saved"` those not saved, with `"none"` all, as does `requester
+clear` (in both places). When the saved ones are full, saving is refused
+rather than dropping the oldest; the same request (credential and
+processes) replaces the earlier one, also when saved, and stays saved,
+and marked (below), if it was. A chain with a text over 1000 characters
+is not recorded: cut, it would give a wrong rule.
 
 **Save request**, in a confirmation's More… (§7.2), records the request
 and shows the dialog again without the button, saying so or why it could
@@ -588,109 +953,59 @@ is at least 15 s. kdialog has no room for it.
 
 `sesscred requester mark [DOMAIN [USER]]`, run in a script, saves the
 chain that runs it: for kdialog and requests that show no confirmation.
-That chain is the script's: `sudo` or `ssh`, run by it, would come nearer,
-so `define` asks for that program and adds it, also when the request was
-answered since. It writes to standard
-error only: the script's output may be data.
+It writes to standard error only: the script's output may be data.
 
-`sesscred requester recent` lists the records (`*`: saved); `sesscred requester define`, in
-a terminal, makes a definition from one:
-
-- The user marks the processes that count and, for each, exact
-  arguments (the default), any, or a pattern. Gaps become `"..."`;
-  verified paths are full paths, others names. Exact arguments are
-  written as a list; as the joined text for a record from before, or
-  when one is `"..."`, which would not be literal (it says so). A path containing `*` is refused, since it could
-  not be matched literally.
-- It shows which recent requests and which of the user's running
-  processes the definition matches, and what makes it broad (only
-  sudo-like programs, no verified path, any arguments, gaps).
-- The definition may get an `allow`: the request's domain (with its
-  user, if it had one) or `"*"`; never `trusted`, which would beat denies
-  (§7). It shows what the request's permission would then be, and the
-  definitions that may match outside the record.
-- The file is edited with `tomlkit` (extra `edit`), keeping comments.
-  The result must parse to the old data plus exactly the intended
-  change, and be a valid configuration; otherwise nothing is written and
-  the TOML to paste is shown. The diff is shown and only "y" writes,
-  atomically, keeping the mode and following a symlink, and only if the
-  file is still the one that was read.
+`sesscred requester recent` lists the records (`*`: saved), each with
+what the rules would decide for it now.
 
 ### 8.8 `sesscred edit` (also `sesscred requester edit`)
 
-A window (tkinter: standard library, and it interprets no markup in the
-text of other programs) to define requesters from recorded requests and
-to change those of requester files (§10.6). `editor/model.py` decides and
-writes, without a toolkit; `editor/view.py` shows. It reads no password,
-asks no store and takes no session lock; only its Cached page (§8.11)
-opens the cache, to list names and forget. Without tkinter or a display:
-exit 3, pointing to `define`.
+A GTK3 window (PyGObject; text is always set as plain text, never as
+Pango markup) with a sidebar of pages: Rules, Requests and Programs for
+`rules.toml` (`editor/rules_edit.py` decides,
+`editor/gtk_view.py` shows), and Passwords, Stores, Dialogs and Cached
+for `config.toml` (§8.10, §8.11; `editor/gtk_config.py` shows). The
+modules without a toolkit decide and write; the `gtk_*` modules show,
+sharing `editor/gtk_common.py`. It reads no password, asks no store and
+takes no session lock; only the Cached page opens the cache, to list
+names and forget. Without PyGObject or a display: exit 3.
 
-- From a request: the processes, outermost first, those not ticked
-  becoming `"..."`; exact arguments, any, or a pattern; label, priority,
-  `final`, `show`; a permission for the request's domain, and its user or
-  any. **None by default**: a record proves nothing, since any program of
-  the user's can write one. Patterns of domains only by hand.
-- Shown live: what it matches among the records and the running
-  processes, remarks, the permission of each record before and after,
-  other definitions that may match, the dialog as it would be, the TOML.
-- Allowing what another requester denies, also for another user it
-  names, must be confirmed. Saving shows
-  the change and asks; the default is no.
-- It writes `NAME.toml`, private, at once and never over another file, in
-  the directory in use, or `requesters.d` beside the default file. The
-  whole configuration must be valid with it, and the file must parse to
-  what was intended. The main file, and a changed file, must still be
-  what was read. `define` makes the same checks.
-- Requesters in the main file are changed and removed in place, keeping
-  comments (§8.9). Files with comments or several requesters are
-  read-only, since it rewrites whole files. Of an existing
-  one the chain, and permissions beyond a single one, are kept as they are.
-- Recorded requests, saved or not, can be deleted: those selected, or all.
-  Each is found as it was read (saved ones by id), else by credential and
-  processes, since it may have been recorded again meanwhile; one saved
-  meanwhile is kept.
-  It says how many were not found, and reads the records again.
-- Selecting a recorded request highlights the requester definitions its
-  recorded chain matches; the policy's deciding requester is stronger.
-  Selecting a requester highlights the recorded requests its chain
-  matches. This uses the same process matcher and policy ruling as the
-  engine, without selecting or changing the other list.
-- *Reload* and *Discard* read everything again, as after a file changed.
-- Removing a requester shows the records whose permission changes, and is
-  refused if the configuration would be invalid.
-- Its window runs no profile files (`~/.sesscred.py`...) and has no `send`,
-  with which any program on the display could run code in it.
 - With an invalid configuration it only shows the error: a bad file stops
   sesscred, and must not be added to.
-- The window opens large enough for the forms (up to 1180 by 760 pixels);
-  the Requesters and Credentials forms get most of their panes. Finite
-  choices and numbers take the width they need; free text stretches. Long
-  process paths are cut in the middle, with the whole safe path in a tooltip.
-- **Aa** opens Tk's font chooser; Ctrl+plus/minus changes the point size.
-  Only family and size are applied to the standard Tk named fonts
-  (`TkFixedFont` keeps its family). A confirmed choice is stored as
-  `[look] font = "Family 12"` and marked as a cosmetic-only change; Cancel
-  restores the previous font. Unsetting it restores the desktop defaults.
-  If the Tk build cannot resolve the configured family, it uses Helvetica's
-  scalable Xft fallback rather than Tk's bitmap `fixed` family.
-  Ctrl+plus/minus keep the family written in `[look]`; a choice drawn
-  with the same face and size as `[look]`'s (Tk's chooser names the
-  face it renders) changes nothing and asks nothing.
-- The mouse wheel never changes a choice it passes over; on the General
-  page it scrolls the page, over a checklist whose rows all show too.
-  A checklist shows at most 7 rows, with a scroll bar only while some
-  are hidden.
-- A confirmation's text is as tall as what it says, once laid out, up
-  to 24 lines or what the screen leaves; up to there nothing is hidden,
-  and beyond it scrolls, with a scroll bar. A dialog that grows below
-  the screen's bottom moves up. "The screen" is the whole X screen,
-  which is all Tk knows: with monitors of different heights, a dialog
-  on the shorter one can still reach past its bottom (a known limit;
-  finding the monitor would need xrandr or Xlib).
+- The rules pages keep their changes, in one `RulesFile`, until Save;
+  the `config.toml` pages make one change at a time and write it at
+  once, and leaving such a page with a change asks first.
+- Settings marked dangerous can be changed only with "Allow dangerous
+  changes", off at each start.
+- `[look] font` (`"Family 12"`) sets GTK's font for the window; unset, the
+  desktop's.
+- The mouse wheel never changes a choice it passes over.
+- A confirmation lists what the change does in words, what it gives
+  that was not given in red first, and the file's diff in an expander.
 
-`define` writes such a file too when a directory is in use; otherwise the
-main file.
+The rules pages:
+
+- **Rules**: the list in order, each row read as a sentence, package
+  rules as a read-only group, `otherwise` last; a form below the list
+  for the selected rule, with Move up/down, Duplicate and Delete, its
+  warnings, and how many recent requests it decides. **Test a request**
+  walks the rules for a recorded request or a typed domain (§7b.5).
+- **Requests**: what was asked recently (§8.7): when, who in words,
+  which password, what was decided and by which rule. Selecting one
+  selects its rule; a rule can be made from it, as by "Always…"
+  (§7b.10).
+- **Programs**: name, label, path or name, arguments, and how dialogs
+  show it.
+- Before saving, the confirmation lists the rules added, removed, moved
+  and changed, and the recorded requests decided otherwise. It warns in
+  red when a password may now be given without asking: a recorded
+  request would get one, an allow rule was added or changed, or, while
+  something allows (an allow rule, `otherwise`, or an approved package
+  file's allow rule), a rule that asks or denies was removed, changed or
+  moved below an allow rule, or a program a rule names changed. If `rules.toml` changed on disk,
+  nothing is saved, and Revert reads it again.
+- In a form, `[]` for the arguments means none at all, an empty field
+  any: `args = ""` is shown as `[]`.
 
 ### 8.9 Changing the main file
 
@@ -708,23 +1023,24 @@ keys, and adds, removes and moves `[[credential]]` blocks, keeping comments.
   that change (`1` is not `true`), and the comments are the same, in order:
   fewer when something holding them is taken out, in another order when a
   block is moved.
-- The whole must be a valid configuration with its requester files; it is
-  written as `define` does (§8.7), only over the file that was read.
+- The whole must be a valid configuration with its rules files. It is
+  written atomically, private, keeping the mode and following a symlink,
+  and only over the file that was read.
 - tomlkit (extra `edit`) is only needed to change a key that is there, or
   in an inline table.
 
-### 8.10 The Credentials page
+### 8.10 The Passwords page
 
-A second page of the editor's window changes the `[[credential]]` blocks
-through §8.9. `editor/credentials.py` decides, without a toolkit;
-`editor/blocks_view.py` shows. It reads no password and asks no store.
+The Passwords page changes the `[[credential]]` blocks through §8.9,
+and `[defaults]`. `editor/credentials.py` decides, without a toolkit;
+`editor/gtk_config.py` shows. It reads no password and asks no store.
 
 - The blocks in order; those that certainly never match (an earlier block
   for any user, or the same one, takes every domain they name) in grey.
 - A form: domains, user, each policy setting (empty: not set, with what
   applies then and where it comes from), and a lookup for each configured
   store (text, or an inline table).
-- Store, requester and writer lists are checklists; ordered lists have
+- Store and writer lists are checklists; ordered lists have
   Up/Down controls. User is Any / This user / No user. Known lookup
   shapes have separate fields (such as KeePassXC URL, title and login);
   unknown plug-in lookups remain text or raw TOML.
@@ -733,7 +1049,6 @@ through §8.9. `editor/credentials.py` decides, without a toolkit;
 - *What it gives* compares the policy before and after for sample
   requests: each block's domains, `*` read as `x`, with its user and with
   none; the recorded requests; one other domain. A policy gives more when
-  `otherwise` is laxer, a requester is trusted or no longer blocked,
   typing or "this session" is offered, a store may save typed ones, or it
   is cached longer. It is a
   help, not a proof: a domain only a pattern matches may not be sampled,
@@ -743,7 +1058,7 @@ through §8.9. `editor/credentials.py` decides, without a toolkit;
   A lookup starting with `{` must be a valid inline table. Save is off
   while the block would be written as it is.
 - Forms use human labels for the settings; tooltips retain their TOML
-  keys. The uncommon `input`, `allow_session` and `blocked` settings are
+  keys. The uncommon `input` and `allow_session` settings are
   in an Advanced fold, opened automatically when one is explicitly set.
 - Add (last), remove, up, down and reload; every change is shown (§8.12)
   and asked, the default no.
@@ -758,12 +1073,14 @@ through §8.9. `editor/credentials.py` decides, without a toolkit;
   Changing page reads the files again; the page is shown anew only if
   they changed.
 
-### 8.11 The General and Cached pages
+### 8.11 The settings and Cached pages
 
-**General** (`editor/general.py`, `general_view.py`): every other
-setting: `wrappers`, `scope_limits`, `requester_dir`, `[defaults]`,
-`[prompt]`, `[session]`, and `[store.NAME]` for each store, including the
-installed types with no table yet.
+**Settings** (`editor/general.py`): every other setting, made from the
+schemas: `[defaults]` (on the Passwords page), `[prompt]` and `[look]`
+(Dialogs), `[session]` (Cached), and `[store.NAME]` (Stores) for each
+store, including the installed types with no table yet.
+`[recognize.NAME]` tables are shown in the change summary but edited by
+hand.
 
 - The forms are made from the schemas (`Setting`): a check function says
   how its value is typed (`kind`: bool, text, int, choice with its
@@ -781,25 +1098,21 @@ installed types with no table yet.
   Credentials page, with what they loosen in `[defaults]`.
 
 **Dangerous settings** (`Setting.dangerous`) can only be changed after
-ticking *Allow dangerous changes*, off each time the window opens:
-`otherwise`, `trusted`, `blocked` (also in blocks), `wrappers`,
-`scope_limits`, `requester_dir`, a command store's `get` and `save`,
-KeePassXC's `socket`, `session.backend`. They release credentials without
-asking, change who a request is taken to be from, run programs, or decide
-who gets or keeps secrets. Their fields are disabled, and a change that
+ticking *Allow dangerous changes*, off each time the window opens: a
+command store's `get`, `save` and `start`, KeePassXC's `socket`,
+`session.backend`, `prompt.keep_requests`. They run programs, decide who
+gets or keeps secrets, or keep command lines on disk. Their fields are disabled, and a change that
 sets, changes or unsets one cannot be saved, nor a block or a store
 holding one be removed or moved, until it is ticked. The toggle only
 prevents mistakes: what a block covers (domains, user, lookups) is not
-guarded, though widening a block that trusts a requester is shown in red
-as giving more. Every change is shown before it is written.
+guarded. Every change is shown before it is written.
 
-Old names (`[source.NAME]`, `sources`, `confirm`, §10) are read and kept.
-A changed `sources` or `confirm` is written under its new name, and the
-old one removed; a `[source.NAME]` table keeps its name (a `[store.NAME]`
+Old names (`[source.NAME]`, `sources`, §10) are read and kept. A changed
+`sources` is written under its new name, and the old one removed; a `[source.NAME]` table keeps its name (a `[store.NAME]`
 beside it would be an error). A store that exists without a table (an installed type) is
 *reset to defaults* by removing its table.
 
-**Cached** (`editor/cached.py`, `cached_view.py`): the configured cache
+**Cached** (`editor/cached.py`): the configured cache
 (or `-n NAME`), by domain and user, from `Cache.keys()`, which reads key
 descriptions only: the window never holds a password. Forget the
 selected entries, or all, after asking.
@@ -904,19 +1217,15 @@ pane under its form as it is typed, and in the dialog that asks before
 writing, whose default is no:
 
 1. What it gives that was not given (§8.10), in red, in words: "nas for
-   alice: cached until logout (was: not cached)", "mount gets it without
-   asking", "when no requester decides, given without asking (was: asks
-   you)".
-2. The recorded requests whose permission changes: "nas (alice) words:
-   given without asking (was: asks you)".
-3. **What changes**, one line per setting, block or table: the file
+   alice: cached until logout (was: not cached)".
+2. **What changes**, one line per setting, block or table: the file
    before and after are parsed and compared, so comments and layout do
    not count. Tables are named by what they are for (Defaults, Dialogs,
-   Cache, Requester "x", Store "y"); blocks by number, domains and user;
+   Cache, Recognize "x", Store "y"); blocks by number, domains and user;
    added, removed and moved blocks are found by content ("Block #1 (b):
    moved from #2"), a block whose settings changed by its domains. Values
    longer than 200 characters are cut.
-4. **The change to the file**, the exact diff with the file named once,
+3. **The change to the file**, the exact diff with the file named once,
    one click away (*Show the file change*) in the dialog: what is
    written, for whoever audits it.
 
@@ -925,8 +1234,8 @@ always one click away before writing.
 ### 10.1 Goals
 
 The configuration must be easy to read and to write by hand, and later
-by a helper command. Hence: one file (and optional requester files,
-§10.6), few concepts, every setting
+by a helper command. Hence: one file for settings and one for rules
+(plus package rule files, §10.6), few concepts, every setting
 optional with a sensible default, no version numbers to keep in step,
 strict checking with helpful messages, and commands that explain what
 the file means for a given domain.
@@ -938,22 +1247,18 @@ the file means for a given domain.
   `$XDG_CONFIG_HOME/sesscred/config.toml` (normally
   `~/.config/sesscred/config.toml`). `-c FILE` overrides both.
 - No file at the default location means all defaults (besides the
-  requester files, §10.6): no stores, the
+  rules files beside it, §10.6): no stores, the
   dialog only, everything cached for the session. A file named by `-c`
   or `$SESSCRED_CONFIG` that does not exist is an error.
 - The file must be owned by the user and not writable by group or
   others; otherwise sesscred refuses to run (exit 2). It never needs
   to contain secrets.
-- An optional top-level `version = 1` is accepted for future format
-  changes; it is never required.
+- An optional top-level `version` (1 or 2) is accepted; it is never
+  required.
 
 ### 10.3 Structure
 
 ```toml
-# Programs to look through when identifying the requester, besides the
-# built-in list (env, nice, timeout, flock, ...).
-wrappers = ["chronic"]
-
 [session]
 backend = "keyring"   # the only backend in v0.1
 name = "default"      # cache name; -n NAME overrides it
@@ -965,49 +1270,60 @@ timeout = 120                               # seconds; then "cancel"
 [defaults]              # applies to every domain...
 stores = ["keepassxc"]
 cache = true
-otherwise = "ask"
-trusted = ["typer"]
 
 [[credential]]          # ...unless the first matching block says otherwise
 domain = "myhost[sudo]"
 user = "alice"
 keepassxc = { url = "http://myhost.example", title = "My laptop" }
-trusted = ["typer", "mount-nas"]
 
 [[credential]]
 domain = ["*.example.com", "example.com"]
 keepassxc = "https://example.com"
 cache = "8h"
 
-[requester.typer]
-label = "Password typer"
-chain = ["typer"]
-
-[requester.mount-nas]
-label = "NAS mount script"
-chain = ["mount-nas.sh", "sudo"]
-allow = ["nas"]
+[recognize.chronic]     # look through chronic, like nice
+path = "chronic"
+role = "wrapper"
 
 [store.keepassxc]
 unlock = true          # ask KeePassXC to show its unlock dialog
+```
+
+and, beside it, `rules.toml`:
+
+```toml
+otherwise = "ask"
+
+[program.mount-nas]
+label = "NAS mount script"
+path = "~/bin/mount-nas.sh"
+
+[[rule]]
+program = "mount-nas"
+tool = "sudo"
+domain = "myhost[sudo]"
+action = "allow"
 ```
 
 Top-level keys and tables:
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `version` | integer | Optional; only `1` is valid. |
-| `wrappers` | list of patterns | Extra processes to look through (§8.3). |
-| `requester_dir` | path | Directory of requester files (§10.6). |
+| `version` | integer | Optional; `1` or `2`. |
 | `[session]` | table | `backend` (string, default `"keyring"`), `name` (string, default `"default"`, `[A-Za-z0-9._-]{1,64}`). |
 | `[prompt]` | table | `ui` (list, default as above), `timeout` (seconds, default 120, 5–3600). |
 | `[defaults]` | table | Any policy setting of §7. |
 | `[[credential]]` | array of tables | `domain` (pattern or list of patterns, required), `user` (string), any policy setting of §7, and one lookup key per store (`keepassxc = …`). |
-| `[requester.NAME]` | table | `chain` (required), `label` (§8.4). |
+| `[recognize.NAME]` | table | `path`, `role` and the role's keys (§8.3). |
 | `[store.NAME]` | table | Settings of that store (§12.8 for KeePassXC). |
 
-Domain patterns use the same single wildcard as requester patterns:
+Domain patterns use the same single wildcard as other patterns (§8.4):
 `*`; `myhost[sudo]` is literal.
+
+The settings 0.10 had for permissions (`[requester.NAME]`, `requesters.d`,
+`requester_dir`, `trusted`, `blocked`, `otherwise`, `confirm`, `wrappers`,
+`scope_limits`) are errors that name `tools/convert-rules.py`, which writes
+the rules that do the same and checks them against 0.10's own decisions.
 
 Durations are an integer number of seconds or a string with a unit:
 `"90s"`, `"30m"`, `"8h"`, `"2d"`.
@@ -1026,11 +1342,11 @@ Durations are an integer number of seconds or a string with a unit:
 ### 10.5 Checking
 
 Unknown keys (with a "did you mean" suggestion), wrong types, bad
-patterns or durations, requester names in `trusted`/`blocked` that are
-not defined, stores that are not installed, and lookup keys for
-stores that do not exist are all **errors**: sesscred refuses to run
-with that file (exit 2) and says where the problem is. There are no
-warnings that let a mistake pass silently.
+patterns or durations, rules naming programs that are not defined,
+stores that are not installed, and lookup keys for stores that do not
+exist are all **errors**: sesscred refuses to run with that file (exit 2)
+and says where the problem is. The only warnings are about rules hidden
+by earlier ones (§7), which change nothing by themselves.
 
 Commands:
 
@@ -1047,32 +1363,32 @@ default, help text) so that checking, `explain`, `example` and the
 future editor share it, and edits go through `tomlkit` to keep the
 user's comments and layout.
 
-### 10.6 Requester files
+### 10.6 Rules files
 
-`requesters.d/*.toml` hold **only `[requester.NAME]` tables**, whose order
-has no meaning. `[[credential]]` (first match wins) and `[defaults]` stay
-in the main file.
+`rules.toml` and `rules.d/*.toml` sit beside the configuration file in
+use, whichever it is (`rulefiles.py`; §7b.5, §7b.6).
 
-- The default configuration, whether its file exists or not, uses the
-  `requesters.d` beside it, if it exists. Any other file (`-c`,
-  `$SESSCRED_CONFIG`) has none, unless it sets the top-level
-  `requester_dir` (relative to it, `~` allowed), which also replaces the
-  default: a test file in `/tmp` must not pick up `/tmp/requesters.d`.
-  Which file it is decides, not how it was named: `-c` with the default
-  file keeps its directory, or its denies would silently be lost. When
-  that cannot be told (the default location cannot be examined) and no
-  absolute `requester_dir` is set, it is an error.
-- A broken link on the way to the default file (`~/.config` on a volume
-  not mounted) is an error too, not "no file".
+- `rules.toml`: `version`, `otherwise`, `[program.NAME]`, `[[rule]]`,
+  and `[approved]` (package file name to SHA-256).
+- `rules.d/*.toml`, read in file-name order after `rules.toml`: only
+  `[program.NAME]` and `[[rule]]`, each program a full path without `*`,
+  and rules may name only their own file's programs. Until approved,
+  their `allow` counts as ask.
 - Files are `*.toml` not starting with `.` (swap and backup files are
-  skipped), no subdirectories, at most 256 of 64 KiB. Directory and files
-  are checked, once open, like the main file: the user's, not writable by
-  group or others, regular after following symlinks.
-- Anything but `requester`, a name defined twice in any files, a broken
-  link, or a directory that exists but cannot be read is an error naming
-  the file, and sesscred stops: skipping a file could lose a `deny`.
-- `config check` lists the files and their definitions; `sesscred
-  requester` says which file a matching one comes from.
+  skipped), no subdirectories. Directory and files are checked, once
+  open, like the main file: the user's, not writable by group or others,
+  regular after following symlinks.
+- A broken link, an unreadable directory, or any problem in any file is
+  an error naming the file, and sesscred stops: skipping a file could lose
+  a `deny`. A broken link on the way to the default configuration
+  (`~/.config` on a volume not mounted) is an error too, not "no file".
+- Writing (`rule approve`, "Always…") goes through `rulefiles.change`:
+  under a lock, only if the file is still the one read, checked with the
+  package files, replaced in one step (following a symlink, keeping the
+  file's mode, 0600 for a new one). The change is made to the text by
+  `editor/mainfile.RulesFile` (§8.9), keeping comments, and that text is
+  written only if it parses to exactly the intended data; otherwise the
+  file is written anew without its comments.
 
 ## 11. Command-line interface
 
@@ -1099,7 +1415,9 @@ Commands:
 | `save DOMAIN [USER] [--to STORE]` | Save the cached credential in a store after its save form, or commit its pending save (§7a). Exit 0 saved, 1 not cached or cancelled, 3 the store failed. |
 | `run [--] COMMAND [ARG...]` | Run COMMAND with a private cache for it and its descendants (§4). |
 | `askpass PROMPT` | Same as `sesscred-askpass PROMPT` (§13). |
-| `requester` | Show the requester chain and matching definitions (§8.4). |
+| `requester [show DOMAIN [USER]\|recent\|mark\|clear\|edit]` | Show how sesscred sees the calling processes (§8.4); the recorded requests (§8.7). |
+| `rule explain DOMAIN [USER]\|approve FILE\|example` | Walk the rules for a request made from here; approve a package file; print a commented rules file (§7, §10.6). |
+| `edit` | The editor (§8.8). |
 | `config check\|explain\|path\|example` | §10.5. |
 | `completion install [--alias NAME]... [--dry-run]` | Install Bash completion (§11.2). |
 
@@ -1173,8 +1491,8 @@ problem yields no suggestions and no output.
   (§12.11); only keyring imports that module.
 - Required: `argcomplete ≥ 3.0` (Bash completion, §11.2).
 - Extra `docs`: `sphinx ≥ 8, < 10` (§15.1).
-- Extra `edit`: `tomlkit ≥ 0.12`, for `sesscred requester define`
-  (§8.7).
+- Extra `edit`: `tomlkit ≥ 0.12`, for the editor's changes to the main
+  file (§8.9).
 - Dialogs use whichever of `zenity`, `kdialog`, `yad` is installed;
   the terminal dialog needs nothing.
 - License GPL-3.0-or-later. Author "Juan D. Martin".
@@ -1187,11 +1505,13 @@ src/sesscred/
   errors.py        exception hierarchy
   values.py        domain/user checks, patterns, durations, display escaping
   config.py        schema, loading, checking, resolution, explain, example
-  reqfiles.py      requester files (requesters.d)
-  editor/          the requester editor: model.py, view.py (tkinter)
-  process.py       /proc reading and the requester chain
-  requester.py     requester definitions, matching, description
-  policy.py        release decision
+  rules.py         rules, programs, the walk, warnings (§7)
+  rulefiles.py     rules.toml and rules.d: reading, approving, writing
+  always.py        rules made from a confirmation (§7.1a)
+  recognize.py     tool, programs and origin of a chain (§8.3)
+  editor/          the editor: model.py, files.py, gtk_*.py (GTK3)
+  process.py       /proc reading and the process chain
+  requester.py     the requester: facts, fingerprint, description
   wording.py       short text of dialogs, commands of sudo, ssh...
   runtime.py       private runtime directory, locks, askpass state
   cache/__init__.py  backend interface, Entry, open_cache()
@@ -1202,17 +1522,23 @@ src/sesscred/
   stores/kpxc.py       KeePassXC browser-protocol client
   stores/secretservice.py  Secret Service (desktop keyring) store
   stores/command.py    command store: password-manager tools (§12.8b)
-  recent.py, define.py  recent requests, `requester define` (§8.7)
+  recent.py        recorded requests (§8.7)
   editor/mainfile.py    changes to the main file (§8.9)
-  editor/credentials.py, blocks_view.py  the Credentials page (§8.10)
-  editor/general.py, general_view.py  the General page (§8.11)
-  editor/cached.py, cached_view.py  the Cached page (§8.11)
-  editor/help.py        tooltips and help texts
+  editor/rules_edit.py  the Rules, Requests and Programs pages' model
+  editor/credentials.py  the Passwords page's blocks (§8.10)
+  editor/general.py     settings from the schemas (§8.11)
+  editor/cached.py      the Cached page's entries (§8.11)
+  editor/texts.py       text shown, made safe and short
+  editor/gtk_view.py    the window and the rules pages (GTK3)
+  editor/gtk_config.py  the config.toml pages (GTK3)
+  editor/gtk_common.py  shared widgets and dialogs
+  editor/help.py        tooltip texts
   pykeyring.py          python-keyring backend (§12.11)
   gitcred.py            git credential helper (§13a)
   prompt/__init__.py  Prompter interface, request, selection
   prompt/tty.py      terminal dialog
   prompt/gui.py      zenity, kdialog and yad dialogs
+  prompt/gtk.py      sesscred's own GTK3 dialogs; gtkdialog.py runs them
   ui/__init__.py     ask() checks every answer; selection
   ui/base.py         questions, Subject, Details, the UI interface
   ui/lines.py        LineUI: a UI made of a Prompter
@@ -1224,6 +1550,7 @@ src/sesscred/
   schema.py        declarative settings schema (config and plug-ins)
 docs/              Sphinx manual (§15.1)
 tools/docs.py      strict documentation build and loopback preview
+tools/convert-rules.py  0.10 permissions to rules (§10.3)
 ```
 
 ### 12.3 Library API
@@ -1686,6 +2013,24 @@ the requester description and the terminal.
 - Selection: the first entry of `prompt.ui` that is usable. GUI tools
   need `$DISPLAY` or `$WAYLAND_DISPLAY` and the program on `PATH`; `tty`
   needs `/dev/tty` to open. None usable: no prompt (fail closed).
+- `gtk` (`prompt/gtk.py`; §7.1a): sesscred's own dialogs, first in
+  the default `prompt.ui`. Usable with a display, PyGObject (found, not
+  imported) and `Gtk-3.0.typelib`. Each dialog is
+  `prompt/gtkdialog.py` run by the same Python with the same packages
+  but not the current directory on its path (`-P`, not `-I`, which
+  would drop `PYTHONPATH` and user site-packages that found PyGObject in
+  sesscred's own process), so GTK
+  is never loaded into sesscred's process (which may be inside another
+  program, as the keyring backend): the sanitised request goes as JSON
+  on stdin, the answer comes back as JSON on stdout, and it is killed
+  `GRACE` seconds after its timeout. Text is set as plain text. Any
+  exit status but 0, unparsable output or an answer not offered is no
+  answer. A confirmation shows the details at once (no More…), and
+  `remember=True` (`Prompter.has_remember`) turns "for this session" and
+  "always…" into a Remember choice beside Deny and Allow; an `always`
+  answer carries the button pressed (`Prompter.always_action`), so the
+  rule's dialog only confirms it: Always allow (or deny), or Cancel,
+  the default.
 - All user-supplied text shown in a dialog (domain, user, requester,
   prompt text) has control, format, surrogate and line/paragraph
   separator characters (Unicode Cc, Cf, Cs, Zl, Zp) replaced by `?` and
@@ -1819,8 +2164,9 @@ git asks through SSH_ASKPASS) are shown while typed.
 
 ### 13.2 Requester
 
-The chain starts at the askpass helper's parent (`sudo`, `ssh`), so
-`chain = ["mount-nas.sh", "sudo"]` describes "mount-nas.sh ran sudo".
+The chain starts at the askpass helper's parent (`sudo`, `ssh`), which
+becomes the tool: a rule with `program = "mount-nas"` and `tool = "sudo"`
+fits "mount-nas.sh ran sudo".
 
 ### 13.3 Retry detection
 
@@ -1902,7 +2248,8 @@ and a refusal mark; the shared mark file contains no password.
 ## 15. Testing
 
 - Unit tests (pytest): values, configuration checking and resolution,
-  chain building from a fake `/proc`, requester matching, policy,
+  chain building from a fake `/proc`, recognition, rules and their
+  warnings,
   engine with the memory backend and fake stores/prompts, askpass
   prompt parsing and retry state, the KeePassXC client against a fake
   server using PyNaCl.
@@ -1953,5 +2300,16 @@ Google-style docstrings, viewcode), following the setup of kp-sync's
 - Backend tied to the logind graphical session, for desktops whose
   terminals run outside the login session (§4).
 - `sesscred config add/edit` commands.
+- The plug-in groups for rule kinds and recognizers, once two real ones
+  of each have proved the interfaces (§7b.8, §8.3), with a kind's memory,
+  `decided` and its lock, and each process read once per request.
+- In "Always…", a form to choose another step, "any arguments" or "only
+  from cron" before the rule is added (§7.1a).
+- In the editor: merging rules that differ only in arguments, "not
+  used" for rules no recorded request reached, moving rows by dragging,
+  an "Override…" for package rules, and "Add another kind…" once kinds
+  are installed.
+- Recording a request that had to be asked but could not be (no dialog),
+  so that it shows on the Requests page (§7b.9).
 - Further store plug-ins where a command line is not enough (a native
   KWallet 5 client, say).

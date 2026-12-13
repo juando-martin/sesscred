@@ -14,51 +14,19 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ..config import POLICY, explain
-from ..define import Refused
-from ..policy import Decision
 from ..values import Pattern, display, format_duration
+from .files import Refused
 from .mainfile import BLOCKS, MainFile, toml_value
-from .model import ruling, who
 
 #: Shown for a setting that is not set.
 NOT_SET = ""
 #: Choices of the settings that have a few values.
 CHOICES = {
-    "otherwise": ("ask", "allow", "deny"),
     "input": ("true", "false"),
     "allow_session": ("true", "false"),
 }
 #: Settings that are lists of names.
-LISTS = ("stores", "trusted", "blocked", "save")
-#: How much a decision gives, from least to most.
-_RANK = {Decision.DENY: 0, Decision.ASK: 1, Decision.ALLOW: 2}
-_OTHERWISE = {"deny": 0, "ask": 1, "allow": 2}
-#: What each permission means for the user.
-MEANING = {
-    "allow": "given without asking",
-    "ask": "asks you",
-    "deny": "refused",
-}
-
-
-def meaning(decision):
-    """What a :class:`~sesscred.policy.Decision` (or ``otherwise``
-    value) means for the user."""
-    return MEANING[getattr(decision, "value", decision)]
-
-
-def permission_change(seen, old, new):
-    """A line saying how the permission of a recorded request changes.
-
-    Args:
-        seen: The request (:class:`~sesscred.recent.Seen`).
-        old: Its :class:`~sesscred.policy.Ruling` now.
-        new: The one after the change.
-    """
-    return (
-        f"{display(seen.domain, 60)} {who(seen)}: {meaning(new.decision)} "
-        f"(was: {meaning(old.decision)})"
-    )
+LISTS = ("stores", "save")
 
 
 @dataclass(frozen=True)
@@ -86,7 +54,7 @@ def value_text(value):
 
 #: Old names of policy settings (before 0.6), by their new name. A file
 #: may still use them; they are kept until the setting is changed.
-OLD_NAMES = {"stores": "sources", "otherwise": "confirm"}
+OLD_NAMES = {"stores": "sources"}
 
 
 def policy_value(table, key):
@@ -97,10 +65,7 @@ def policy_value(table, key):
     old = OLD_NAMES.get(key)
     if old is None or old not in table:
         return None
-    value = table[old]
-    if key == "otherwise" and isinstance(value, bool):
-        return "allow" if value is False else "ask"
-    return value
+    return table[old]
 
 
 def dangerous_keys(table):
@@ -149,7 +114,7 @@ def form_value(key, text, old=None):
         The value, or None if not set.
 
     Raises:
-        sesscred.define.Refused: A lookup starting with ``{`` is not a
+        sesscred.editor.files.Refused: A lookup starting with ``{`` is not a
             valid inline table.
     """
     if key == "user":
@@ -209,13 +174,6 @@ def loosened(before, after, seen):
         a = before.resolve(domain, user).policy
         b = after.resolve(domain, user).policy
         what = []
-        if _OTHERWISE[b.otherwise] > _OTHERWISE[a.otherwise]:
-            what.append(f"when no requester decides, {meaning(b.otherwise)} "
-                        f"(was: {meaning(a.otherwise)})")  # fmt: skip
-        for name in sorted(set(b.trusted) - set(a.trusted)):
-            what.append(f"{display(name, 60)} gets it without asking")
-        for name in sorted(set(a.blocked) - set(b.blocked)):
-            what.append(f"{display(name, 60)} is no longer refused")
         if b.input and not a.input:
             what.append("you may be asked to type it")
         if b.allow_session and not a.allow_session:
@@ -231,12 +189,6 @@ def loosened(before, after, seen):
                 f" for {display(user, 40)}" if user else ""
             )
             out.append(f"{name}: {'; '.join(what)}")
-    for s in seen:
-        if not s.domain:
-            continue
-        old, new = ruling(before, s), ruling(after, s)
-        if _RANK[new.decision] > _RANK[old.decision]:
-            out.append(permission_change(s, old, new))
     return list(dict.fromkeys(out))
 
 
@@ -302,7 +254,7 @@ class Change:
                 :class:`~sesscred.editor.mainfile.MainFile`.
 
         Raises:
-            sesscred.define.Refused: It cannot be made.
+            sesscred.editor.files.Refused: It cannot be made.
         """
         self.model = model
         self.file = MainFile(model.text)
@@ -312,7 +264,7 @@ class Change:
         """The configuration after it.
 
         Raises:
-            sesscred.define.Refused: It would be invalid, and why.
+            sesscred.editor.files.Refused: It would be invalid, and why.
         """
         return self.file.config(self.model.path)
 
@@ -320,19 +272,9 @@ class Change:
         """What it gives that was not given, as lines.
 
         Raises:
-            sesscred.define.Refused: As :meth:`config`.
+            sesscred.editor.files.Refused: As :meth:`config`.
         """
         return loosened(self.model.cfg, self.config(), self.model.seen)
-
-    def rulings(self):
-        """The permission of each recorded request, before and after,
-        as in :meth:`sesscred.editor.model.Draft.rulings`."""
-        after = self.config()
-        return [
-            (s, ruling(self.model.cfg, s), ruling(after, s), ())
-            for s in self.model.seen
-            if s.domain
-        ]
 
     def summary(self):
         """What it changes, in words (:func:`.summary.changes`)."""
@@ -348,8 +290,8 @@ class Change:
         """Write it, if the file is still what was read.
 
         Raises:
-            sesscred.define.Changed: It is not.
-            sesscred.define.Refused: It cannot be written.
+            sesscred.editor.files.Changed: It is not.
+            sesscred.editor.files.Refused: It cannot be written.
         """
         self.file.save(self.model.path)
 
@@ -463,7 +405,7 @@ class BlockDraft:
         """The dangerous settings it changes, by name.
 
         Raises:
-            sesscred.define.Refused: As :meth:`table`.
+            sesscred.editor.files.Refused: As :meth:`table`.
         """
         table = self.table()
         return [
@@ -487,7 +429,7 @@ class BlockDraft:
         """The :class:`Change` that writes it.
 
         Raises:
-            sesscred.define.Refused: It cannot be made.
+            sesscred.editor.files.Refused: It cannot be made.
         """
         table = self.table()
         if not str(table.get("domain", "")).strip():
@@ -528,7 +470,7 @@ def explained(cfg, domain, user=None):
     """How a request would be handled, as lines (``config explain``).
 
     Raises:
-        sesscred.define.Refused: The domain or user is not valid.
+        sesscred.editor.files.Refused: The domain or user is not valid.
     """
     from ..errors import UsageError
     from ..values import check_domain, check_user

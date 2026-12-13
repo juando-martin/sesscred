@@ -39,7 +39,7 @@ class Subject:
     All fields are sanitised and cut.
     """
 
-    #: The name of who asks (a definition's title, or a description).
+    #: The name of who asks (a program's label, or a description).
     who: str
     #: The user, cut; None when the dialog asks for one, ``""`` for
     #: none.
@@ -53,7 +53,7 @@ class Subject:
     doing: Optional[tuple] = None
     #: A definition's own text, which replaces :attr:`doing`.
     own_text: Optional[str] = None
-    #: Who started the program, e.g. ``"a shell in a terminal"``; None
+    #: Who started the program, e.g. ``"a command typed in a terminal"``; None
     #: if nobody outside it.
     started_by: Optional[str] = None
     #: What is typed, ``"password"`` or ``"passphrase"`` (decided from
@@ -73,10 +73,8 @@ class Details:
     #: The permission, e.g. ``"ask"``, and why.
     permission: Optional[str] = None
     reason: str = ""
-    #: Names of the definitions the deciding one overrides.
-    overridden: tuple = ()
-    #: The lines about the processes asking, the matching definitions
-    #: and the terminal (:func:`sesscred.requester.describe`).
+    #: The lines about the processes asking, where they started and
+    #: the terminal (:meth:`sesscred.requester.Requester.describe`).
     processes: tuple = ()
 
 
@@ -107,6 +105,11 @@ class Confirm(Question):
     #: calls it at most once, while the question is shown; it returns
     #: what to tell the user.
     save: Optional[Callable[[], str]] = field(default=None, compare=False)
+    #: The "Always…" button's action, or None if not offered. It
+    #: returns a :class:`sesscred.always.Proposal` (the rule, shown
+    #: before it is added) or raises
+    #: :class:`~sesscred.errors.SesscredError` saying why there is none.
+    always: Optional[Callable[[], object]] = field(default=None, compare=False)
 
     def __post_init__(self):
         _need_subject(self)

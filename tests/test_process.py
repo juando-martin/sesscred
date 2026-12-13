@@ -3,14 +3,7 @@
 import pytest
 
 from fakeproc import add, sudo_mount_tree
-from sesscred.process import (
-    annotate,
-    describe_command,
-    process_chain,
-    requester_chain,
-    tty_name,
-)
-from sesscred.values import Pattern
+from sesscred.process import describe_command, process_chain, tty_name
 
 
 @pytest.mark.parametrize(
@@ -80,8 +73,6 @@ def test_chain_from_fake_proc(tmp_path):
     assert sudo.path == "sudo" and not sudo.verified
     assert script.path == "/home/u/bin/mount-nas.sh"
     assert script.args == "--all" and script.kind == "script"
-    meaningful = requester_chain(chain)
-    assert [p.pid for p in meaningful] == [40, 30, 10]
 
 
 def test_cycle_and_missing_parent(tmp_path):
@@ -90,20 +81,6 @@ def test_cycle_and_missing_parent(tmp_path):
     assert [p.pid for p in process_chain(5, proc=str(tmp_path))] == [5, 6]
     add(tmp_path, 7, 99, ["c"], exe="/c")
     assert [p.pid for p in process_chain(7, proc=str(tmp_path))] == [7]
-
-
-def test_wrappers_and_subshells(tmp_path):
-    add(tmp_path, 10, 1, ["/bin/bash", "/s/typer"], exe="/usr/bin/bash")
-    add(tmp_path, 11, 10, ["/bin/bash", "/s/typer"], exe="/usr/bin/bash")
-    add(tmp_path, 12, 11, ["timeout", "5", "x"], exe="/usr/bin/timeout")
-    add(tmp_path, 13, 12, ["chronic", "x"], exe="/usr/bin/chronic")
-    chain = process_chain(13, proc=str(tmp_path))
-    notes = dict((p.pid, r) for p, r in annotate(chain, [Pattern("chronic")]))
-    assert notes[13] == "wrapper" and notes[12] == "wrapper"
-    assert notes[11] == "subshell of the next process" and notes[10] is None
-    assert [p.pid for p in requester_chain(chain, [Pattern("chronic")])] == [
-        10
-    ]
 
 
 def test_tty_name():

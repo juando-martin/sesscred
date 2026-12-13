@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
-"""The General page of the editor, without a toolkit (DESIGN §8.11).
+"""The settings pages of the editor, without a toolkit (DESIGN §8.11).
 
-Every setting that is not a credential block or a requester: the
-top-level keys, ``[defaults]``, ``[prompt]``, ``[session]`` and each
-store's ``[store.NAME]``. The forms are made from the settings' own
+Every setting that is not a credential block: ``[defaults]``,
+``[prompt]``, ``[session]``, ``[look]`` and each store's
+``[store.NAME]``. The forms are made from the settings' own
 schemas (:class:`sesscred.schema.Setting`), so a new setting, or one of a
 store plug-in, appears by itself. Nothing here reads a password.
 """
@@ -13,8 +13,8 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 
-from ..config import POLICY, PROMPT, SESSION, TOP_SETTINGS
-from ..define import Refused
+from ..config import LOOK, POLICY, PROMPT, SESSION
+from .files import Refused
 from ..values import format_duration
 from .credentials import OLD_NAMES, Change, _names, policy_value
 from .labels import SECTIONS
@@ -99,7 +99,7 @@ def value_of(setting, text, old=None):
         configuration's check to refuse, with its own words.
 
     Raises:
-        sesscred.define.Refused: A text meant as TOML is not valid TOML.
+        sesscred.editor.files.Refused: A text meant as TOML is not valid TOML.
     """
     if old is not None and text_of(setting, old) == text:
         return old
@@ -129,8 +129,6 @@ def value_of(setting, text, old=None):
 def default_text(setting):
     """What applies when a setting is not set, as text."""
     value = setting.default
-    if setting is TOP_SETTINGS["requester_dir"]:
-        return "requesters.d beside the default file"
     if value is None:
         return "nothing"
     if isinstance(value, tuple):
@@ -155,8 +153,6 @@ def default_text(setting):
 
 def default_words(setting):
     """The default in words for a hint beside a form control."""
-    if setting is TOP_SETTINGS["requester_dir"]:
-        return default_text(setting)
     value = setting.default
     if kind(setting) == "cache":
         if value is True:
@@ -179,10 +175,10 @@ def sections(cfg, data, added=()):
         added: (name, type) of stores being added.
     """
     out = [
-        Section(SECTIONS[()][0], (), TOP_SETTINGS),
         Section(SECTIONS[("defaults",)][0], ("defaults",), POLICY),
         Section(SECTIONS[("prompt",)][0], ("prompt",), PROMPT),
         Section(SECTIONS[("session",)][0], ("session",), SESSION),
+        Section(SECTIONS[("look",)][0], ("look",), LOOK),
     ]
     stores = list(cfg.store_instances())
     seen = {name for name, _, _ in stores}
@@ -274,7 +270,7 @@ class GeneralDraft:
         """Add a store's table to the form.
 
         Raises:
-            sesscred.define.Refused: The name is not valid, or taken.
+            sesscred.editor.files.Refused: The name is not valid, or taken.
         """
         from ..config import _name
 
@@ -353,7 +349,7 @@ class GeneralDraft:
         removed counts if it sets one.
 
         Raises:
-            sesscred.define.Refused: As :meth:`change`.
+            sesscred.editor.files.Refused: As :meth:`change`.
         """
         out = []
         for what, where, key, value, about in self._ops():
@@ -374,7 +370,7 @@ class GeneralDraft:
         """The :class:`~sesscred.editor.credentials.Change` that writes it.
 
         Raises:
-            sesscred.define.Refused: It cannot be made.
+            sesscred.editor.files.Refused: It cannot be made.
         """
         return Change(self.model, self.apply)
 

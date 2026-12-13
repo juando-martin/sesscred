@@ -5,34 +5,17 @@
 POLICY = {
     "stores": "Look it up in",
     "cache": "Keep it for",
-    "otherwise": "When no requester decides",
-    "trusted": "Always allow these requesters",
-    "blocked": "Never allow these requesters",
     "input": "Let me type it",
     "allow_session": "Offer Allow for this session",
     "save": "Save typed credentials in",
 }
 
-REQUESTER = {
-    "chain": "Processes",
-    "label": "Shown as",
-    "priority": "Priority",
-    "deny": "Refuse these domains",
-    "ask": "Ask for these domains",
-    "allow": "Allow these domains",
-    "final": "Deny cannot be overridden",
-    "show": "Show with the name",
-    "text": "Dialog text",
-}
-
 GENERAL = {
-    "wrappers": "Programs to inspect through",
-    "scope_limits": "Stop inspecting at",
-    "requester_dir": "Requester files directory",
     "ui": "Dialog programs",
     "timeout": "Dialog timeout (seconds)",
     "details": "Show all request details",
     "remember_requests": "Remember requests",
+    "keep_requests": "Keep recorded requests",
     "backend": "Cache backend",
     "name": "Cache name",
     "font": "Font",
@@ -54,10 +37,6 @@ STORE = {
 FIELDS = {"domain": "Domains", "user": "User"}
 
 SECTIONS = {
-    (): (
-        "Programs and files",
-        "Where sesscred may look and keep definitions.",
-    ),
     ("defaults",): (
         "Defaults for every credential",
         "These settings apply when no credential block sets its own value.",
@@ -72,7 +51,7 @@ SECTIONS = {
     ),
     ("look",): (
         "Look",
-        "Appearance shared by Tk dialogs and the configuration editor.",
+        "The font of the configuration editor.",
     ),
 }
 
@@ -89,8 +68,6 @@ def setting(key, where=""):
         where.startswith("Defaults") or where.startswith("Block")
     ):
         return POLICY[key]
-    if where.startswith("Requester"):
-        return REQUESTER.get(key, key)
     if where.startswith("Store"):
         return STORE.get(key, key.replace("_", " ").capitalize())
     return GENERAL.get(key, FIELDS.get(key, key))

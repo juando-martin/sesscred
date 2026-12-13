@@ -237,37 +237,34 @@ def build_parser():
     p = sub.add_parser(
         "requester", parents=[common],
         help="show how sesscred sees the calling processes",
-        description="Show the processes that ran this command, which "
-        "ones are looked through, and which [requester.NAME] definitions "
-        "match. 'recent' lists the recorded requests: those saved in a "
-        "dialog or with 'mark', and with remember_requests = \"all\" the "
-        "last ones that showed a dialog. 'define' makes a definition from "
-        "one and adds it to the configuration, after showing the change; "
-        "'mark', run in a script, saves that script as a request; 'edit' "
-        "defines and changes requesters in a window; 'clear' "
-        "erases all the records.",
+        description="Show the processes that ran this command, what "
+        "each was taken for, and where the request started. 'recent' "
+        "lists the recorded requests: those saved in a dialog or with "
+        "'mark', and unless remember_requests = \"saved\" the last ones "
+        "that showed a dialog; 'mark', run in a script, saves that script as "
+        "a request; 'edit' opens the editor; 'clear' erases all the "
+        "records.",
     )  # fmt: skip
     rsub = p.add_subparsers(dest="action", metavar="ACTION",
                             parser_class=_Parser)  # fmt: skip
     p.set_defaults(action="show", domain=None, user=None)
     r = rsub.add_parser(
         "show", parents=[common],
-        help="the calling processes (default); with DOMAIN, also their "
-        "permission for it",
+        help="the calling processes (default); with DOMAIN, also the "
+        "rule that decides",
         description="Show the processes that ran this command and, with "
-        "DOMAIN, their permission for it.",
+        "DOMAIN, the rules tried and the one that decides.",
     )  # fmt: skip
     _domain_user(r, domain_required=False)
     r = rsub.add_parser(
         "mark", parents=[common],
-        help="save the script that runs this as a request, for define",
+        help="save the script that runs this as a request",
         description="Run in a script: save the processes that ran this "
-        "command as a request, for 'sesscred requester define'.",
+        "command as a request, to make a rule from it.",
     )  # fmt: skip
     _domain_user(r, domain_required=False)
     for action, text in (
         ("recent", "list the recorded requests, the saved ones with *"),
-        ("define", "make a requester definition from a recorded request"),
         ("edit", "the same as 'sesscred edit'"),
         ("clear", "erase the recorded requests"),
     ):
@@ -277,6 +274,41 @@ def build_parser():
             help=text,
             description=text[0].upper() + text[1:] + ".",
         )
+
+    p = sub.add_parser(
+        "rule", parents=[common], help="explain or approve rules",
+        description="Rules say who gets which credential (rules.toml "
+        "and rules.d beside the configuration file). 'explain' walks "
+        "them for a request from here; 'approve' shows a package file "
+        "of rules.d and approves it; 'example' prints a commented "
+        "rules file.",
+    )  # fmt: skip
+    rsub = p.add_subparsers(dest="action", metavar="ACTION",
+                            parser_class=_Parser)  # fmt: skip
+    rsub.required = True
+    r = rsub.add_parser(
+        "explain", parents=[common],
+        help="which rule decides a request made from here",
+        description="Walk the rules for DOMAIN as if this terminal "
+        "asked: each rule tried, why it does not fit, and the one that "
+        "decides.",
+    )  # fmt: skip
+    _domain_user(r)
+    r = rsub.add_parser(
+        "approve", parents=[common],
+        help="approve a package file of rules.d",
+        description="Show the programs and rules of a file of rules.d, "
+        "then approve it: until then its allow rules ask.",
+    )  # fmt: skip
+    r.add_argument(
+        "file", metavar="FILE", help="its name, e.g. 50-backup.toml"
+    )
+    r.add_argument("-y", "--yes", action="store_true",
+                   help="approve without asking")  # fmt: skip
+    rsub.add_parser(
+        "example", parents=[common], help="print a commented rules file",
+        description="Print a commented example of rules.toml.",
+    )  # fmt: skip
 
     p = sub.add_parser(
         "config", parents=[common], help="check or explain the configuration",
@@ -309,12 +341,11 @@ def build_parser():
 
     sub.add_parser(
         "edit", parents=[common],
-        help="change the configuration in a window",
-        description="Change the configuration in a window: requesters "
-        "(also defined from recorded requests), credential blocks and "
-        "every other setting; and forget cached credentials (-n NAME: "
-        "those of another cache). Every change is shown, and asked, "
-        "before it is written.",
+        help="change the rules and the configuration in a window",
+        description="Change the rules, the passwords' settings, stores, "
+        "dialogs and the cache's settings in a window (GTK3), see recent "
+        "requests, and forget cached passwords (-n NAME: those of another "
+        "cache). Every change is shown, and asked, before it is written.",
     )  # fmt: skip
 
     p = sub.add_parser(
@@ -535,8 +566,7 @@ def _mark(args):
     """``requester mark``: save the calling processes as a request."""
     from . import recent
     from .config import load
-    from .process import process_chain, requester_chain
-    from .requester import Requester, matching
+    from .engine import current_requester
     from .values import check_domain, check_user
 
     domain = "" if args.domain is None else check_domain(args.domain)
@@ -544,18 +574,15 @@ def _mark(args):
     cfg = load(getattr(args, "config", None))
     if cfg.remember_requests == "none":
         raise UsageError('remember_requests is "none" in [prompt]')
-    raw = tuple(process_chain(os.getppid()))
-    chain = tuple(requester_chain(raw, cfg.wrappers))
-    requester = Requester(
-        chain, tuple(matching(cfg.definitions, chain)), raw, cfg.scope_limits
-    )
+    requester = current_requester(cfg, os.getppid())
     try:
         recent.save(
             domain,
             user,
             requester,
-            unsaved=cfg.remember_requests == "all",
+            unsaved=cfg.remember_requests != "saved",
             answer=recent.MARKED,
+            keep=cfg.keep_requests,
         )
     except SessionError as e:
         raise SessionError(f"not saved: {e}") from None
@@ -567,35 +594,114 @@ def _mark(args):
 
 
 def _edit(args):
-    """``edit`` and ``requester edit``: the graphical editor."""
-    hint = "; 'sesscred requester define' works in a terminal"
-    try:
-        import tkinter
+    """``edit`` and ``requester edit``: the graphical editor (GTK3)."""
+    name = getattr(args, "name", None)
+    if name is not None:
+        from .config import check_cache_name
 
-        from .editor import view
-    except ImportError:
+        check_cache_name(name)
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        from .editor import gtk_view
+    except (ImportError, ValueError):
         raise SessionError(
-            "the editor needs tkinter (Debian: python3-tk)" + hint
+            "the editor needs PyGObject and GTK3 (Debian: python3-gi, "
+            "gir1.2-gtk-3.0)"
         ) from None
     try:
-        name = getattr(args, "name", None)
-        if name is not None:
-            from .config import check_cache_name
-
-            check_cache_name(name)
-        view.run(getattr(args, "config", None), name)
-    except tkinter.TclError as e:
-        raise SessionError(f"cannot show the editor: {e}{hint}") from None
+        gtk_view.run(getattr(args, "config", None), name)
+    except RuntimeError as e:
+        raise SessionError(f"cannot show the editor: {e}") from None
     return EXIT_OK
 
 
-def cmd_requester(args):
-    """``requester``: show the process chain, what is looked through,
-    and the matching requester definitions; ``recent``, ``define``,
-    ``mark``, ``edit`` and ``clear`` work on the recorded requests."""
-    if args.action == "clear":
-        from . import recent
+def _show_facts(requester):
+    """Print what was made of the calling processes."""
+    from .recognize import ORIGIN, TOOL
+    from .requester import describe_process
+    from .values import display
 
+    f = requester.facts
+    print("Processes, nearest first (from the one that ran sesscred):")
+    steps = {id(s.process) for s in f.steps}
+    for p, r, inside in f.annotated:
+        if not inside and r.role != ORIGIN:
+            continue
+        text = describe_process(p)
+        if r.role == TOOL and f.tool_step and p is f.tool_step.process:
+            what = f"the tool {display(f.tool, 30)}"
+        elif id(p) in steps:
+            name = display(r.name, 200)
+            what = "a program" if r.name == (p.exe or "") else f"runs {name}"
+            if r.by:
+                what += f" (as {display(r.by, 60)} says)"
+            if not r.verified:
+                what += ", name not verified"
+        elif r.role == ORIGIN:
+            what = f"where it started: {r.origin}"
+        elif r.role == "looked through":
+            what = "looked through: nothing to run, or inline code"
+        else:
+            what = f"looked through: a {r.role}"
+        print(f"  {text}\n      {what}")
+        if r.role == ORIGIN:
+            break
+    print(f"Started from: {f.origin}")
+    if requester.changed:
+        print("Note: a process changed while being read: an allow would ask")
+    tty = requester.tty
+    print(f"Terminal: {tty or '(none)'}")
+    print(f"In words: {requester.words or '(nothing known)'}")
+
+
+def _walk(cfg, request):
+    """Print the walk of the rules for a request; return the ruling."""
+    from .rules import MAYBE, decide, describe_rule
+    from .values import display
+
+    rs = cfg.rules
+    ruling = decide(rs.rules, rs.programs, request, rs.otherwise)
+    for rule, fit in ruling.walk:
+        mark = "?" if fit.result == MAYBE else "-"
+        why = display(fit.reason, 100)
+        print(f"  {mark} {describe_rule(rule, rs.programs)}\n      {why}")
+    if ruling.rule is not None:
+        print(f"  > {describe_rule(ruling.rule, rs.programs)}")
+    else:
+        print(f"  > otherwise: {rs.otherwise}")
+    print(f"Permission: {ruling.decision.value} ({ruling.explain()})")
+    if len(ruling.possible) > 1:
+        words = sorted(d.value for d in ruling.possible)
+        print("  for an unknown user; decided again when it is known, "
+              f"possibly: {', '.join(words)}")  # fmt: skip
+    return ruling
+
+
+def _with_rulings(cfg, seen, lines):
+    """Each line of a recorded request, with what the rules would decide
+    for it now (a simulation from the record: DESIGN §7b.9)."""
+    from .rules import Request, decide
+
+    rs = cfg.rules
+    out = []
+    for s, line in zip(seen, lines):
+        ruling = decide(rs.rules, rs.programs,
+                        Request(s.facts(), s.domain, s.user or None),
+                        rs.otherwise)  # fmt: skip
+        where = ruling.rule.where() if ruling.rule else "otherwise"
+        out.append(f"{line}\n      now: {ruling.decision.value} ({where})")
+    return out
+
+
+def cmd_requester(args):
+    """``requester``: show what was made of the calling processes and,
+    with a domain, the rule that decides; ``recent``, ``mark``, ``edit``
+    and ``clear`` work on the recorded requests."""
+    from . import recent
+
+    if args.action == "clear":
         try:
             erased = recent.clear()
         except OSError as e:
@@ -606,84 +712,99 @@ def cmd_requester(args):
               else "No recorded requests.")  # fmt: skip
         return EXIT_OK
     if args.action == "recent":
-        from . import define, recent
         from .config import load
 
         cfg = load(getattr(args, "config", None))
-        recent.purge(mode=cfg.remember_requests)
-        seen = recent.load()
+        recent.purge(mode=cfg.remember_requests, keep=cfg.keep_requests)
+        seen = recent.load(keep=cfg.keep_requests)
         if not seen:
-            print(define.no_requests(cfg))
+            print(recent.no_requests(cfg))
             return EXIT_OK
-        print("\n".join(define.lines(seen)))
+        print("\n".join(_with_rulings(cfg, seen, recent.lines(seen))))
         return EXIT_OK
     if args.action == "mark":
         return _mark(args)
     if args.action == "edit":
         return _edit(args)
-    if args.action == "define":
-        from . import define
-
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            raise UsageError("requester define needs a terminal")
-        try:
-            changed = define.run(getattr(args, "config", None))
-        except EOFError:
-            sys.stderr.write("\n")
-            changed = False
-        return EXIT_OK if changed else EXIT_NONE
     from .config import load
-    from .process import annotate, controlling_tty, process_chain
-    from .requester import describe_process, matching, request_scope
-    from .values import display
+    from .engine import current_requester
+    from .rules import Request
+    from .values import check_domain, check_user
 
     cfg = load(getattr(args, "config", None))
-    raw = process_chain(os.getppid())
-    notes = annotate(raw, cfg.wrappers)
-    chain = [p for p, reason in notes if reason is None]
-    print("Processes, nearest first (from the one that ran sesscred):")
-    inside = len(request_scope(raw, cfg.scope_limits))
-    for i, (p, reason) in enumerate(notes):
-        if i == inside:
-            print("  ---- outside the scope of the request from here:")
-        mark = "  " if reason is None else "- "
-        text = describe_process(p)
-        if p.kind == "script":
-            text += "  [script]"
-        if not p.verified:
-            text += "  [unverified]"
-        if reason:
-            text += f"  -- skipped: {reason}"
-        print(f"  {mark}{text}")
-    tty = controlling_tty(raw)
-    print(f"Terminal: {tty or '(none)'}")
-    matched = matching(cfg.definitions, chain)
-    if matched:
-        print("Matching requester definitions:")
-        for d in matched:
-            label = f" ({d.label})" if d.label else ""
-            file = cfg.requester_files.get(d.name)
-            file = f"  [{display(file.name, 100)}]" if file else ""
-            print(f"  {d.name}{label}{file}")
-    elif cfg.requesters:
-        print("No requester definition matches.")
-    else:
-        print("No requester definitions in the configuration.")
+    requester = current_requester(cfg, os.getppid())
+    _show_facts(requester)
     if args.domain is not None:
-        from .policy import decide
-        from .values import check_domain, check_user
-
         domain = check_domain(args.domain)
         res = cfg.resolve(domain, check_user(args.user))
-        ruling = decide(res.policy, matched, domain, res.user)
-        print(f"Permission: {ruling.decision.value} ({ruling.explain()})")
-        if ruling.overridden:
-            names = ", ".join(d.name for d in ruling.overridden)
-            print(f"  it overrides: {names}")
-        if len(ruling.possible) > 1:
-            words = sorted(d.value for d in ruling.possible)
-            print("  for an unknown user; decided again when it is known, "
-                  f"possibly: {', '.join(words)}")  # fmt: skip
+        print("Rules, in order:")
+        _walk(cfg, Request(requester.facts, domain, res.user))
+    return EXIT_OK
+
+
+def cmd_rule(args):
+    """``rule explain|approve|example``."""
+    from .rules import EXAMPLE
+
+    if args.action == "example":
+        sys.stdout.write(EXAMPLE)
+        return EXIT_OK
+    from .config import load
+    from .values import check_domain, check_user, display
+
+    cfg = load(getattr(args, "config", None))
+    if args.action == "approve":
+        return _approve(cfg, args.file, args.yes)
+    from .engine import current_requester
+    from .rules import Request
+
+    requester = current_requester(cfg, os.getppid())
+    domain = check_domain(args.domain)
+    res = cfg.resolve(domain, check_user(args.user))
+    print(f"Request: {domain}"
+          + (f" as {display(res.user, 60)}" if res.user else "")
+          + f", by {requester.words or '(nothing known)'}")  # fmt: skip
+    print("Rules, in order (a simulation: this terminal is the requester):")
+    _walk(cfg, Request(requester.facts, domain, res.user))
+    return EXIT_OK
+
+
+def _approve(cfg, name, yes):
+    """``rule approve FILE``: show a package file, then approve it."""
+    from . import rulefiles
+    from .rules import describe_rule
+    from .values import display
+
+    rs = cfg.rules
+    if rs.path is None:
+        raise UsageError("no rules file in use")
+    wanted = os.path.basename(name or "")
+    found = [p for p in rs.packages if p.path.name == wanted]
+    if not found:
+        names = ", ".join(display(p.path.name, 80) for p in rs.packages)
+        raise UsageError(
+            f"no such file in {rs.directory}"
+            + (f"; there are: {names}" if names else "")
+        )
+    pkg = found[0]
+    print(f"{display(str(pkg.path), 300)} (SHA-256 {pkg.digest}):")
+    for prog in pkg.programs.values():
+        label = f" ({display(prog.label, 60)})" if prog.label else ""
+        print(f"  program {display(prog.name, 64)}: {prog.describe()}{label}")
+    for rule in pkg.rules:
+        print("  " + describe_rule(rule, rs.programs))
+    if pkg.approved:
+        print("Already approved.")
+        return EXIT_OK
+    if not yes:
+        if not sys.stdin.isatty():
+            raise UsageError("approve needs a terminal, or --yes")
+        answer = input("Approve these rules? [y/N] ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("Not approved.")
+            return EXIT_NONE
+    rulefiles.approve(rs.path.parent, pkg.path.name, pkg.digest, rs.digest)
+    print("Approved.")
     return EXIT_OK
 
 
@@ -696,8 +817,7 @@ def cmd_config(args):
     from .config import (
         EXAMPLE,
         config_path,
-        describe_catch_all,
-        describe_requester_files,
+        describe_rule_files,
         describe_stores,
         explain,
         load,
@@ -711,7 +831,7 @@ def cmd_config(args):
         state = ""
         if not path.exists():
             from .errors import ConfigError
-            from .reqfiles import DIRECTORY, broken_link
+            from .rulefiles import RULES_FILE, broken_link
 
             link = None if explicit else broken_link(path)
             if link is not None:
@@ -719,10 +839,10 @@ def cmd_config(args):
             state = "  (does not exist: defaults apply)"
             if explicit:
                 state = "  (does not exist)"
-            elif os.path.lexists(path.parent / DIRECTORY):
+            elif os.path.lexists(path.parent / RULES_FILE):
                 state = (
                     "  (does not exist: defaults and "
-                    f"{path.parent / DIRECTORY} apply)"
+                    f"{path.parent / RULES_FILE} apply)"
                 )
         print(f"{path}{state}")
         return EXIT_OK
@@ -732,15 +852,11 @@ def cmd_config(args):
         cfg = load(target)
         if cfg.path is None:
             print(f"No file at {path}: built-in defaults apply.")
-            for line in describe_requester_files(cfg):
+            for line in describe_rule_files(cfg):
                 print(line)
             return EXIT_OK
         print(f"{path}: OK")
-        for line in (
-            describe_stores(cfg)
-            + describe_requester_files(cfg)
-            + describe_catch_all(cfg)
-        ):
+        for line in describe_stores(cfg) + describe_rule_files(cfg):
             print(line)
         return EXIT_OK
     cfg = load(getattr(args, "config", None))
@@ -773,6 +889,7 @@ COMMANDS = {
     "run": cmd_run,
     "askpass": cmd_askpass,
     "requester": cmd_requester,
+    "rule": cmd_rule,
     "config": cmd_config,
     "edit": _edit,
     "completion": cmd_completion,

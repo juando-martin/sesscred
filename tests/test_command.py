@@ -8,14 +8,13 @@ import stat
 import sys
 
 import pytest
-from helpers import no_confirm
+from helpers import allowing, requester
 
 from sesscred.cache.memory import MemoryCache
 from sesscred.config import describe_stores, parse
 from sesscred.engine import Asker, Engine
 from sesscred.errors import ConfigError, StoreUnavailable
 from sesscred.prompt import Answer, Prompter
-from sesscred.requester import Requester
 from sesscred.stores import Conflict, StoreContext, capabilities
 from sesscred.stores.command import CommandStore, expand
 
@@ -306,9 +305,9 @@ def test_engine_reads_saves_and_updates(fake_pass, monkeypatch):
     me = os.getpid()
 
     def engine(*typed):
-        return Engine(parse(no_confirm(text)), cache=cache,
+        return Engine(allowing(text), cache=cache,
                       prompter=Typist(*typed),
-                      requester=Requester((), ()),
+                      requester=requester(),
                       asker=Asker(me, 0))  # fmt: skip
 
     # Not in pass: typed, then saved (form: "now").

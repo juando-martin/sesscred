@@ -11,7 +11,7 @@ import tomllib
 
 import pytest
 
-from sesscred.define import Changed, Refused
+from sesscred.editor.files import Changed, Refused
 from sesscred.editor import mainfile
 from sesscred.editor.mainfile import MainFile, same, scan, sections
 

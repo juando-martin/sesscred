@@ -26,7 +26,7 @@ TABLES = {
     "look": "Look",
 }
 #: The tables holding named ones, and what each one is called.
-NAMED = {"requester": "Requester", "store": "Store"}
+NAMED = {"recognize": "Recognize", "store": "Store"}
 #: The array of credential blocks.
 BLOCKS = "credential"
 
@@ -172,7 +172,7 @@ def _table(where, before, after):
 
 
 def _named(kind, before, after):
-    """Lines for the named tables of a kind (requesters, stores)."""
+    """Lines for the named tables of a kind (recognize, stores)."""
     out = []
     for name in dict.fromkeys([*before, *after]):
         where = f'{kind} "{display(name, 60)}"'
