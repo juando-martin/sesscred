@@ -3,11 +3,18 @@
 
 import time
 
+import pytest
+
 from helpers import allowing, requester, step
 
 from sesscred import recent
 
 NAS = requester(step("/home/alice/bin/nas.sh", "--mount"))
+
+
+@pytest.fixture(autouse=True)
+def session_records(tmpfs):
+    """Records of the session need a runtime directory in memory."""
 
 
 def test_disk_records_are_kept_apart(isolated_env):

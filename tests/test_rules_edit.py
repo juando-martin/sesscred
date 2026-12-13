@@ -144,7 +144,7 @@ def test_save_and_a_change_meanwhile(editor):
     assert 'otherwise = "allow"' in editor.path.read_text()
 
 
-def test_requests_and_rules_made_from_them(editor):
+def test_requests_and_rules_made_from_them(editor, tmpfs):
     recent.record("myhost[sudo]", "alice", requester(
         step("/home/alice/bin/backup.sh"), tool="sudo", command=("ls",)),
         "refused")  # fmt: skip

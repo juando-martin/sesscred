@@ -3,7 +3,6 @@
 """Arguments matched one by one (DESIGN §8.4)."""
 
 import json
-import tempfile
 
 import pytest
 from fakeproc import add
@@ -33,13 +32,6 @@ def process(tmp_path, *argv, pid=[10]):
 
 def fits(program, p):
     return program.fits(facts((p,)).steps[0]) is not None
-
-
-@pytest.fixture
-def tmpfs(monkeypatch):
-    with tempfile.TemporaryDirectory(dir="/dev/shm") as d:
-        monkeypatch.setenv("XDG_RUNTIME_DIR", d)
-        yield
 
 
 @pytest.mark.parametrize(

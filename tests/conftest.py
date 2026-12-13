@@ -2,6 +2,7 @@
 # Copyright (C) 2026 Juan D. Martin
 import os
 import stat
+import tempfile
 from pathlib import Path
 
 import linux_keyctl as K
@@ -27,6 +28,16 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.delenv("DISPLAY", raising=False)
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     return tmp_path
+
+
+@pytest.fixture
+def tmpfs(isolated_env, monkeypatch):
+    """A runtime directory on a tmpfs (/dev/shm), where requests are
+    recorded in the session: the test's own directory may be on disk,
+    as on CI runners."""
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as d:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", d)
+        yield d
 
 
 @pytest.fixture
