@@ -414,8 +414,9 @@ def convert(old):
         }  # fmt: skip
     if old["files"]:
         notes.append(
-            "The requesters of " + ", ".join(old["files"]) + " are in "
-            "rules.toml: rules.d is for packages, and their order counts."
+            "The requesters of " + ", ".join(old["files"]) + " were "
+            "converted with the others, into rules.toml, not rules.d: "
+            "rules.d is for packages, and the order of rules counts."
         )
     return data, recognize, notes
 
@@ -659,7 +660,7 @@ def simplify(data, old, recognize):
     go with them.
 
     Returns:
-        tuple: (the data, how many rules were left out).
+        tuple: (the data, the rules left out, in their order).
     """
     table = Table(
         parse(recognize_text(recognize)).recognize if recognize else ()
@@ -667,12 +668,12 @@ def simplify(data, old, recognize):
     raws, pairs = samples(old)
     want = _decisions(data, raws, pairs, table)
     rules = list(data.get("rule", []))
-    removed = 0
+    removed = []
     for k in reversed(range(len(rules))):
         trial = {**data, "rule": rules[:k] + rules[k + 1 :]}
         if _decisions(trial, raws, pairs, table) == want:
+            removed.insert(0, rules[k])
             rules = trial["rule"]
-            removed += 1
     data = {**data, "rule": rules}
     named = {r.get("program") for r in rules}
     for r in rules:
@@ -685,6 +686,20 @@ def simplify(data, old, recognize):
     else:
         data.pop("program", None)
     return data, removed
+
+
+def left_out(rule):
+    """A rule left out, in words: where it came from and what it said."""
+    where = rule.get("note", "").removeprefix("converted: ") or "a rule"
+    who = rule.get("program") or "any program"
+    under = rule.get("under")
+    if under:
+        under = under.get("program") if isinstance(under, dict) else under
+        who += f" run by {under}"
+    domain = rule.get("domain", "any password")
+    if isinstance(domain, list):
+        domain = ", ".join(domain)
+    return f"{where}: {rule['action']} {who} for {domain}"
 
 
 def check_recorded(src, config, rules_text):
@@ -758,8 +773,9 @@ def main(argv=None):
         data, removed = simplify(data, old, recognize)
         if removed:
             notes.append(
-                f"{removed} rules were left out: without them, every "
-                "request tried is decided as with them"
+                f"{len(removed)} rules were left out: without them, every "
+                "request tried is decided as with them:\n"
+                + "\n".join(f"  - {left_out(r)}" for r in removed)
             )
         rules_text = rulefiles.dump(data)
         rulefiles.from_text(rules_text)  # valid, or this is a bug

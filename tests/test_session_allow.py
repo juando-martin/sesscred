@@ -73,7 +73,8 @@ def test_scope_without_a_terminal_stops_at_the_session_manager():
         proc(47, "/usr/lib/systemd/systemd", tty=0,
              argv=("systemd", "--user")),
     ]  # fmt: skip
-    assert inside(raw) == ["/usr/bin/backup-tool", "/usr/bin/xfce4-panel"]
+    # The panel is the desktop too: what it starts is not its program.
+    assert inside(raw) == ["/usr/bin/backup-tool"]
     assert facts(tuple(raw)).origin == "desktop"
     service = [proc(60, "/usr/bin/sync-job", tty=0),
                proc(59, "/usr/lib/systemd/systemd", tty=0,

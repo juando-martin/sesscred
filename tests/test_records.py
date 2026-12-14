@@ -134,3 +134,28 @@ def test_which_requests_are_recorded():
     text = '[prompt]\nkeep_requests = "disk"\n'
     _engine(text, ASK, YES).get("nas", "alice")
     assert recent.load() == [] and len(recent.load(keep="disk")) == 1
+
+
+def test_an_old_record_past_the_desktop_is_cut_there():
+    """Recorded before Cinnamon was known as the desktop: the chain goes
+    on past its shell, and the outermost program would be the desktop."""
+    item = {
+        "time": time.time(), "domain": "tdy", "user": "alice",
+        "words": "the script ~/bin/mkey", "answer": "allowed",
+        "origin": "unknown", "tool": None, "processes": [
+            {"path": "/home/alice/bin/mkey", "args": "", "verified": True,
+             "script": True, "arg_list": []},
+            {"path": "/usr/bin/cinnamon", "args": "--replace",
+             "verified": True, "script": False, "arg_list": ["--replace"]},
+            {"path": "cinnamon-launcher", "args": "", "verified": True,
+             "script": False, "arg_list": []},
+        ],
+    }  # fmt: skip
+    f = recent._decode(item).facts()
+    assert [s.name for s in f.steps] == ["/home/alice/bin/mkey"]
+    assert f.origin == "desktop"
+    from sesscred.always import narrowest
+
+    rule, new = narrowest(f, "tdy", "alice", {})
+    assert new == ("mkey", {"path": "/home/alice/bin/mkey"})
+    assert rule["program"] == "mkey" and rule["from"] == "desktop"

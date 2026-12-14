@@ -59,8 +59,10 @@ TOOLS = ("sudo", "su", "doas", "pkexec", "ssh", "git")
 #: Where tools that can be read must be (a script of the user's called
 #: ``sudo`` is not one).
 TOOL_DIRS = ("/usr/", "/bin/", "/sbin/")
-#: Session and window managers, the desktop. Full paths, so a script of
-#: the user's called ``backup-session`` is not one.
+#: Session and window managers, desktop shells and panels, which are
+#: the desktop where requests start (a menu entry, a keyboard shortcut).
+#: Full paths, so a script of the user's called ``backup-session`` is
+#: not one.
 DESKTOPS = tuple(
     f"/usr/*{name}"
     for name in (
@@ -69,7 +71,8 @@ DESKTOPS = tuple(
         "/kwin_wayland", "/mutter", "/marco", "/metacity", "/xfwm4",
         "/openbox", "/fluxbox", "/icewm", "/i3", "/sway", "/Hyprland",
         "/awesome", "/bspwm", "/dwm", "/labwc", "/wayfire", "/river",
-        "/weston",
+        "/weston", "/cinnamon", "/muffin", "/budgie-wm", "/gala",
+        "/mate-panel", "/xfce4-panel", "/lxpanel", "/lxqt-panel",
     )
 )  # fmt: skip
 #: Built-in origins other than the desktop, full paths again.

@@ -94,6 +94,10 @@ def test_a_configuration_that_converts_exactly(convert, tmp_path):
     # backup's own allows are left out: "low" allows anything through
     # sudo after them, and backup runs sudo.
     assert "8 rules were left out" in report
+    # ...each named by where it came from, what it said, and for what.
+    left = [line for line in report.splitlines() if line.startswith("  - ")]
+    assert len(left) == 8, report
+    assert "  - trusted in [defaults]: allow backup for any password" in left
     assert set(rules["program"]) == {"evil", "mount"}
     assert [(r.get("program"), r["action"]) for r in rules["rule"]] == [
         ("evil", "deny"), (None, "allow"), (None, "ask"),

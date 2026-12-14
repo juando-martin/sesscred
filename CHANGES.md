@@ -1,5 +1,19 @@
 # Changes
 
+## 0.11.1
+
+- `tools/convert-rules.py`: the report lists each rule it leaves out
+  (where it came from in 0.10, and what it said), and no longer says
+  that requesters of `requesters.d` are in `rules.toml` when their rules
+  were among those left out.
+- The desktop's shell and panels end a chain, as session and window
+  managers did: Cinnamon (`cinnamon`, `muffin`), Budgie, Pantheon
+  (`gala`), and the MATE, Xfce, LXDE and LXQt panels. A request from a
+  Cinnamon keyboard shortcut was taken for one by `cinnamon`, so
+  *Always…* proposed a rule for the whole desktop (or, for a request
+  recorded by 0.10, refused: "cinnamon-launcher is not a full path").
+  Recorded requests are cut at the desktop too.
+
 ## 0.11.0
 
 - New permissions: rules. Who gets which credential is now in

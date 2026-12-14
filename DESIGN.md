@@ -801,7 +801,8 @@ An entry has a `path` pattern and a role:
 - `wrapper`: looked through (`env nice ionice nohup setsid stdbuf timeout
   time flock xargs chrt taskset`).
 - `tool`: as above.
-- `origin`: where requests start (session and window managers, cron,
+- `origin`: where requests start (session and window managers, desktop
+  shells and panels such as `cinnamon` or `xfce4-panel`, cron,
   `systemd --user`, sshd); the chain is cut there.
 
 An `argv[0]` name counts for a tool, wrapper or origin only when the
@@ -941,7 +942,11 @@ clear` (in both places). When the saved ones are full, saving is refused
 rather than dropping the oldest; the same request (credential and
 processes) replaces the earlier one, also when saved, and stays saved,
 and marked (below), if it was. A chain with a text over 1000 characters
-is not recorded: cut, it would give a wrong rule.
+is not recorded: cut, it would give a wrong rule. A record is walked as recorded,
+but its chain is cut at the first verified process a built-in entry now
+takes for an origin: one recorded before that entry existed (or by 0.10)
+may go past the desktop, whose shell would otherwise be its outermost
+program.
 
 **Save request**, in a confirmation's More… (§7.2), records the request
 and shows the dialog again without the button, saying so or why it could

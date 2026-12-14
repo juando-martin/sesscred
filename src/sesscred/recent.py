@@ -111,10 +111,18 @@ class Seen:
 
     def facts(self):
         """The :class:`~sesscred.recognize.Facts` as recorded, to walk
-        the rules again (a simulation: DESIGN §7b.9)."""
-        from .process import Process
-        from .recognize import RUNS, TOOL, Facts, Recognized, Step
+        the rules again (a simulation: DESIGN §7b.9).
 
+        The chain is cut at the first verified process that sesscred now
+        knows is where requests start (a built-in origin entry): one
+        recorded by an older version, or before that entry existed, may
+        go past it (``/usr/bin/cinnamon``), and its outermost program
+        would be the desktop."""
+        from .process import Process
+        from .recognize import BUILTIN, ORIGIN, RUNS, TOOL, Facts
+        from .recognize import Recognized, Step
+
+        origin = self.origin
         steps = []
         for i, p in enumerate(self.processes):
             args = p.arg_list
@@ -130,12 +138,19 @@ class Seen:
                 cwd=None, tty_nr=0, path=p.path, args=p.args or "",
                 kind="script" if p.script else "program", arg_list=args,
             )  # fmt: skip
+            if p.verified and not (i == 0 and self.tool is not None):
+                entry = next((e for e in BUILTIN if e.role == ORIGIN
+                              and e.how(process) == "exe"), None)  # fmt: skip
+                if entry is not None:
+                    if origin == "unknown":
+                        origin = entry.origin
+                    break
             found = Recognized(role, p.path, args, p.verified)
             steps.append(Step(process, found))
         tool_step = None
         if self.tool is not None and steps:
             tool_step, steps = steps[0], steps[1:]
-        return Facts(self.tool, tool_step, tuple(steps), self.origin)
+        return Facts(self.tool, tool_step, tuple(steps), origin)
 
 
 def _on_tmpfs(path):

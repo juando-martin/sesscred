@@ -163,3 +163,26 @@ def test_recognizers(tmp_path):
 def test_check_entry(table, fragment):
     with pytest.raises(ValueError, match=fragment):
         check_entry("x", table)
+
+
+def test_started_from_the_cinnamon_desktop(tmp_path):
+    """A keyboard shortcut of Cinnamon: the shell is the desktop, not a
+    program, and its Python launcher (which rewrites its command line) is
+    above it."""
+    add(
+        tmp_path,
+        10,
+        1,
+        [
+            "/usr/lib/x86_64-linux-gnu/cinnamon-session-binary",
+            "--session",
+            "cinnamon",
+        ],
+        exe="/usr/lib/x86_64-linux-gnu/cinnamon-session-binary",
+    )
+    add(tmp_path, 11, 10, ["cinnamon-launcher"], exe="/usr/bin/python3.13")
+    add(tmp_path, 12, 11, ["cinnamon", "--replace"], exe="/usr/bin/cinnamon")
+    add(tmp_path, 13, 12, ["/bin/sh", "/home/u/bin/mkey"], exe="/usr/bin/dash")
+    f = facts(chain(tmp_path, 13))
+    assert [s.name for s in f.steps] == ["/home/u/bin/mkey"]
+    assert f.origin == "desktop"
