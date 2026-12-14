@@ -74,6 +74,9 @@ Requesters
 .. automodule:: sesscred.editor.credentials
    :members:
 
+.. automodule:: sesscred.editor.recognition
+   :members:
+
 Cache
 -----
 

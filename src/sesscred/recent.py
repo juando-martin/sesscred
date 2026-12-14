@@ -44,6 +44,8 @@ UNANSWERED = "not answered"
 MARKED = "marked"
 #: Most processes kept per record, and characters per text.
 MAX_PROCESSES, MAX_TEXT = 16, 1000
+#: Most processes of a record's whole chain (as many as are read).
+MAX_CHAIN = 32
 #: Most records kept on disk besides the saved ones (``keep_requests =
 #: "disk"``), and the seconds any of them is kept there.
 DISK_RECORDS, DISK_AGE = 200, 30 * 24 * 3600
@@ -108,20 +110,38 @@ class Seen:
     origin: str = "unknown"
     #: The tool, if one asked (the first of :attr:`processes`), or None.
     tool: Optional[str] = None
+    #: Every process read, nearest first, up to where the system begins
+    #: (:class:`~sesscred.process.Process` objects, as read): what
+    #: recognition starts from. Empty for a record of 0.11 or earlier,
+    #: or one whose texts were too long.
+    chain: tuple = ()
 
-    def facts(self):
+    def facts(self, table=None):
         """The :class:`~sesscred.recognize.Facts` as recorded, to walk
         the rules again (a simulation: DESIGN §7b.9).
 
-        The chain is cut at the first verified process that sesscred now
-        knows is where requests start (a built-in origin entry): one
-        recorded by an older version, or before that entry existed, may
-        go past it (``/usr/bin/cinnamon``), and its outermost program
-        would be the desktop."""
+        With its :attr:`chain` the processes are recognized again, with
+        ``table`` as live. Without (an older record), the programs as
+        recorded are used, cut at the first verified one that an origin
+        entry now matches by its executable: one recorded before that
+        entry existed may go past it (``/usr/bin/cinnamon``), and its
+        outermost program would be the desktop.
+
+        Args:
+            table: The :class:`~sesscred.recognize.Table` (the user's
+                entries, and the shipped ones in use); default: the
+                shipped ones.
+        """
         from .process import Process
         from .recognize import BUILTIN, ORIGIN, RUNS, TOOL, Facts
         from .recognize import Recognized, Step
 
+        if self.chain:
+            from .recognize import facts
+
+            return facts(self.chain, table)
+        entries = BUILTIN if table is None else table.entries + table.shipped
+        origins = [e for e in entries if e.role == ORIGIN]
         origin = self.origin
         steps = []
         for i, p in enumerate(self.processes):
@@ -139,8 +159,9 @@ class Seen:
                 kind="script" if p.script else "program", arg_list=args,
             )  # fmt: skip
             if p.verified and not (i == 0 and self.tool is not None):
-                entry = next((e for e in BUILTIN if e.role == ORIGIN
-                              and e.how(process) == "exe"), None)  # fmt: skip
+                entry = next(
+                    (e for e in origins if e.how(process) == "exe"), None
+                )
                 if entry is not None:
                     if origin == "unknown":
                         origin = entry.origin
@@ -236,7 +257,7 @@ def _decode(item):
             item.get("saved") is True, str(item.get("id", "")),
             item.get("marked") is True or item["answer"] == MARKED,
             str(item.get("origin", "unknown")),
-            _tool(item, processes),
+            _tool(item, processes), _decode_chain(item.get("chain")),
         )  # fmt: skip
     except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
         return None
@@ -298,7 +319,58 @@ def _encode(s):
         ],
         **({"saved": True, "id": s.id} if s.saved else {}),
         **({"marked": True} if s.marked else {}),
+        **({"chain": [_encode_process(p) for p in s.chain]}
+           if s.chain else {}),
     }  # fmt: skip
+
+
+def _encode_process(p):
+    """The JSON form of a process of a record's chain."""
+    return {
+        "exe": p.exe, "argv": list(p.argv), "comm": p.comm, "cwd": p.cwd,
+        "tty": p.tty_nr, "foreign": p.foreign, "cgroup": p.cgroup,
+        **({"inferred": p.inferred} if p.inferred else {}),
+    }  # fmt: skip
+
+
+def _decode_chain(items):
+    """A record's chain from its JSON form; empty if absent or
+    malformed (the record is still used, as an older one)."""
+    from .process import Process, identify
+
+    if not isinstance(items, list) or len(items) > MAX_CHAIN:
+        return ()
+
+    def text(v, none=True):
+        if v is None and none:
+            return None
+        if not isinstance(v, str):
+            raise TypeError(v)
+        return v
+
+    out = []
+    try:
+        for i, item in enumerate(items):
+            argv = item["argv"]
+            if not argv or not all(isinstance(a, str) for a in argv):
+                return ()
+            exe, cwd = text(item["exe"]), text(item["cwd"])
+            tty, foreign = item["tty"], item["foreign"]
+            if not isinstance(tty, int) or isinstance(tty, bool):
+                return ()
+            if foreign not in (True, False, None):
+                return ()
+            path, args, kind = identify(exe, tuple(argv), cwd)
+            out.append(Process(
+                pid=i + 2, ppid=i + 3, start=0, comm=text(item["comm"], False),
+                exe=exe, argv=tuple(argv), cwd=cwd, tty_nr=tty, path=path,
+                args=" ".join(args), kind=kind, arg_list=args,
+                foreign=foreign, cgroup=text(item.get("cgroup")),
+                inferred=text(item.get("inferred")),
+            ))  # fmt: skip
+    except (KeyError, TypeError, AttributeError):
+        return ()
+    return tuple(out)
 
 
 def _write(path, kept):
@@ -426,8 +498,24 @@ def _seen(domain, user, requester, answer):
                           s.recognized.role == RUNS, tuple(s.args))
               for s in chain),
         requester.words, answer, origin=requester.facts.origin,
-        tool=requester.facts.tool,
+        tool=requester.facts.tool, chain=_chain(requester.raw),
     )  # fmt: skip
+
+
+def _chain(raw):
+    """The chain to record: as read, or nothing if a text is too long
+    (cut, it would recognize something else)."""
+    raw = tuple(raw)
+    if len(raw) > MAX_CHAIN or any(
+        len(" ".join(p.argv)) > MAX_TEXT
+        or len(p.cwd or "") > MAX_TEXT
+        or len(p.cgroup or "") > MAX_TEXT
+        or len(p.exe or "") > MAX_TEXT
+        or len(p.inferred or "") > MAX_TEXT
+        for p in raw
+    ):
+        return ()
+    return raw
 
 
 def recordable(requester, keep="session"):

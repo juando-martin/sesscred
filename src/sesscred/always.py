@@ -49,6 +49,11 @@ def _program(step, data):
     """The name of a ``[program.NAME]`` of the rules file for a step,
     and its table if it must be added."""
     r = step.recognized
+    if r.inferred:
+        raise CannotPropose(
+            f"{display(r.name, 60)} was inferred from the name the "
+            "process gave itself, not verified"
+        )
     if not r.verified:
         raise CannotPropose(
             f"the name of {display(r.name, 60)} is not verified"

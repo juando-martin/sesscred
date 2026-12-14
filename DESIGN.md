@@ -747,14 +747,28 @@ permission settings is refused with a message naming the script (§10.3).
 ### 8.1 The process chain
 
 sesscred walks the process tree upwards and keeps, for each process,
-its PID, start time, executable, command line, working directory and
-controlling terminal, read from `/proc/PID/{stat,cmdline,exe,cwd}`.
+its PID, start time, executable, command line, working directory,
+controlling terminal, whether it runs as another user and its control
+group, read from `/proc/PID/{stat,cmdline,exe,cwd,status,cgroup}`.
 
 - Start: the parent process for the `sesscred` command and for
   `sesscred-askpass` (whose parent is `sudo` or `ssh`); the calling
   process itself for the library.
-- Stop: at PID 1, at a process that cannot be read, after 32 steps, or
-  on a cycle.
+- End where the system begins, without a list of names: the chain is
+  cut after the first of the run of other users' processes that ends it,
+  with none of the user's above (a daemon: the display manager's session
+  child, root's `sshd` or `cron`); the walk also stops after the user's
+  `systemd --user`. Set-uid programs the user started (`sudo`, `su`,
+  `pkexec`, `firejail`, even two in a row) have the user's processes
+  above them, and stay. Inside such a run, only a shipped tool goes by
+  its name: another name a process there gives (`cron`, a wrapper)
+  cannot set the origin; it is a step like any program. The owner is the kernel's word; a list would
+  never be complete (`lightdm`, `gdm`, `sddm`... need none).
+- Also at PID 1 (not kept), at a process that cannot be read, after 32
+  steps, or on a cycle.
+- The control group (`session-2.scope`, `app-….scope`,
+  `user@UID.service/…`) is kept as a hint only: it exists under systemd,
+  and the user can move their own processes between groups.
 - `exe` cannot be read for processes owned by another user or running
   set-uid, such as `sudo`. Their path is then taken from `argv[0]` and
   is marked *unverified*.
@@ -772,6 +786,26 @@ Each process gets a **path**, used for matching and display:
   value (`-o`, `-O`, `--rcfile`, `-W`, `-X`, `-I`, …). Options that
   mean "inline code" or "read stdin" (`-c`, `-e`, `-E`, `-s`, `-m`,
   `-r`, `-`) mean there is no script.
+- An interpreter of the user's that renamed itself (`setproctitle`:
+  `python3.13` showing only `cinnamon-launcher`) has no script among
+  its arguments. Its name is looked for in the `PATH` it was started
+  with: its own (`/proc/PID/environ`), or, when renaming wrote over the
+  whole environment, its parent's if that is the user's and not a
+  service manager that only adopted it (a guess: the parent may have
+  changed its PATH since it started); never a
+  default `PATH`, which may hold another program of that name. With a
+  `/`, it is looked for from its working directory. Not in another root
+  directory or mount namespace (a container, a sandbox: their files are
+  not ours), and the environment is read only for such an interpreter
+  (environments hold secrets). The first file found counts only if its
+  `#!` line (through `env`) names an interpreter of the same kind as
+  the executable, and its directory is resolved as `/proc` resolves
+  paths (`/bin` is `/usr/bin`). Recognition then takes that file for
+  the program the interpreter runs, marked *inferred* and not verified:
+  it is shown as *probably* that program, no rule matches it by its full
+  path (`path` or `name`), and no rule is made from it (the name and `PATH` are the
+  process's own word). Never for another user's process. The result is
+  kept in the record, so a replay does not depend on the files later.
 - Otherwise, the path is the executable.
 
 The process's **arguments** are the command-line words after the script
@@ -790,14 +824,29 @@ against (§7b.2):
 
 What a process is comes from one table of entries, the first that fits
 deciding: the user's `[recognize.NAME]` tables (in `config.toml`), then
-recognizers (a plug-in interface, not open yet), then the built-in ones.
-An entry has a `path` pattern and a role:
+recognizers (a plug-in interface, not open yet), then the shipped ones.
+The shipped entries are data, not code: `recognize.toml` in the package,
+in the user's format, so that what sesscred knows can be read, copied
+and overridden: a user's entry with a shipped NAME replaces it (it is
+not tried after), and `off = true`, alone, turns it off (an error for a
+NAME nothing ships, so a typo is not silently ignored). Recorded
+requests are cut at origins of the same table (§7b.9), so the editor's
+simulations follow it. Adding a desktop needs no code. The
+code keeps only the logic: the `systemd --user` check, the system
+directories of tools, which names are believed, and multi-call
+programs. The interpreters `process.py` describes a command with are the
+shipped `runs` entries too, so there is one list.
+
+An entry has a `path` (a pattern, or a list of them; `versions = true`
+lets a version number follow, so `python` matches `python3.13`), or a
+`regex` on the name without its directory, and a role:
 
 - `runs`: an interpreter; its program is the first argument that is not
   an option (knowing which options take a value), the value of an option
   (`java -jar`), or the argument after a word (`uv run`). Options meaning
   "inline code" (`-c`, `-e`...) mean nothing to name: it is looked
-  through.
+  through. `attached` options take a value only joined to them
+  (`perl -i.bak`); a `shell` reads `+o` as an option too.
 - `wrapper`: looked through (`env nice ionice nohup setsid stdbuf timeout
   time flock xargs chrt taskset`).
 - `tool`: as above.
@@ -822,7 +871,11 @@ all its arguments: which argument is the program is never guessed.
 
 The chain is cut where the request comes from: at the first origin, or,
 when the nearest process has a terminal, at the first process outside it
-(the terminal emulator, tmux), the origin being `terminal`. Inside,
+(the terminal emulator, tmux), the origin being `terminal`, or else
+where the system begins (§8.1), with origin `unknown` unless an entry
+names it: a daemon's processes are never programs of a request. Entries
+are still needed for what runs as the user below that point (the
+desktop's shell, panels, launchers), and to name the origin. Inside,
 wrappers and interpreters with nothing to name are looked through, and a
 process running exactly its parent's command (a subshell such as `$(…)`)
 is kept once. `~` in a `path` is the home directory from the password
@@ -923,6 +976,16 @@ user saved it, so and an id. Never what was typed. Records written by
 0.10 have no tool: their first process is taken for one as recognition
 would.
 
+It also keeps the whole chain as read (§8.1): each process's executable
+(when it could be read), command line, kernel name, working directory,
+terminal, whether it runs as another user, and control group. A
+simulation recognizes it again with the table in use, so a change of
+`[recognize]` shows exactly, and the Requests page can show every
+process and what it is taken for. A chain with a text over 1000
+characters is left out (the record is used as an older one, from its
+steps): cut, it would recognize something else. Records of 0.11 and
+earlier have no chain.
+
 | `remember_requests` | Records |
 | --- | --- |
 | `"asked"` (default, = `true`) | every request that showed a confirmation or typing dialog, and those the user saves |
@@ -943,8 +1006,9 @@ rather than dropping the oldest; the same request (credential and
 processes) replaces the earlier one, also when saved, and stays saved,
 and marked (below), if it was. A chain with a text over 1000 characters
 is not recorded: cut, it would give a wrong rule. A record is walked as recorded,
-but its chain is cut at the first verified process a built-in entry now
-takes for an origin: one recorded before that entry existed (or by 0.10)
+but its chain is cut at the first verified process an origin entry in
+use now matches by its executable (the user's, or a shipped one not
+turned off): one recorded before that entry existed (or by 0.10)
 may go past the desktop, whose shell would otherwise be its outermost
 program.
 
@@ -968,8 +1032,9 @@ what the rules would decide for it now.
 A GTK3 window (PyGObject; text is always set as plain text, never as
 Pango markup) with a sidebar of pages: Rules, Requests and Programs for
 `rules.toml` (`editor/rules_edit.py` decides,
-`editor/gtk_view.py` shows), and Passwords, Stores, Dialogs and Cached
-for `config.toml` (§8.10, §8.11; `editor/gtk_config.py` shows). The
+`editor/gtk_view.py` shows), and Passwords, Stores, Dialogs, Cached
+and Recognize for `config.toml` (§8.10, §8.11; `editor/gtk_config.py`
+and `editor/gtk_recognize.py` show, `editor/recognition.py` decides). The
 modules without a toolkit decide and write; the `gtk_*` modules show,
 sharing `editor/gtk_common.py`. It reads no password, asks no store and
 takes no session lock; only the Cached page opens the cache, to list
@@ -998,7 +1063,14 @@ The rules pages:
 - **Requests**: what was asked recently (§8.7): when, who in words,
   which password, what was decided and by which rule. Selecting one
   selects its rule; a rule can be made from it, as by "Always…"
-  (§7b.10).
+  (§7b.10). Below, its recorded chain (§8.1), recognized again with the
+  table in use: each process, whether it runs as another user, what it
+  is taken for and by which entry (grey outside the request).
+  Recognize… opens the Recognize page on the entry deciding the
+  selected process, or a suggested new one: its executable when read
+  (a name otherwise), as the desktop if it is a program under `/usr/`
+  in the login session's control group (`session-N.scope`), else to
+  look through: a suggestion to check, never saved by itself.
 - **Programs**: name, label, path or name, arguments, and how dialogs
   show it.
 - Before saving, the confirmation lists the rules added, removed, moved
@@ -1011,6 +1083,17 @@ The rules pages:
   nothing is saved, and Revert reads it again.
 - In a form, `[]` for the arguments means none at all, an empty field
   any: `args = ""` is shown as `[]`.
+
+The Recognize page (`config.toml`): your `[recognize.NAME]` entries,
+then the shipped ones in use (grey), as tried; a form for the one
+selected (a shipped one's is its copy: saving it replaces it), Turn
+off (`off = true`) and Remove. What a change does is replayed on the
+recorded requests (their chains, §8.7) with the configuration before
+and after: every request whose programs, origin or decision would
+change is listed, and one that gets more (deny → ask → allow) in red,
+as a confirmation's warning. Changing or turning off a shipped entry,
+and a new role `wrapper` or `tool`, are dangerous changes: they take a
+process out of what rules can name.
 
 ### 8.9 Changing the main file
 
@@ -1319,7 +1402,7 @@ Top-level keys and tables:
 | `[prompt]` | table | `ui` (list, default as above), `timeout` (seconds, default 120, 5–3600). |
 | `[defaults]` | table | Any policy setting of §7. |
 | `[[credential]]` | array of tables | `domain` (pattern or list of patterns, required), `user` (string), any policy setting of §7, and one lookup key per store (`keepassxc = …`). |
-| `[recognize.NAME]` | table | `path`, `role` and the role's keys (§8.3). |
+| `[recognize.NAME]` | table | `path` (or `regex`), `versions`, `role` and the role's keys (§8.3). |
 | `[store.NAME]` | table | Settings of that store (§12.8 for KeePassXC). |
 
 Domain patterns use the same single wildcard as other patterns (§8.4):
@@ -1514,6 +1597,7 @@ src/sesscred/
   rulefiles.py     rules.toml and rules.d: reading, approving, writing
   always.py        rules made from a confirmation (§7.1a)
   recognize.py     tool, programs and origin of a chain (§8.3)
+  recognize.toml   the shipped [recognize.NAME] entries (§8.3)
   editor/          the editor: model.py, files.py, gtk_*.py (GTK3)
   process.py       /proc reading and the process chain
   requester.py     the requester: facts, fingerprint, description

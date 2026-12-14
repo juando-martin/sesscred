@@ -424,8 +424,14 @@ class RulesEditor:
         the rules as changed (or ``rules``)."""
         rs = rules or self.rules
         return decide(rs.rules, rs.programs,
-                      Request(seen.facts(), seen.domain, seen.user),
+                      Request(self.facts(seen), seen.domain, seen.user),
                       rs.otherwise)  # fmt: skip
+
+    def facts(self, seen):
+        """The facts of a recorded request, with the recognition of the
+        configuration."""
+        cfg = self.model.cfg
+        return seen.facts(cfg.table if cfg is not None else None)
 
     def test(self, facts, domain, user):
         """The ruling of a request: those facts, for that password."""
@@ -446,7 +452,7 @@ class RulesEditor:
 
         try:
             table, program = narrowest(
-                seen.facts(), seen.domain, seen.user, self.data
+                self.facts(seen), seen.domain, seen.user, self.data
             )
         except CannotPropose as e:
             raise Refused(str(e)) from None

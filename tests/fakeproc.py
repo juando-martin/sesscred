@@ -16,9 +16,12 @@ def add(
     tty_nr=0,
     start=None,
     uid=None,
+    cgroup=None,
+    environ=None,
 ):
     """A process; ``uid`` is its effective user: by default root when
-    ``exe`` is None (as for sudo), else ours."""
+    ``exe`` is None (as for sudo), else ours. ``cgroup``: the text of
+    ``/proc/PID/cgroup``."""
     d = root / str(pid)
     d.mkdir(parents=True)
     comm = comm or os.path.basename(argv[0])[:15]
@@ -37,6 +40,12 @@ def add(
         os.symlink(exe, d / "exe")
     if cwd is not None:
         os.symlink(cwd, d / "cwd")
+    if cgroup is not None:
+        (d / "cgroup").write_text(cgroup)
+    if environ is not None:
+        (d / "environ").write_bytes(
+            b"".join(f"{k}={v}".encode() + b"\0" for k, v in environ.items())
+        )
     return pid
 
 

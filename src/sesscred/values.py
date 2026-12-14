@@ -130,6 +130,9 @@ class Pattern:
 
     Args:
         text: The pattern.
+        versions: True to let a version number (digits and dots) follow
+            what ``text`` matches: ``python`` then matches
+            ``python3.13``.
 
     Raises:
         ValueError: ``text`` is not a string, is empty, or contains
@@ -137,11 +140,12 @@ class Pattern:
 
     Attributes:
         text (str): The pattern as written.
+        versions (bool): As given.
     """
 
-    __slots__ = ("text", "_regex")
+    __slots__ = ("text", "versions", "_regex")
 
-    def __init__(self, text):
+    def __init__(self, text, versions=False):
         if not isinstance(text, str):
             raise ValueError("a pattern must be a string")
         if not text:
@@ -149,8 +153,10 @@ class Pattern:
         if _has_control(text):
             raise ValueError("a pattern must not contain control characters")
         self.text = text
+        self.versions = bool(versions)
         parts = (re.escape(p) for p in text.split("*"))
-        self._regex = re.compile(".*".join(parts), re.DOTALL)
+        suffix = "[0-9.]*" if self.versions else ""
+        self._regex = re.compile(".*".join(parts) + suffix, re.DOTALL)
 
     def match(self, value):
         """Return True if the whole of ``value`` matches.
@@ -188,12 +194,18 @@ class Pattern:
         return self.match(os.path.basename(path))
 
     def __eq__(self, other):
-        return isinstance(other, Pattern) and other.text == self.text
+        return (
+            isinstance(other, Pattern)
+            and other.text == self.text
+            and other.versions == self.versions
+        )
 
     def __hash__(self):
-        return hash(self.text)
+        return hash((self.text, self.versions))
 
     def __repr__(self):
+        if self.versions:
+            return f"Pattern({self.text!r}, versions=True)"
         return f"Pattern({self.text!r})"
 
     def __str__(self):

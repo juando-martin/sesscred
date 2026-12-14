@@ -118,14 +118,18 @@ class Window(Gtk.Window):
         self.stores = StoresPage(self)
         self.dialogs = DialogsPage(self)
         self.cached = CachedPage(self, name, opener)
+        from .gtk_recognize import RecognizePage
+
+        self.recognize = RecognizePage(self)
         #: The pages that change rules.toml, and those of config.toml.
         self.rule_pages = (self.rules, self.requests, self.programs)
         self.config_pages = (self.passwords, self.stores, self.dialogs,
-                             self.cached)  # fmt: skip
+                             self.cached, self.recognize)  # fmt: skip
         for page, name_, title in (
             (self.rules, "rules", "Rules"),
             (self.requests, "requests", "Requests"),
             (self.programs, "programs", "Programs"),
+            (self.recognize, "recognize", "Recognize"),
             (self.passwords, "passwords", "Passwords"),
             (self.stores, "stores", "Stores"),
             (self.dialogs, "dialogs", "Dialogs"),
@@ -682,7 +686,7 @@ class TestDialog(Gtk.Dialog):
         domain = self.domain.get_text().strip() or seen.domain
         user = self.user.get_text().strip() or seen.user
         editor = self.main.editor
-        ruling = editor.test(seen.facts(), domain, user or None)
+        ruling = editor.test(editor.facts(seen), domain, user or None)
         lines = [f"Request: {display(domain, 120)}"
                  f" as {display(user or '(unknown)', 60)},"
                  f" by {display(seen.words, 120)}",
@@ -730,11 +734,47 @@ class RequestsPage(Gtk.Box):
             button.connect("clicked", lambda _, a=action: a())
             buttons.pack_start(button, False, False, 0)
         self.pack_start(buttons, False, False, 0)
+        self.tree.get_selection().connect(
+            "changed", lambda _: self.show_chain()
+        )
+        self.pack_start(
+            label("Its processes, nearest first: what each is taken for "
+                  "(grey: not part of the request)", wrap=True),
+            False, False, 0,
+        )  # fmt: skip
+        # process, arguments, runs as, taken for, by, grey
+        self.chain_store = Gtk.ListStore(str, str, str, str, str, bool)
+        self.chain_tree = Gtk.TreeView(model=self.chain_store)
+        for i, title in enumerate(("Process", "Arguments", "Runs as",
+                                   "Taken for", "Said by")):  # fmt: skip
+            cell = Gtk.CellRendererText()
+            cell.set_property("ellipsize", Pango.EllipsizeMode.MIDDLE)
+            cell.set_property("foreground", "#888888")
+            column = Gtk.TreeViewColumn(title, cell, text=i,
+                                        foreground_set=5)  # fmt: skip
+            column.set_resizable(True)
+            column.set_min_width((160, 90, 90, 230, 150)[i])
+            column.set_expand(i in (0, 1))
+            self.chain_tree.append_column(column)
+        self.pack_start(scrolled(self.chain_tree, 150), False, False, 0)
+        self.chain_note = label(wrap=True)
+        self.pack_start(self.chain_note, False, False, 0)
+        row = Gtk.Box(spacing=PAD)
+        button = Gtk.Button(label="Recognize…")
+        button.set_tooltip_text(
+            "Say what the selected process is, on the Recognize page: the "
+            "entry that decides it now, or a new one to start from."
+        )
+        button.connect("clicked", lambda _: self.recognize_process())
+        row.pack_start(button, False, False, 0)
+        self.pack_start(row, False, False, 0)
+        self.chain_rows = []
 
     def refresh(self):
         editor = self.main.editor
         model = self.main.model
         self.store.clear()
+        self.show_chain()
         for i, seen in enumerate(model.seen):
             ruling = editor.ruling(seen)
             where = ruling.rule.where() if ruling.rule else "otherwise"
@@ -775,6 +815,44 @@ class RequestsPage(Gtk.Box):
     def current(self):
         model, it = self.tree.get_selection().get_selected()
         return None if it is None else self.main.model.seen[model[it][5]]
+
+    def show_chain(self):
+        """Show the processes of the request selected."""
+        from .recognition import chain
+
+        self.chain_store.clear()
+        seen = self.current()
+        cfg = self.main.model.cfg
+        if seen is None or cfg is None:
+            self.chain_rows = []
+            self.chain_note.set_text("")
+            return
+        self.chain_rows, note = chain(seen, cfg.table)
+        for r in self.chain_rows:
+            self.chain_store.append(
+                [r.name, r.args, r.owner, r.taken, r.by, not r.inside]
+            )
+        self.chain_note.set_text(note)
+
+    def chain_row(self):
+        model, it = self.chain_tree.get_selection().get_selected()
+        return None if it is None else self.chain_rows[model.get_path(it)[0]]
+
+    def recognize_process(self):
+        """Open the Recognize page on the entry for the process selected:
+        the one deciding it now, or a new one to start from."""
+        from .recognition import suggestion
+
+        row = self.chain_row()
+        if row is None:
+            self.main.status.set_text("Select a process first.")
+            return None
+        name, table, note = suggestion(self.main.model, row)
+        page = self.main.recognize
+        self.main.stack.set_visible_child(page)
+        if page.open(name, table, note):
+            return name
+        return None
 
     def show_rule(self):
         seen = self.current()

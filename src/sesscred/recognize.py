@@ -30,7 +30,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .errors import SesscredError
-from .process import _FAMILIES, _MULTICALL, _SHELLS, find_script
+from .process import _MULTICALL, find_script
+from .process import is_user_service_manager
 from .values import Pattern
 
 #: An interpreter, whose program is what it runs.
@@ -43,46 +44,21 @@ TOOL = "tool"
 ORIGIN = "origin"
 #: What an entry may say a process is.
 ROLES = (RUNS, WRAPPER, TOOL, ORIGIN)
+#: The role of ``off = true``, a shipped entry turned off (not one of
+#: :data:`ROLES`).
+OFF = "off"
 #: Where a chain may start.
 ORIGINS = ("terminal", "desktop", "cron", "service", "ssh", "unknown")
 TERMINAL, DESKTOP, CRON, SERVICE, SSH, UNKNOWN = ORIGINS
 #: How a ``runs`` entry finds the program among the arguments.
 FIRST, OPTION, AFTER = "first", "option", "after"
 
-#: Built-in wrappers, looked through.
-WRAPPERS = (
-    "env", "nice", "ionice", "nohup", "setsid", "stdbuf", "timeout",
-    "time", "flock", "xargs", "chrt", "taskset",
-)  # fmt: skip
-#: Built-in tools, programs that ask on behalf of another one.
-TOOLS = ("sudo", "su", "doas", "pkexec", "ssh", "git")
 #: Where tools that can be read must be (a script of the user's called
 #: ``sudo`` is not one).
 TOOL_DIRS = ("/usr/", "/bin/", "/sbin/")
-#: Session and window managers, desktop shells and panels, which are
-#: the desktop where requests start (a menu entry, a keyboard shortcut).
-#: Full paths, so a script of the user's called ``backup-session`` is
-#: not one.
-DESKTOPS = tuple(
-    f"/usr/*{name}"
-    for name in (
-        "-session", "-session-binary", "/ksmserver", "/plasma_session",
-        "/lxsession", "/gnome-shell", "/plasmashell", "/kwin_x11",
-        "/kwin_wayland", "/mutter", "/marco", "/metacity", "/xfwm4",
-        "/openbox", "/fluxbox", "/icewm", "/i3", "/sway", "/Hyprland",
-        "/awesome", "/bspwm", "/dwm", "/labwc", "/wayfire", "/river",
-        "/weston", "/cinnamon", "/muffin", "/budgie-wm", "/gala",
-        "/mate-panel", "/xfce4-panel", "/lxpanel", "/lxqt-panel",
-    )
-)  # fmt: skip
-#: Built-in origins other than the desktop, full paths again.
-OTHER_ORIGINS = (
-    ("/usr/sbin/cron", CRON), ("/usr/sbin/crond", CRON),
-    ("/usr/sbin/anacron", CRON), ("/usr/bin/crond", CRON),
-    ("/usr/sbin/atd", SERVICE), ("/usr/sbin/sshd", SSH),
-    ("/usr/bin/sshd", SSH), ("/usr/lib/openssh/sshd-session", SSH),
-    ("/usr/libexec/openssh/sshd-session", SSH),
-)  # fmt: skip
+#: The file of entries sesscred has without configuration, in the
+#: package.
+SHIPPED = "recognize.toml"
 
 
 @dataclass(frozen=True)
@@ -99,11 +75,13 @@ class Entry:
         value_options = ["-cp", "-classpath"]
     """
 
-    #: The NAME of ``[recognize.NAME]``, or ``builtin:...``.
+    #: The NAME of ``[recognize.NAME]``, or ``builtin:NAME`` for one of
+    #: the shipped file (:data:`SHIPPED`).
     name: str
-    #: What processes it is about, by their executable (or ``argv[0]``),
-    #: matched with :meth:`~sesscred.values.Pattern.match_path`.
-    path: Optional[Pattern]
+    #: What processes it is about, by their executable (or ``argv[0]``):
+    #: :class:`~sesscred.values.Pattern` objects, any of which matches;
+    #: empty with :attr:`regex`.
+    paths: tuple
     #: One of :data:`ROLES`.
     role: str
     #: For :data:`RUNS`: :data:`FIRST`, or (:data:`OPTION`, "-jar"), or
@@ -117,9 +95,10 @@ class Entry:
     attached: frozenset = frozenset()
     #: For :data:`ORIGIN`: one of :data:`ORIGINS`.
     origin: Optional[str] = None
-    #: Built-in families match by a regular expression on the name.
+    #: In place of :attr:`paths`: a regular expression the whole name
+    #: (the executable's, or ``argv[0]``, without its directory) matches.
     regex: Optional[re.Pattern] = field(default=None, compare=False)
-    #: Built-in shells read ``+o`` as an option too.
+    #: For :data:`RUNS`: a shell, which reads ``+o`` as an option too.
     shell: bool = False
 
     @property
@@ -153,23 +132,31 @@ class Entry:
             if self.regex is not None:
                 if self.regex.fullmatch(base):
                     return how
-            elif self.path is not None:
-                if self.path.is_path:
-                    if how == "exe" and self.path.match(candidate):
+            for path in self.paths:
+                if path.is_path:
+                    if how == "exe" and path.match(candidate):
                         return how
-                elif self.path.match(base):
+                elif path.match(base):
                     return how
-        if (
-            p.exe is None
-            and p.foreign
-            and self.regex is None
-            and self.path is not None
-            and self.path.is_path
-            and "*" not in os.path.basename(self.path.text)
-            and os.path.basename(self.path.text)[:15] == p.comm
-        ):
-            return "comm"
+        if p.exe is None and p.foreign and self.regex is None:
+            for path in self.paths:
+                last = os.path.basename(path.text)
+                if (
+                    path.is_path
+                    and not path.versions
+                    and "*" not in last
+                    and last[:15] == p.comm
+                ):
+                    return "comm"
         return None
+
+    def matches_name(self, name):
+        """True if the entry is about a program called ``name`` (no
+        directory): by a pattern without ``/``, or its regex."""
+        base = name.lstrip("-") or name
+        if self.regex is not None:
+            return bool(self.regex.fullmatch(base))
+        return any(not p.is_path and p.match(base) for p in self.paths)
 
 
 @dataclass(frozen=True)
@@ -191,6 +178,9 @@ class Recognized:
     by: Optional[str] = None
     #: For :data:`ORIGIN`: which one.
     origin: Optional[str] = None
+    #: True if ``name`` was inferred for an interpreter that renamed
+    #: itself (:attr:`sesscred.process.Process.inferred`).
+    inferred: bool = False
 
 
 class Recognizer:
@@ -220,37 +210,24 @@ class Recognizer:
 RECOGNIZERS = []
 
 
-def _builtin_entries():
-    """The table sesscred has without configuration."""
-    out = []
-    shell = _FAMILIES[0]
-    for name in sorted(_SHELLS):
-        out.append(Entry(
-            f"builtin:{name}", Pattern(name), RUNS,
-            value_options=shell.with_value, no_program=shell.no_script,
-            attached=shell.attached, shell=True,
-        ))  # fmt: skip
-    for family in _FAMILIES[1:]:
-        out.append(Entry(
-            f"builtin:{family.name}", None, RUNS,
-            value_options=family.with_value, no_program=family.no_script,
-            attached=family.attached, regex=family.regex,
-        ))  # fmt: skip
-    for name in WRAPPERS:
-        out.append(Entry(f"builtin:{name}", Pattern(name), WRAPPER))
-    for name in TOOLS:
-        out.append(Entry(f"builtin:{name}", Pattern(name), TOOL))
-    for path in DESKTOPS:
-        out.append(Entry(f"builtin:{path}", Pattern(path), ORIGIN,
-                         origin=DESKTOP))  # fmt: skip
-    for path, origin in OTHER_ORIGINS:
-        out.append(Entry(f"builtin:{path}", Pattern(path), ORIGIN,
-                         origin=origin))  # fmt: skip
-    return tuple(out)
+def _shipped_entries():
+    """The entries of the shipped file (:data:`SHIPPED`), in its order.
 
+    Raises:
+        RuntimeError: The file is missing or wrong: sesscred is broken.
+    """
+    import tomllib
+    from importlib.resources import files
 
-#: The entries sesscred has without configuration.
-BUILTIN = _builtin_entries()
+    try:
+        text = files(__package__).joinpath(SHIPPED).read_text("utf-8")
+        tables = tomllib.loads(text)["recognize"]
+        return tuple(
+            check_entry(name, table, f"builtin:{name}")
+            for name, table in tables.items()
+        )
+    except (OSError, KeyError, ValueError, TypeError) as e:
+        raise RuntimeError(f"sesscred's {SHIPPED} is broken: {e}") from e
 
 
 class _Family:
@@ -262,6 +239,20 @@ class _Family:
         self.with_value = entry.value_options
         self.no_script = entry.no_program
         self.attached = entry.attached
+
+
+def shipped_interpreter(name):
+    """What :func:`~sesscred.process.find_script` needs to know of a
+    shipped ``runs`` entry about a program called ``name`` (taking the
+    first argument that is not an option), or None."""
+    for entry in BUILTIN:
+        if (
+            entry.role == RUNS
+            and entry.program == FIRST
+            and entry.matches_name(name)
+        ):
+            return _Family(entry)
+    return None
 
 
 def _absolute(path, cwd):
@@ -321,17 +312,9 @@ def _runs(entry, p):
 
 
 def _is_user_systemd(p):
-    """True for the user's ``systemd --user``: by its executable when it
-    can be read, as :func:`_believed` goes; else by its names, unless it
-    runs as us (a program that hid its executable)."""
-    if "--user" not in p.argv[1:]:
-        return False
-    if p.exe is not None:
-        return os.path.basename(p.exe) == "systemd"
-    if p.foreign is False:
-        return False
-    first = p.argv[0] if p.argv else ""
-    return "systemd" in {os.path.basename(n) for n in (first, p.comm) if n}
+    """True for the user's ``systemd --user``
+    (:func:`~sesscred.process.is_user_service_manager`)."""
+    return is_user_service_manager(p)
 
 
 def _own(p, by=None):
@@ -375,16 +358,24 @@ def _tool_ok(p):
 
 class Table:
     """The recognition table: the user's entries, recognizers, then the
-    built-in ones (:data:`BUILTIN`).
+    shipped ones (:data:`BUILTIN`) the user did not replace or turn off.
 
     Args:
-        entries: The user's :class:`Entry` objects, in file order.
+        entries: The user's :class:`Entry` objects, in file order. One
+            with the NAME of a shipped entry replaces it; one with role
+            :data:`OFF` only takes it away.
         recognizers: :class:`Recognizer` objects; default
             :data:`RECOGNIZERS`.
     """
 
     def __init__(self, entries=(), recognizers=None):
-        self.entries = tuple(entries)
+        entries = tuple(entries)
+        mine = {e.name for e in entries}
+        self.entries = tuple(e for e in entries if e.role != OFF)
+        #: The shipped entries in use.
+        self.shipped = tuple(
+            e for e in BUILTIN if e.name.removeprefix("builtin:") not in mine
+        )
         self.recognizers = tuple(
             RECOGNIZERS if recognizers is None else recognizers
         )
@@ -403,6 +394,12 @@ class Table:
                               "builtin:systemd", SERVICE)  # fmt: skip
         for entry in self.entries:
             if _believed(entry, p):
+                if (
+                    entry.role == TOOL
+                    and entry.name in _SHIPPED_TOOLS
+                    and not _tool_ok(p)
+                ):
+                    continue  # a copy of a shipped tool: same check
                 return self._apply(entry, p)
         for r in self.recognizers:
             try:
@@ -414,7 +411,7 @@ class Table:
                     found.role, found.name, tuple(found.args),
                     found.verified, r.NAME, found.origin,
                 )  # fmt: skip
-        for entry in BUILTIN:
+        for entry in self.shipped:
             if _believed(entry, p):
                 if entry.role == TOOL and not _tool_ok(p):
                     continue
@@ -431,6 +428,11 @@ class Table:
             return Recognized(ORIGIN, *_parts(p), entry.name,
                               entry.origin)  # fmt: skip
         found = _runs(entry, p)
+        if found is None and getattr(p, "inferred", None):
+            # The name and PATH are the process's own word: shown, and
+            # matched by a name pattern, never as a verified path.
+            return Recognized(RUNS, p.inferred, tuple(p.argv[1:]), False,
+                              entry.name, inferred=True)  # fmt: skip
         if found is None:
             if self._inline(entry, p):
                 return Recognized("looked through", *_parts(p),
@@ -525,15 +527,44 @@ class Facts:
         return self.tool_step.args if self.tool_step else ()
 
 
+def _in_run(raw, i, r):
+    """What ``raw[i]`` is, for a process of another user with one of ours
+    above it: only a shipped tool goes by its name there (``sudo``,
+    ``firejail``...); any other name it gives cannot make the request a
+    cron job or name a wrapper. Where the system begins, it can."""
+    p = raw[i]
+    if (
+        not p.foreign
+        or p.exe is not None
+        or not any(not q.foreign for q in raw[i + 1 :])
+        or r.role == "program"
+        or (r.role == TOOL and (r.by or "").removeprefix("builtin:")
+            in _SHIPPED_TOOLS)
+    ):  # fmt: skip
+        return r
+    return _own(p)
+
+
+def _system(raw, i):
+    """True if ``raw[i]`` is where the system begins (:func:`facts`):
+    the first of the run of other users' processes ending the chain, not
+    the nearest process."""
+    return i > 0 and all(p.foreign for p in raw[i:])
+
+
 def facts(raw, table=None):
     """Work out the facts of a request from its process chain.
 
     The chain is cut where the request comes from: at the first process
     an entry calls an origin (``systemd --user`` is a service), or, when
     the nearest process has a terminal, at the first that does not (the
-    terminal emulator, or tmux, is outside). Inside, wrappers and
-    interpreters with nothing to name are looked through, and a process
-    running exactly its parent's command (a subshell) is kept once.
+    terminal emulator, or tmux, is outside), or else where the system
+    begins: at the first of the run of other users' processes that ends
+    the chain, not the nearest (origin unknown unless an entry names it;
+    a set-uid program we started, such as ``su``, has ours above it).
+    Inside, wrappers and interpreters with nothing to name are looked
+    through, and a process running exactly its parent's command (a
+    subshell) is kept once.
 
     Args:
         raw: The process chain, nearest first
@@ -549,13 +580,16 @@ def facts(raw, table=None):
     table = table or Table()
     tty = raw[0].tty_nr if raw else 0
     origin, scope, annotated = UNKNOWN, len(raw), []
-    found = [table.recognize(p) for p in raw]
+    found = [_in_run(raw, i, table.recognize(p)) for i, p in enumerate(raw)]
     for i, (p, r) in enumerate(zip(raw, found)):
         if r.role == ORIGIN:
             origin, scope = r.origin, i
             break
         if tty and p.tty_nr != tty:
             origin, scope = TERMINAL, i
+            break
+        if _system(raw, i):
+            scope = i
             break
     else:
         if tty:  # all of it in the terminal: still typed there
@@ -597,8 +631,60 @@ def _string_set(value, key):
     return frozenset(value)
 
 
-def check_entry(name, table):
+def _flag(table, key):
+    """A true/false setting, False when absent."""
+    value = table.get(key, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key}: expected true or false")
+    return value
+
+
+def _paths(table, versions):
+    """The patterns of ``path``: one, or a list."""
+    from .rules import expand_home
+
+    value = table["path"]
+    items = value if isinstance(value, list) else [value]
+    if not items or not all(isinstance(v, str) for v in items):
+        raise ValueError("path: expected a pattern or a list of patterns")
+    return tuple(Pattern(expand_home(v), versions=versions) for v in items)
+
+
+def _regex(value):
+    """A regular expression for names."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("regex: expected a regular expression")
+    if "/" in value:
+        raise ValueError("regex: matches names, without a directory")
+    try:
+        return re.compile(value)
+    except re.error as e:
+        raise ValueError(f"regex: {e}") from None
+
+
+def _off(name, table, entry_name):
+    """``off = true``: a shipped entry turned off."""
+    if table["off"] is not True:
+        raise ValueError("off: expected true (or leave it out)")
+    if set(table) != {"off"}:
+        raise ValueError(
+            "off = true takes nothing else: to change the shipped entry, "
+            "leave off out and give it all"
+        )
+    if entry_name is not None or not any(
+        e.name == f"builtin:{name}" for e in BUILTIN
+    ):
+        raise ValueError(f'off: sesscred has no entry "{name}" to turn off')
+    return Entry(name, (), OFF)
+
+
+def check_entry(name, table, entry_name=None):
     """Check one ``[recognize.NAME]`` table.
+
+    Args:
+        name: Its NAME.
+        table: The table.
+        entry_name: The name the :class:`Entry` gets; default ``name``.
 
     Returns:
         Entry: The entry.
@@ -610,25 +696,30 @@ def check_entry(name, table):
 
     if not isinstance(table, dict):
         raise ValueError("must be a table")
-    keys = {"path", "role", "program", "value_options", "no_program",
+    if "off" in table:
+        return _off(name, table, entry_name)
+    keys = {"off", "path", "regex", "versions", "role", "program",
+            "value_options", "no_program", "attached", "shell",
             "origin"}  # fmt: skip
     for key in table:
         if key not in keys:
             raise ValueError(f'unknown key "{key}"' + suggestion(key, keys))
-    if "path" not in table:
-        raise ValueError('missing required key "path"')
-    if not isinstance(table["path"], str):
-        raise ValueError("path: expected a pattern")
-    from .rules import expand_home
-
-    path = Pattern(expand_home(table["path"]))
+    if ("path" in table) == ("regex" in table):
+        raise ValueError('expected "path" or "regex", one of them')
+    regex, paths = None, ()
+    if "regex" in table:
+        if "versions" in table:
+            raise ValueError('versions: only with "path"')
+        regex = _regex(table["regex"])
+    else:
+        paths = _paths(table, _flag(table, "versions"))
     role = table.get("role")
     if role not in ROLES:
         raise ValueError(
             "role: expected " + ", ".join(f'"{r}"' for r in ROLES)
         )
-    kw = {}
-    extra = set(table) - {"path", "role"}
+    kw = {"regex": regex}
+    extra = set(table) - {"path", "regex", "versions", "role"}
     if role == RUNS:
         spec = table.get("program", FIRST)
         if spec == FIRST:
@@ -646,10 +737,12 @@ def check_entry(name, table):
                 'program: expected "first", { option = "-jar" } or '
                 '{ after = "run" }'
             )
-        for key in ("value_options", "no_program"):
+        for key in ("value_options", "no_program", "attached"):
             if key in table:
                 kw[key] = _string_set(table[key], key)
-        extra -= {"program", "value_options", "no_program"}
+        kw["shell"] = _flag(table, "shell")
+        extra -= {"program", "value_options", "no_program", "attached",
+                  "shell"}  # fmt: skip
     elif role == ORIGIN:
         if table.get("origin") not in ORIGINS[:-1]:
             raise ValueError(
@@ -659,4 +752,15 @@ def check_entry(name, table):
         extra -= {"origin"}
     if extra:
         raise ValueError(f'{sorted(extra)[0]}: not a setting of role "{role}"')
-    return Entry(name, path, role, **kw)
+    return Entry(entry_name or name, paths, role, **kw)
+
+
+#: The entries sesscred has without configuration.
+BUILTIN = _shipped_entries()
+#: The names of the shipped tools (``sudo``...).
+TOOLS = tuple(p.text for e in BUILTIN if e.role == TOOL for p in e.paths)
+#: The NAMEs of the shipped tool entries: one of the user's with such a
+#: NAME replaces it, and keeps its check of system directories.
+_SHIPPED_TOOLS = frozenset(
+    e.name.removeprefix("builtin:") for e in BUILTIN if e.role == TOOL
+)

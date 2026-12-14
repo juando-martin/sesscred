@@ -68,6 +68,8 @@ def short_path(path):
 def actor(step):
     """A step in words: "the script ~/bin/x" or a program's name."""
     r = step.recognized
+    if r.role == RUNS and r.inferred:
+        return f"probably the script {short_path(r.name)} (inferred)"
     if r.role == RUNS:
         text = f"the script {short_path(r.name)}"
     elif "/" in r.name:

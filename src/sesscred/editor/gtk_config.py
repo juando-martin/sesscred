@@ -102,6 +102,8 @@ class ConfigPage(Gtk.Box):
 
     #: What the page is for, said when there is no form.
     EMPTY = ""
+    #: How what a change gives more was found, said after it.
+    SAMPLED = H.SAMPLED
 
     def __init__(self, main):
         super().__init__(spacing=PAD)
@@ -214,7 +216,7 @@ class ConfigPage(Gtk.Box):
             if loose:
                 out.append(("head", "It gives more than now"))
                 out += [("problem", line) for line in loose]
-                out.append(("", H.SAMPLED))
+                out.append(("", self.SAMPLED))
             summary = change.summary()
             if summary:
                 out.append(("head", "What changes"))
@@ -257,7 +259,9 @@ class ConfigPage(Gtk.Box):
             change.config()
             loose = change.loosened()
             warn = (
-                ("It gives more than now:", *loose, H.SAMPLED) if loose else ()
+                ("It gives more than now:", *loose, self.SAMPLED)
+                if loose
+                else ()
             )
             if not common.confirm(
                 self.main, "Write this change to the configuration?",

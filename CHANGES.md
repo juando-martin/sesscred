@@ -1,5 +1,39 @@
 # Changes
 
+## 0.12.0 (in development)
+
+- What sesscred knows about processes without configuration (shells,
+  interpreters, wrappers, tools, desktops, cron, sshd) is now a data
+  file in its package, `recognize.toml`, in the format of
+  `[recognize.NAME]`. Recognition is unchanged.
+- `[recognize.NAME]` takes a list of patterns in `path`, `versions =
+  true` (a version number may follow: `python` matches `python3.13`),
+  `regex` in place of `path`, and for `runs`, `attached` and `shell`.
+- An entry of yours with the NAME of a shipped one replaces it (it was
+  tried first, the shipped one after); `off = true` turns a shipped
+  entry off.
+- The process chain stops where the system begins, by the processes'
+  owners and not by names: after a process of another user whose
+  parent is not yours (the display manager, root's sshd or cron), or
+  after your `systemd --user`. A set-uid program you started (`su`,
+  `sudo`) is walked past. A request is cut there too, so a daemon is
+  never one of its programs, even on a desktop sesscred does not know.
+- The editor has a **Recognize** page for `[recognize]`: yours and
+  the shipped entries, a form, Turn off and Remove, and, before saving,
+  the recorded requests the change would treat differently (in red if
+  it gives more). The Requests page shows a request's processes, what
+  each is taken for and by which entry, with **Recognize…** to start an
+  entry from one.
+- A program in Python (or another interpreter) that renames itself,
+  such as `cinnamon-launcher`, is shown as its script: found by that
+  name in the `PATH` it was started with and checked by its `#!` line.
+  It is marked *inferred* and not verified: rules naming its full path
+  do not match it. It was looked through before.
+- Each recorded request keeps its whole chain (executables, command
+  lines, terminals, owners, control groups), and simulations recognize
+  it again with your `[recognize]` entries: changing one shows exactly
+  what it changes.
+
 ## 0.11.1
 
 - `tools/convert-rules.py`: the report lists each rule it leaves out

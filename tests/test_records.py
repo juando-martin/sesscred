@@ -1,6 +1,8 @@
 """Where requests are recorded (keep_requests) and which
 (remember_requests)."""
 
+import dataclasses
+import json
 import time
 
 import pytest
@@ -159,3 +161,91 @@ def test_an_old_record_past_the_desktop_is_cut_there():
     rule, new = narrowest(f, "tdy", "alice", {})
     assert new == ("mkey", {"path": "/home/alice/bin/mkey"})
     assert rule["program"] == "mkey" and rule["from"] == "desktop"
+    # With the desktop's shell turned off, the record is not cut there.
+    from sesscred.recognize import Table, check_entry
+
+    off = Table([check_entry("cinnamon", {"off": True})])
+    f = recent._decode(item).facts(off)
+    assert [s.name for s in f.steps][:2] == [
+        "/home/alice/bin/mkey", "/usr/bin/cinnamon",
+    ]  # fmt: skip
+
+
+def _chain():
+    from sesscred.process import Process, identify
+
+    def proc(pid, exe, argv, foreign=False, cgroup=None):
+        path, args, kind = identify(exe, argv, "/home/alice")
+        return Process(
+            pid=pid, ppid=pid + 1, start=1, comm=(argv[0])[:15], exe=exe,
+            argv=argv, cwd="/home/alice", tty_nr=0, path=path,
+            args=" ".join(args), kind=kind, arg_list=args, foreign=foreign,
+            cgroup=cgroup,
+        )  # fmt: skip
+
+    scope = "/user.slice/user-1000.slice/session-2.scope"
+    return (
+        proc(9, "/usr/bin/dash", ("/bin/sh", "/home/alice/bin/mkey")),
+        proc(8, "/usr/bin/cinnamon", ("cinnamon", "--replace"),
+             cgroup=scope),
+        dataclasses.replace(
+            proc(7, "/usr/bin/python3.13", ("cinnamon-launcher",)),
+            inferred="/usr/bin/cinnamon-launcher",
+        ),
+        proc(6, "/usr/lib/x86_64-linux-gnu/cinnamon-session-binary",
+             ("cinnamon-session-binary", "--session", "cinnamon")),
+        proc(5, None, ("lightdm", "--session-child", "13"), foreign=True),
+    )  # fmt: skip
+
+
+def test_a_record_keeps_the_whole_chain_and_replays_it():
+    """Recognized again from the chain, with the table in use: turning
+    off the desktop's shell changes what the record gives."""
+    from sesscred.recognize import Table, check_entry, facts
+
+    raw = _chain()
+    f = facts(raw)
+    s = recent.Seen(time.time(), "tdy", "alice", (), "the script",
+                    "allowed", chain=raw)  # fmt: skip
+    back = recent._decode(json.loads(json.dumps(recent._encode(s))))
+    assert [p.argv for p in back.chain] == [p.argv for p in raw]
+    assert back.chain[1].cgroup == raw[1].cgroup
+    assert back.chain[4].foreign is True and back.chain[4].exe is None
+    assert back.chain[2].inferred == "/usr/bin/cinnamon-launcher"
+    assert [s.name for s in back.facts().steps] == [
+        s.name for s in f.steps
+    ] == ["/home/alice/bin/mkey"]  # fmt: skip
+    off = Table([check_entry("cinnamon", {"off": True})])
+    # The launcher, python that renamed itself, is its inferred program.
+    assert [s.name for s in back.facts(off).steps] == [
+        "/home/alice/bin/mkey", "/usr/bin/cinnamon",
+        "/usr/bin/cinnamon-launcher",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda c: c[0].update(argv=[]),
+        lambda c: c[0].update(tty="1"),
+        lambda c: c[0].update(foreign="yes"),
+        lambda c: c[0].pop("exe"),
+        lambda c: c.extend([dict(c[0])] * 40),
+    ],
+)
+def test_a_wrong_chain_is_left_out(change):
+    s = recent.Seen(time.time(), "tdy", "alice", (), "the script",
+                    "allowed", chain=_chain())  # fmt: skip
+    item = json.loads(json.dumps(recent._encode(s)))
+    change(item["chain"])
+    back = recent._decode(item)
+    assert back is not None and back.chain == ()
+
+
+def test_a_chain_with_a_long_text_is_not_recorded():
+    from dataclasses import replace as changed
+
+    raw = _chain()
+    assert recent._chain(raw) == raw
+    long = changed(raw[3], argv=("x", "y" * 1000))
+    assert recent._chain(raw[:3] + (long,)) == ()

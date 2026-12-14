@@ -73,6 +73,9 @@ version = {attr = "sesscred.__version__"}
 where = ["src"]
 include = ["sesscred*"]
 
+[tool.setuptools.package-data]
+sesscred = ["recognize.toml"]
+
 [tool.black]
 line-length = 79
 target-version = ["py311"]

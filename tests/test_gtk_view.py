@@ -250,3 +250,98 @@ print("GTK OK")
 
 def test_config_pages(write_config, isolated_env):
     run(PAGES, write_config(CONFIG, rules='otherwise = "ask"\n'))
+
+
+RECOGNIZE = r"""
+import os
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+from sesscred import recent
+from sesscred.cache.memory import MemoryCache
+from sesscred.editor import gtk_common, gtk_view
+from sesscred.editor.model import Model
+from sesscred.recognize import facts
+from sesscred.requester import Requester
+from test_recognition_page import CHAIN
+
+recent.record("tdy", "alice", Requester(facts(CHAIN), CHAIN), "allowed")
+said = []
+def confirm(parent, q, lines, diff, warn=()):
+    said.append((lines, warn))
+    return True
+gtk_common.confirm = confirm
+gtk_common.ask = lambda *a, **k: True
+errors = []
+gtk_common.error = lambda parent, title, text: errors.append(text)
+cache = MemoryCache()
+w = gtk_view.Window(Model(), None, lambda backend, name: cache)
+w.show_all()
+def spin():
+    import time
+    for _ in range(5):
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        time.sleep(0.05)
+spin()
+# Requests: the processes of the request; the desktop's shell, turned
+# off in config.toml, is a program of the request.
+reqs = w.requests
+w.stack.set_visible_child(reqs)
+reqs.tree.get_selection().select_path(Gtk.TreePath(0))
+spin()
+assert len(reqs.chain_store) == 5, len(reqs.chain_store)
+assert reqs.chain_store[1][0] == "/usr/bin/cinnamon"
+assert reqs.chain_store[1][3] == "a program of the request"
+assert reqs.chain_store[4][2] == "another user" and reqs.chain_store[4][5]
+reqs.chain_tree.get_selection().select_path(Gtk.TreePath(1))
+shot = os.environ.get("SHOT")
+def save_shot(name):
+    if shot:
+        spin()
+        win = w.get_window()
+        pb = gi.repository.Gdk.pixbuf_get_from_window(
+            win, 0, 0, win.get_width(), win.get_height())
+        pb.savev(os.path.join(shot, name), "png", [], [])
+save_shot("requests.png")
+# Recognize…: a new entry for it, suggested as the desktop.
+assert reqs.recognize_process() == "cinnamon-2"
+page = w.recognize
+assert w.stack.get_visible_child() is page
+assert page.fields["path"].get() == "/usr/bin/cinnamon"
+assert page.fields["role"].get() == "origin"
+page.update()
+info = gtk_common.view_text(page.info)
+assert "Recorded requests it changes:" in info, info
+assert "deny (rule 1) → allow (rule 2)" in info, info
+assert page.save_button.get_sensitive()
+save_shot("recognize.png")
+assert page.save() and said[-1][1]  # it gives more: said
+text = open(w.model.path).read()
+assert "[recognize.cinnamon-2]" in text and 'origin = "desktop"' in text
+# Saved: the request now starts at the desktop again.
+reqs.tree.get_selection().select_path(Gtk.TreePath(0))
+spin()
+assert reqs.chain_store[1][3] == "where it started (desktop)"
+assert reqs.chain_store[1][4] == "yours: cinnamon-2"
+# Turning off a shipped entry is dangerous.
+page.select("nice")
+spin()
+assert page.title.get_text().startswith("[recognize.nice], shipped")
+assert not page.turn_off() and "dangerous" in errors[-1]
+w.dangerous.set_active(True)
+assert page.turn_off()
+assert "[recognize.nice]\noff = true" in open(w.model.path).read()
+page.select("nice")
+assert page.remove()
+assert "recognize.nice" not in open(w.model.path).read()
+w.destroy()
+print("GTK OK")
+"""
+
+
+def test_recognize_page(write_config, tmpfs):
+    from test_recognition_page import RULES
+
+    run(RECOGNIZE, write_config("[recognize.cinnamon]\noff = true\n",
+                                rules=RULES))  # fmt: skip

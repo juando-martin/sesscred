@@ -53,6 +53,11 @@ SAMPLED = (
     "Looked for in the domains of the blocks and of the recorded requests "
     "only: read What changes before writing it."
 )
+#: The same, for a change of what processes are.
+RECOGNIZED = (
+    "Found among the recorded requests only: others started the same way "
+    "change too. Read What changes before writing it."
+)
 #: How a dangerous setting's label is marked.
 MARK = "(!)"
 #: Its colour.

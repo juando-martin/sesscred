@@ -1,0 +1,440 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# What sesscred knows about processes without configuration (DESIGN §8.3).
+#
+# The same format as [recognize.NAME] in config.toml. An entry there with
+# the same NAME is tried first; entries are tried in the order written.
+# Only full paths may say what a process of the system is: a script of
+# yours called "backup-session" is not the desktop.
+
+# Shells run the script they are given.
+
+[recognize.ash]
+path = "ash"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.bash]
+path = "bash"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.csh]
+path = "csh"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.dash]
+path = "dash"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.fish]
+path = "fish"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.hush]
+path = "hush"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.ksh]
+path = "ksh"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.ksh93]
+path = "ksh93"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.mksh]
+path = "mksh"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.pdksh]
+path = "pdksh"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.sh]
+path = "sh"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.tcsh]
+path = "tcsh"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.yash]
+path = "yash"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+[recognize.zsh]
+path = "zsh"
+role = "runs"
+shell = true
+value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+no_program = ["-", "-c", "-s"]
+
+# Interpreters, whatever their version (python3.13).
+
+[recognize.python]
+path = ["pypy", "python"]
+versions = true
+role = "runs"
+value_options = ["--check-hash-based-pycs", "-W", "-X"]
+no_program = ["-", "-c", "-m"]
+
+[recognize.perl]
+path = "perl"
+versions = true
+role = "runs"
+value_options = ["-I", "-M", "-m"]
+no_program = ["-", "-E", "-e"]
+attached = ["-C", "-D", "-F", "-V", "-d", "-i", "-x"]
+
+[recognize.ruby]
+path = "ruby"
+versions = true
+role = "runs"
+value_options = ["-C", "-E", "-I", "-r"]
+no_program = ["-", "-e"]
+attached = ["-F", "-K", "-T", "-W", "-i", "-x"]
+
+[recognize.node]
+path = ["node", "nodejs"]
+role = "runs"
+value_options = ["--import", "--loader", "--require", "-r"]
+no_program = ["-", "--eval", "--print", "-e", "-p"]
+
+[recognize.php]
+path = "php"
+versions = true
+role = "runs"
+value_options = ["-c", "-d", "-z"]
+no_program = ["-", "-a", "-r"]
+
+[recognize.lua]
+path = ["lua", "luajit"]
+versions = true
+role = "runs"
+value_options = ["-l"]
+no_program = ["-", "-e", "-i"]
+
+[recognize.tcl]
+path = ["tclsh", "wish"]
+versions = true
+role = "runs"
+no_program = ["-"]
+
+# Wrappers, looked through.
+
+[recognize.env]
+path = "env"
+role = "wrapper"
+
+[recognize.nice]
+path = "nice"
+role = "wrapper"
+
+[recognize.ionice]
+path = "ionice"
+role = "wrapper"
+
+[recognize.nohup]
+path = "nohup"
+role = "wrapper"
+
+[recognize.setsid]
+path = "setsid"
+role = "wrapper"
+
+[recognize.stdbuf]
+path = "stdbuf"
+role = "wrapper"
+
+[recognize.timeout]
+path = "timeout"
+role = "wrapper"
+
+[recognize.time]
+path = "time"
+role = "wrapper"
+
+[recognize.flock]
+path = "flock"
+role = "wrapper"
+
+[recognize.xargs]
+path = "xargs"
+role = "wrapper"
+
+[recognize.chrt]
+path = "chrt"
+role = "wrapper"
+
+[recognize.taskset]
+path = "taskset"
+role = "wrapper"
+
+# Tools, which ask on behalf of another program. They count only in a
+# system directory, or as another user's process.
+
+[recognize.sudo]
+path = "sudo"
+role = "tool"
+
+[recognize.su]
+path = "su"
+role = "tool"
+
+[recognize.doas]
+path = "doas"
+role = "tool"
+
+[recognize.pkexec]
+path = "pkexec"
+role = "tool"
+
+[recognize.ssh]
+path = "ssh"
+role = "tool"
+
+[recognize.git]
+path = "git"
+role = "tool"
+
+# The desktop: session and window managers, desktop shells and panels.
+# What they start (a menu entry, a keyboard shortcut) is started from
+# the desktop.
+
+[recognize.session]
+path = "/usr/*-session"
+role = "origin"
+origin = "desktop"
+
+[recognize.session-binary]
+path = "/usr/*-session-binary"
+role = "origin"
+origin = "desktop"
+
+[recognize.ksmserver]
+path = "/usr/*/ksmserver"
+role = "origin"
+origin = "desktop"
+
+[recognize.plasma_session]
+path = "/usr/*/plasma_session"
+role = "origin"
+origin = "desktop"
+
+[recognize.lxsession]
+path = "/usr/*/lxsession"
+role = "origin"
+origin = "desktop"
+
+[recognize.gnome-shell]
+path = "/usr/*/gnome-shell"
+role = "origin"
+origin = "desktop"
+
+[recognize.plasmashell]
+path = "/usr/*/plasmashell"
+role = "origin"
+origin = "desktop"
+
+[recognize.kwin_x11]
+path = "/usr/*/kwin_x11"
+role = "origin"
+origin = "desktop"
+
+[recognize.kwin_wayland]
+path = "/usr/*/kwin_wayland"
+role = "origin"
+origin = "desktop"
+
+[recognize.mutter]
+path = "/usr/*/mutter"
+role = "origin"
+origin = "desktop"
+
+[recognize.marco]
+path = "/usr/*/marco"
+role = "origin"
+origin = "desktop"
+
+[recognize.metacity]
+path = "/usr/*/metacity"
+role = "origin"
+origin = "desktop"
+
+[recognize.xfwm4]
+path = "/usr/*/xfwm4"
+role = "origin"
+origin = "desktop"
+
+[recognize.openbox]
+path = "/usr/*/openbox"
+role = "origin"
+origin = "desktop"
+
+[recognize.fluxbox]
+path = "/usr/*/fluxbox"
+role = "origin"
+origin = "desktop"
+
+[recognize.icewm]
+path = "/usr/*/icewm"
+role = "origin"
+origin = "desktop"
+
+[recognize.i3]
+path = "/usr/*/i3"
+role = "origin"
+origin = "desktop"
+
+[recognize.sway]
+path = "/usr/*/sway"
+role = "origin"
+origin = "desktop"
+
+[recognize.hyprland]
+path = "/usr/*/Hyprland"
+role = "origin"
+origin = "desktop"
+
+[recognize.awesome]
+path = "/usr/*/awesome"
+role = "origin"
+origin = "desktop"
+
+[recognize.bspwm]
+path = "/usr/*/bspwm"
+role = "origin"
+origin = "desktop"
+
+[recognize.dwm]
+path = "/usr/*/dwm"
+role = "origin"
+origin = "desktop"
+
+[recognize.labwc]
+path = "/usr/*/labwc"
+role = "origin"
+origin = "desktop"
+
+[recognize.wayfire]
+path = "/usr/*/wayfire"
+role = "origin"
+origin = "desktop"
+
+[recognize.river]
+path = "/usr/*/river"
+role = "origin"
+origin = "desktop"
+
+[recognize.weston]
+path = "/usr/*/weston"
+role = "origin"
+origin = "desktop"
+
+[recognize.cinnamon]
+path = "/usr/*/cinnamon"
+role = "origin"
+origin = "desktop"
+
+[recognize.muffin]
+path = "/usr/*/muffin"
+role = "origin"
+origin = "desktop"
+
+[recognize.budgie-wm]
+path = "/usr/*/budgie-wm"
+role = "origin"
+origin = "desktop"
+
+[recognize.gala]
+path = "/usr/*/gala"
+role = "origin"
+origin = "desktop"
+
+[recognize.mate-panel]
+path = "/usr/*/mate-panel"
+role = "origin"
+origin = "desktop"
+
+[recognize.xfce4-panel]
+path = "/usr/*/xfce4-panel"
+role = "origin"
+origin = "desktop"
+
+[recognize.lxpanel]
+path = "/usr/*/lxpanel"
+role = "origin"
+origin = "desktop"
+
+[recognize.lxqt-panel]
+path = "/usr/*/lxqt-panel"
+role = "origin"
+origin = "desktop"
+
+# Other places requests start from.
+
+[recognize.cron]
+path = [
+    "/usr/sbin/cron",
+    "/usr/sbin/crond",
+    "/usr/bin/crond",
+]
+role = "origin"
+origin = "cron"
+
+[recognize.anacron]
+path = "/usr/sbin/anacron"
+role = "origin"
+origin = "cron"
+
+[recognize.atd]
+path = "/usr/sbin/atd"
+role = "origin"
+origin = "service"
+
+[recognize.sshd]
+path = [
+    "/usr/sbin/sshd",
+    "/usr/bin/sshd",
+    "/usr/lib/openssh/sshd-session",
+    "/usr/libexec/openssh/sshd-session",
+]
+role = "origin"
+origin = "ssh"

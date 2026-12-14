@@ -198,8 +198,8 @@ class Program:
         tries = []
         if self.ident is not None:
             # A recogniser's identity, or a verified name: not one a
-            # process gave itself.
-            sure = r.verified or r.by is not None
+            # process gave itself, nor one inferred from it.
+            sure = (r.verified or r.by is not None) and not r.inferred
             tries.append((sure and self.ident.match(r.name), r.args))
         else:
             tries.append((self._path_fits(r.name, r.verified), r.args))

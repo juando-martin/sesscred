@@ -13,94 +13,15 @@ as proof of identity. Only ``/proc`` is read; nothing is written.
 """
 
 import os
-import re
 from dataclasses import dataclass
-from typing import NamedTuple, Optional
+from typing import Optional
 
 #: Maximum number of processes walked up from the requester.
 MAX_HOPS = 32
 
-_SHELLS = {
-    "sh", "ash", "bash", "dash", "zsh", "ksh", "ksh93", "mksh", "pdksh",
-    "fish", "tcsh", "csh", "yash", "hush",
-}  # fmt: skip
-
 #: Multi-call executables, which run the applet named by ``argv[0]``
 #: (or by ``argv[1]`` when ``argv[0]`` is their own name).
 _MULTICALL = {"busybox", "toybox"}
-
-
-class _Family(NamedTuple):
-    """An interpreter family, for :func:`find_script`."""
-
-    #: Family name; ``"shell"`` matches the names in ``_SHELLS``.
-    name: str
-    #: Regular expression for the executable's basename (None for shells).
-    regex: Optional[re.Pattern]
-    #: Options taking a value, attached (``-Idir``) or as the next
-    #: argument (``-I dir``).
-    with_value: frozenset
-    #: Options meaning "no script file": inline code, a module, or
-    #: standard input.
-    no_script: frozenset
-    #: Short options whose optional value can only be attached
-    #: (``perl -i.bak``): the rest of a cluster is their value. Options
-    #: taking only digits (``perl -l0``, ``-0777``) need not be listed.
-    attached: frozenset = frozenset()
-
-
-_FAMILIES = (
-    _Family(
-        "shell",
-        None,
-        frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}),
-        frozenset({"-c", "-s", "-"}),
-    ),
-    _Family(
-        "python",
-        re.compile(r"(python|pypy)[0-9.]*"),
-        frozenset({"-W", "-X", "--check-hash-based-pycs"}),
-        frozenset({"-c", "-m", "-"}),
-    ),
-    _Family(
-        "perl",
-        re.compile(r"perl[0-9.]*"),
-        frozenset({"-I", "-M", "-m"}),
-        frozenset({"-e", "-E", "-"}),
-        frozenset({"-i", "-C", "-d", "-D", "-x", "-F", "-V"}),
-    ),
-    _Family(
-        "ruby",
-        re.compile(r"ruby[0-9.]*"),
-        frozenset({"-r", "-I", "-C", "-E"}),
-        frozenset({"-e", "-"}),
-        frozenset({"-F", "-i", "-K", "-T", "-W", "-x"}),
-    ),
-    _Family(
-        "node",
-        re.compile(r"node(js)?"),
-        frozenset({"-r", "--require", "--import", "--loader"}),
-        frozenset({"-e", "--eval", "-p", "--print", "-"}),
-    ),
-    _Family(
-        "php",
-        re.compile(r"php[0-9.]*"),
-        frozenset({"-c", "-d", "-z"}),
-        frozenset({"-r", "-a", "-"}),
-    ),
-    _Family(
-        "lua",
-        re.compile(r"lua(jit)?[0-9.]*"),
-        frozenset({"-l"}),
-        frozenset({"-e", "-i", "-"}),
-    ),
-    _Family(
-        "tcl",
-        re.compile(r"(tclsh|wish)[0-9.]*"),
-        frozenset(),
-        frozenset({"-"}),
-    ),
-)
 
 
 @dataclass(frozen=True)
@@ -145,6 +66,15 @@ class Process:
     #: root's cron. False if it runs as us, or that cannot be read; None
     #: if not known (built in tests).
     foreign: Optional[bool] = None
+    #: Its control group (``/proc/PID/cgroup``: the unified hierarchy's,
+    #: else systemd's), such as ``/user.slice/.../session-2.scope``; None
+    #: if not known. A hint only: the user can move their processes.
+    cgroup: Optional[str] = None
+    #: For an interpreter of ours that renamed itself (``python3``
+    #: calling itself ``cinnamon-launcher``): the program it runs, found
+    #: by that name in its ``PATH`` and checked by its ``#!`` line
+    #: (:func:`infer_program`); else None.
+    inferred: Optional[str] = None
 
     @property
     def verified(self):
@@ -195,20 +125,20 @@ def interpreter_family(exe, argv0):
         argv0: The process's ``argv[0]``.
 
     Returns:
-        tuple or None: The internal family description, or None for a
-        program that is not an interpreter.
+        object or None: What :func:`find_script` needs to know of it,
+        from the shipped ``runs`` entries
+        (:data:`sesscred.recognize.SHIPPED`); None for a program that is
+        not an interpreter.
     """
+    from .recognize import shipped_interpreter
+
     for candidate in (exe, argv0):
         if not candidate:
             continue
-        base = os.path.basename(candidate)
-        if base.startswith("-"):  # login shell: argv[0] is "-bash"
-            base = base[1:]
-        if base in _SHELLS:
-            return _FAMILIES[0]
-        for family in _FAMILIES[1:]:
-            if family.regex.fullmatch(base):
-                return family
+        # A login shell's argv[0] is "-bash": the "-" is ignored.
+        family = shipped_interpreter(os.path.basename(candidate))
+        if family is not None:
+            return family
     return None
 
 
@@ -377,9 +307,26 @@ def read_process(pid, proc="/proc"):
     cwd = _readlink(os.path.join(base, "cwd"))
     foreign = _effective_uid(base)
     foreign = foreign is not None and foreign != os.geteuid()
+    cgroup = _cgroup(base)
     if not argv:
         argv = (comm,)
     path, arguments, kind = identify(exe, argv, cwd)
+    inferred = None
+    if (
+        not foreign
+        and kind == "program"
+        and renamed_interpreter(exe, argv)
+        and _same_root(base)
+    ):
+        found = _search_path(base)
+        if found is None and _wiped(base) and ppid > 1:
+            # Renaming wrote over its environment: the parent's is the
+            # best guess of the PATH it was started with, unless the
+            # parent only adopted it (systemd --user).
+            parent = os.path.join(proc, str(ppid))
+            if _effective_uid(parent) == os.geteuid() and not _reaper(parent):
+                found = _search_path(parent)
+        inferred = infer_program(exe, argv, cwd, found)
     return Process(
         pid=pid,
         ppid=ppid,
@@ -394,7 +341,161 @@ def read_process(pid, proc="/proc"):
         kind=kind,
         arg_list=arguments,
         foreign=foreign,
+        cgroup=cgroup,
+        inferred=inferred,
     )
+
+
+def _same_root(base):
+    """False if a process sees another file system: another root
+    directory, or another mount namespace (a container, a sandbox)."""
+    root = _readlink(os.path.join(base, "root"))
+    if root is not None and root != "/":
+        return False
+    mine = _readlink("/proc/self/ns/mnt")
+    theirs = _readlink(os.path.join(base, "ns", "mnt"))
+    return mine is None or theirs is None or mine == theirs
+
+
+def renamed_interpreter(exe, argv):
+    """True for an interpreter that shows only a name it gave itself, no
+    script among its arguments: what :func:`infer_program` is for."""
+    if not exe or not argv:
+        return False
+    family = interpreter_family(exe, None)
+    name = argv[0]
+    return not (
+        family is None
+        or interpreter_family(None, name) is not None
+        or find_script(family, list(argv[1:])) is not None
+        or not name
+        or len(name) > 255
+        or name.startswith("-")
+        or any(c.isspace() or c == ":" for c in name)
+    )
+
+
+def _wiped(base):
+    """True if a process's environment area holds nothing at all, as
+    ``setproctitle`` leaves it (not one merely without ``PATH``)."""
+    try:
+        return not _read(os.path.join(base, "environ")).strip(b"\0")
+    except OSError:
+        return False
+
+
+def _reaper(base):
+    """True if a process is a service manager that adopts orphans."""
+    exe = _readlink(os.path.join(base, "exe"))
+    return os.path.basename(exe or "") == "systemd"
+
+
+def _search_path(base):
+    """The ``PATH`` in a process's environment, or None."""
+    try:
+        raw = _read(os.path.join(base, "environ"))
+    except OSError:
+        return None
+    for item in raw.split(b"\0"):
+        if item.startswith(b"PATH="):
+            return item[5:].decode("utf-8", "surrogateescape")
+    return None
+
+
+#: Most bytes of a ``#!`` line read.
+SHEBANG_BYTES = 256
+
+
+def _shebang(path):
+    """The interpreter a ``#!`` line names (through ``env``), or None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(SHEBANG_BYTES)
+    except OSError:
+        return None
+    if not head.startswith(b"#!"):
+        return None
+    words = head[2:].split(b"\n", 1)[0].split()
+    if words and os.path.basename(words[0]) == b"env":
+        words = [w for w in words[1:] if not w.startswith(b"-")]
+    if not words:
+        return None
+    return words[0].decode("utf-8", "surrogateescape")
+
+
+def infer_program(exe, argv, cwd, search_path):
+    """The program an interpreter that renamed itself runs, or None.
+
+    A program in Python that calls ``setproctitle`` shows only its name
+    (``cinnamon-launcher``); its executable is the interpreter, and its
+    script is not among its arguments. That name is looked for in its
+    ``PATH`` (or relative to its working directory if it has a ``/``),
+    as a shell would have; the first file found counts only if its
+    ``#!`` line names an interpreter of the same kind as the process's
+    executable. Strong evidence, not proof: the result is marked
+    inferred wherever it is shown.
+
+    Args:
+        exe: The executable (``/proc/PID/exe``), or None.
+        argv: The command line.
+        cwd: The working directory, or None.
+        search_path: The ``PATH`` it was started with (its own, or its
+            parent's when renaming wrote over its environment), or None:
+            then only a name with a ``/`` is looked for.
+
+    Returns:
+        str or None: The program's path.
+    """
+    if not renamed_interpreter(exe, argv):
+        return None
+    family = interpreter_family(exe, None)
+    name = argv[0]
+    if "/" in name:
+        if not os.path.isabs(name):
+            if not cwd:
+                return None
+            name = os.path.join(cwd, name)
+        candidates = [name]
+    elif search_path is None:
+        return None  # not a default PATH: it may not be the one used
+    else:
+        candidates = [os.path.join(d, name) for d in search_path.split(":")
+                      if os.path.isabs(d)]  # fmt: skip
+    for path in candidates:
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            continue
+        interpreter = _shebang(path)
+        if interpreter is None:
+            return None
+        named = interpreter_family(None, interpreter)
+        if named is None or named.name != family.name:
+            return None
+        # As /proc gives paths: /bin is /usr/bin on most systems. The
+        # script's own name is kept, as for a script run directly.
+        where, name = os.path.split(os.path.normpath(path))
+        return os.path.join(os.path.realpath(where), name)
+    return None
+
+
+def _cgroup(base):
+    """The control group in ``cgroup``: the unified hierarchy's line
+    (``0::PATH``), else systemd's (``N:name=systemd:PATH``); None."""
+    try:
+        text = _read(os.path.join(base, "cgroup")).decode(
+            "utf-8", "surrogateescape"
+        )
+    except OSError:
+        return None
+    found = None
+    for line in text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        if parts[0] == "0" and parts[1] == "":
+            return parts[2] or None
+        if parts[1] == "name=systemd":
+            found = parts[2] or None
+    return found
 
 
 def _effective_uid(base):
@@ -418,9 +519,15 @@ def _effective_uid(base):
 def process_chain(start_pid, proc="/proc", max_hops=MAX_HOPS):
     """Read the processes from ``start_pid`` up the tree.
 
-    Stops at PID 1 (not included), at a process that cannot be read,
-    after ``max_hops`` processes, or on a cycle. Processes may exit
-    meanwhile; the chain is a best-effort snapshot.
+    Ends where the system begins, without a list of names (DESIGN
+    §8.1): the last processes read are cut after the first of a run of
+    other users' processes with none of ours above it (a daemon such as
+    ``lightdm``, root's ``sshd`` or ``cron``). Set-uid programs we
+    started (``sudo``, ``su``, ``firejail``, even two in a row) have
+    ours above them, and stay. The walk stops after our ``systemd
+    --user`` and at PID 1 (not included), at a process that cannot be
+    read, after ``max_hops`` processes, or on a cycle. Processes may
+    exit meanwhile; the chain is a best-effort snapshot.
 
     Args:
         start_pid: First process: the parent of the ``sesscred``
@@ -440,8 +547,34 @@ def process_chain(start_pid, proc="/proc", max_hops=MAX_HOPS):
         if info is None:
             break
         chain.append(info)
+        if is_user_service_manager(info):
+            break
         pid = info.ppid
-    return chain
+    return chain[: system_start(chain) + 1]
+
+
+def system_start(chain):
+    """The index where the system begins in a chain (nearest first): the
+    first of the run of other users' processes that ends it, not the
+    nearest one (a set-uid tool asking); else the last index."""
+    i = len(chain)
+    while i > 1 and chain[i - 1].foreign:
+        i -= 1
+    return i if i < len(chain) else len(chain) - 1
+
+
+def is_user_service_manager(p):
+    """True for the user's ``systemd --user``: by its executable when it
+    can be read; else by its names, unless it runs as us (a program that
+    hid its executable)."""
+    if "--user" not in p.argv[1:]:
+        return False
+    if p.exe is not None:
+        return os.path.basename(p.exe) == "systemd"
+    if p.foreign is False:
+        return False
+    first = p.argv[0] if p.argv else ""
+    return "systemd" in {os.path.basename(n) for n in (first, p.comm) if n}
 
 
 def tty_name(tty_nr):
@@ -510,7 +643,8 @@ def is_interactive_shell(proc):
     if proc.kind != "interpreter" or not proc.tty_nr:
         return False
     name = os.path.basename(proc.exe or (proc.argv[0] if proc.argv else ""))
-    if name.lstrip("-") not in _SHELLS:
+    family = interpreter_family(None, name)
+    if family is None or family.name != "shell":
         return False
     for arg in proc.argv[1:]:
         if arg == "--command" or (

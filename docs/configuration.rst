@@ -233,7 +233,11 @@ Recognizing programs: ``[recognize.NAME]``
 
 In ``config.toml``, tables of ``[recognize.NAME]`` say what processes
 are, when sesscred cannot tell by itself. ``path`` is a pattern as in
-``[program.NAME]``, and ``role`` one of:
+``[program.NAME]``, or a list of them. With ``versions = true`` a
+version number may follow: ``path = "python"`` then also matches
+``python3.13``. In place of ``path``, ``regex`` is a regular expression
+the whole name (without its directory) must match, such as
+``"(tclsh|wish)[0-9.]*"``. ``role`` is one of:
 
 ``"runs"``
    An interpreter: the program is the script it runs. ``program`` says
@@ -242,7 +246,10 @@ are, when sesscred cannot tell by itself. ``path`` is a pattern as in
    ``{ after = "run" }`` (the first after that subcommand).
    ``value_options`` are options that take a value, and ``no_program``
    options that mean there is no script to name (``-c``). An option it
-   does not know leaves the interpreter as the program.
+   does not know leaves the interpreter as the program. ``attached``
+   are short options whose value can only be written joined to them
+   (``perl -i.bak``), and ``shell = true`` says it is a shell, which
+   reads ``+o`` as an option too.
 ``"wrapper"``
    Looked through, like ``nice``.
 ``"tool"``
@@ -268,6 +275,22 @@ For example::
 Programs that run others on your behalf (shells, ``sudo``, your
 scripts) are not origins: what is above them would no longer tell
 requests apart.
+
+What sesscred knows without configuration is in the same format, in
+``recognize.toml`` in its package: the shells, interpreters, wrappers
+(``nice``, ``timeout``...), tools (``sudo``, ``ssh``, ``git``...),
+desktops, cron and sshd. Your entries are tried before it. An entry of
+yours with the NAME of one of them replaces it, and ``off = true``
+alone turns it off::
+
+   [recognize.xfce4-panel]
+   off = true
+
+Turning one off or changing it changes what your rules see: a program
+it looked through, or the desktop it stopped at, becomes a program of
+the request, so a rule that matched may no longer match. Copy the
+shipped entry when you change it, and check your rules with ``sesscred
+requester`` afterwards.
 
 Upgrading from 0.10
 ~~~~~~~~~~~~~~~~~~~
@@ -646,7 +669,7 @@ The editor
 
 ``sesscred edit`` opens the editor, a GTK3 window (it needs PyGObject:
 ``python3-gi`` and ``gir1.2-gtk-3.0`` in Debian). Its pages are on the
-left: three for ``rules.toml``, four for ``config.toml``.
+left: three for ``rules.toml``, five for ``config.toml``.
 
 The rules pages keep their changes until **Save…** at the bottom,
 which lists what the changes do in words: the rules added, removed,
@@ -676,7 +699,15 @@ bottom. If ``rules.toml`` changed on disk meanwhile, nothing is saved:
   recent``) and what the rules decide for each now. **Show its rule**
   selects the rule that decides it; **Make a rule…** proposes the
   narrowest rule for it, as *Always…* does, placed above the rule that
-  decides it now, and adds it with the action you choose.
+  decides it now, and adds it with the action you choose. Below the
+  list are the processes of the selected request, nearest first, up to
+  where the system begins: each with its arguments, whether it runs as
+  you or as another user, what it is taken for (the tool, a program of
+  the request, looked through, where it started, outside the request:
+  grey), and the entry that says so. **Recognize…** opens the Recognize
+  page on the entry for the selected process: the one that decides it
+  now, or a new one to start from. Requests recorded by sesscred 0.11
+  or earlier show only their programs.
 - **Programs** lists the ``[program.NAME]`` tables: name, label, path,
   arguments and what dialogs say it does, and how many rules name each.
   A program that rules name cannot be deleted.
@@ -708,6 +739,15 @@ now (in red: caching for longer, saving what you type, dialogs offering
 - **Cached** has ``[session]``, and lists what is cached in the session,
   by domain and user (no password is read), to forget the selected
   entries, or all. ``sesscred edit -n NAME`` shows another cache.
+- **Recognize** lists your ``[recognize.NAME]`` entries, then the
+  shipped ones in grey, in the order they are tried. Select one to see
+  or change it; saving a shipped one writes your copy, which replaces
+  it. **New** starts an entry, **Turn off…** writes ``off = true`` for
+  a shipped one, and **Remove…** takes yours out (a shipped entry of
+  that name is used again). Below the form, the recorded requests the
+  change would treat differently: their programs, and their decision
+  (in red if it gives more). Changing or turning off a shipped entry,
+  and making something looked through or a tool, are dangerous changes.
 
 Settings marked (!) can run programs or decide who gets or keeps
 secrets: tick **Allow dangerous changes** at the bottom to change them.

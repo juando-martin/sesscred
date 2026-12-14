@@ -637,7 +637,9 @@ def _show_facts(requester):
             what = "a program" if r.name == (p.exe or "") else f"runs {name}"
             if r.by:
                 what += f" (as {display(r.by, 60)} says)"
-            if not r.verified:
+            if r.inferred:
+                what += ", probably: inferred from the name it gave itself"
+            elif not r.verified:
                 what += ", name not verified"
         elif r.role == ORIGIN:
             what = f"where it started: {r.origin}"
@@ -688,7 +690,8 @@ def _with_rulings(cfg, seen, lines):
     out = []
     for s, line in zip(seen, lines):
         ruling = decide(rs.rules, rs.programs,
-                        Request(s.facts(), s.domain, s.user or None),
+                        Request(s.facts(cfg.table), s.domain,
+                                s.user or None),
                         rs.otherwise)  # fmt: skip
         where = ruling.rule.where() if ruling.rule else "otherwise"
         out.append(f"{line}\n      now: {ruling.decision.value} ({where})")
