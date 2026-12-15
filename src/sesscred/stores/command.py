@@ -212,6 +212,7 @@ class CommandStore(Reader, Writer):
     type = "command"
     name = "command"
     NEEDS_TABLE = True
+    LOOKUP_HINT = "The entry's name in the password manager, such as web/nas."
     SETTINGS = {
         "get": Setting(
             _template,

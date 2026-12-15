@@ -266,6 +266,48 @@ The proposal is shown, not edited: a form where a step, "any arguments"
 or "only from cron" can be chosen before adding is left for later
 (§16). The rule is widened afterwards in the editor.
 
+### 7.1b Use a stored entry
+
+When no store has the credential, the typing dialog of `gtk` offers
+**Use a stored entry…**: the user points to an entry already in a store
+instead of typing it (`Answer.stored`). The dialog runs as a child that
+answers once, so the engine drives a sequence (`Engine._use_stored`):
+
+1. `Lookup`: the store (those that can read and take a lookup typed as
+   text, the policy's first) and the lookup, with the store's
+   `LOOKUP_HINT`. The lookup is checked by the store's `check_lookup`.
+2. The store lists the entries it finds (`Reader.matches`, KeePassXC:
+   `get-logins` of the URL, each with the simplest lookup, adding
+   `title` and `login`, that finds just it); a store that cannot list
+   gives what `find` finds. None found: step 1 again, with the store's
+   `LOOKUP_MISSING` (KeePassXC: add the URL to the entry, or type one
+   it has).
+3. `Pick`: the entries by title and user, never a secret, and
+   **Remember it for this domain** (ticked) showing the block
+   (`pointing.plan`).
+4. `find` with the picked lookup; the credential is handed out as from
+   that store (cached with its entry and ref), after the rules: a deny
+   still refuses, and "for this session" applies as when typing. The
+   pointing is the user's word, as typing is. The block is written
+   (if the file is still what was read): exactly the request's domain
+   and user, just before the block that matched (with its settings and
+   lookups, and the store added to `stores` if needed), or the lookup
+   set in that block if it already is exactly that. A block with a
+   `user` also applies to requests naming none, one without to every
+   user: requests for the domain with no user, other users named in
+   blocks and an unnamed one are resolved before and after, and those
+   that change are listed in the Pick dialog, where Remember then starts
+   unticked (so a block for a user always lists requests naming none,
+   unless the request remembered named none). Nothing is
+   remembered for a domain with `*`, or if the file no longer resolves
+   the request to the same block. A store's answer is checked as in a
+   lookup (user, password, ref), and any exception of a store gives
+   the Lookup dialog again with its type only.
+
+Back returns one step; the whole sequence is shown at most
+`POINT_ROUNDS` times. The store is never written. Only `gtk` offers it
+for now; the terminal may later, with the same engine code.
+
 ### 7.2 What dialogs show
 
 Confirmations and typing dialogs show at most three lines:
@@ -2114,7 +2156,12 @@ the requester description and the terminal.
   on stdin, the answer comes back as JSON on stdout, and it is killed
   `GRACE` seconds after its timeout. Text is set as plain text. Any
   exit status but 0, unparsable output or an answer not offered is no
-  answer. A confirmation shows the details at once (no More…), and
+  answer. Details are behind a **Details** toggle at the left of the
+  buttons, in the same window (`Prompter.has_details_button`): the
+  message keeps who asks, what for and the short notes (a refused
+  password, a store locked, a request saved), so they are always
+  seen; `prompt.details` opens it at first. A confirmation has no
+  More…, and
   `remember=True` (`Prompter.has_remember`) turns "for this session" and
   "always…" into a Remember choice beside Deny and Allow; an `always`
   answer carries the button pressed (`Prompter.always_action`), so the

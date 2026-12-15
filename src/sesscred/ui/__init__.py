@@ -22,13 +22,14 @@ from ..prompt import Answer, finish_form
 from ..values import _has_control
 from .base import (
     AFTER_SAVE, DENY, LATE, ONCE, SESSION, UI, Confirm, Details, Form,
-    EXTRA, Notice, Question, Subject, Text, Type, YesNo,
+    EXTRA, Lookup, Notice, Pick, Question, Subject, Text, Type, YesNo,
 )  # fmt: skip
 from .lines import LineUI
 
 __all__ = [
     "DENY", "ONCE", "SESSION", "UI", "Confirm", "Details", "Form",
-    "Notice", "Question", "Subject", "Text", "Type", "YesNo", "LineUI",
+    "Lookup", "Notice", "Pick", "Question", "Subject", "Text", "Type",
+    "YesNo", "LineUI",
     "ask", "select", "wrap",
 ]  # fmt: skip
 
@@ -141,6 +142,34 @@ def _check(question, answer):
             return '"for this session" is not yes or no'
         if answer.session and not question.sessions:
             return '"for this session" was not offered'
+        if type(answer.stored) is not bool:
+            return '"use a stored entry" is not yes or no'
+        if answer.stored and (not question.stored or answer.password):
+            return '"use a stored entry" was not offered'
+        return ""
+    if isinstance(question, Lookup):
+        names = [name for name, _ in question.stores]
+        if (
+            not isinstance(answer, tuple)
+            or len(answer) != 2
+            or answer[0] not in names
+            or type(answer[1]) is not str
+        ):
+            return "not a store and an entry"
+        if len(answer[1]) > TEXT_MAX or _has_control(answer[1]):
+            return "the entry is too long or has control characters"
+        return ""
+    if isinstance(question, Pick):
+        if (
+            not isinstance(answer, tuple)
+            or len(answer) != 2
+            or type(answer[0]) is not int
+            or not 0 <= answer[0] < len(question.entries)
+            or type(answer[1]) is not bool
+        ):
+            return "not one of the entries"
+        if answer[1] and question.blocks is None:
+            return "remembering it was not offered"
         return ""
     if isinstance(question, Form):
         return _check_form(question.fields, answer)

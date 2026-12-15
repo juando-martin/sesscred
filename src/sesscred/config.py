@@ -144,7 +144,8 @@ PROMPT = {
     "details": Setting(
         S.boolean,
         False,
-        'Show everything about a request at once, without "More…".',
+        'Show everything about a request at once: without "More…", '
+        "or with sesscred's own dialog's Details open.",
     ),
     "remember_requests": Setting(
         _remember,

@@ -170,6 +170,20 @@ class Found:
 
 
 @dataclass(frozen=True)
+class Match:
+    """An entry a store has for a lookup, shown for the user to pick
+    (:meth:`Reader.matches`). No secret."""
+
+    #: The entry's title, or None.
+    entry: Optional[str]
+    #: The entry's user, ``""`` if it has none.
+    user: str
+    #: The lookup, as written in a ``[[credential]]`` block (a TOML
+    #: value), that finds exactly this entry for the request.
+    lookup: Any
+
+
+@dataclass(frozen=True)
 class Saved:
     """What a :class:`Writer` stored."""
 
@@ -233,6 +247,12 @@ class Store(abc.ABC):
     #: The type's name for the user ("KeePassXC"), shown for an instance
     #: of the type's own name; empty: the type name.
     TITLE: ClassVar[str] = ""
+    #: What to type to point to an entry, in a lookup of text ("Use a
+    #: stored entry", DESIGN §7.1b); empty for a general hint.
+    LOOKUP_HINT: ClassVar[str] = ""
+    #: Said when such a lookup finds nothing, with ``{store}`` and
+    #: ``{text}`` replaced; empty for a general message.
+    LOOKUP_MISSING: ClassVar[str] = ""
 
     @classmethod
     def check_settings(cls, settings):
@@ -299,6 +319,27 @@ class Reader(Store):
         Raises:
             StoreUnavailable: The store cannot be used now.
         """
+
+    def matches(self, domain, user, lookup) -> Optional[list]:
+        """The entries a lookup the user typed finds, to pick one
+        ("Use a stored entry", DESIGN §7.1b).
+
+        Optional: the default, None, means the store cannot list them;
+        then :meth:`find` with the lookup is used as it is.
+
+        Args:
+            domain: The requested domain.
+            user: The requested user, or None.
+            lookup: The checked lookup (:meth:`~Store.check_lookup` of
+                what the user typed).
+
+        Returns:
+            list or None: :class:`Match` objects, possibly none.
+
+        Raises:
+            StoreUnavailable: The store cannot be used now.
+        """
+        return None
 
 
 class Writer(Store):

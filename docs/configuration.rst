@@ -593,13 +593,65 @@ that program::
 
 *More…* asks the same question showing the rest: where the password comes
 from, the processes, where the request started, and which rule decided.
-sesscred's own dialog shows it all at once, the rest in a box that
-scrolls; kdialog has no room for the button, so it shows everything at
-once too; so do the others with ``details = true`` in ``[prompt]``.
+sesscred's own dialog keeps it in the same window: **Details**, at the
+left of the buttons, opens the rest in a box under the choices, and
+closes it again; who asks, what for, and short notes such as *The last
+password was refused* are always shown. kdialog has no room for the
+button, so it shows everything at once; so do the others with
+``details = true`` in ``[prompt]``, which also opens **Details** at
+first.
 
 When a password is asked again because the last one was wrong, the
 dialog where you type it says so: *The last password was refused.* For
 an ssh key it asks for *the passphrase of the ssh key PATH*.
+
+.. _stored-entry:
+
+Using a password already in a store
+-----------------------------------
+
+When no store has the password, sesscred's own dialog (``gtk``) offers
+**Use a stored entry…** beside OK, for a password you know is already
+in a store under another name:
+
+1. Choose the store and type how to find the entry: for KeePassXC, a
+   URL the entry has, as KeePassXC shows it; for the Secret Service,
+   the service; for a ``command`` store, the entry's name. **Find**
+   looks for it; if nothing is found, the dialog says so and asks
+   again. For KeePassXC: add the request's URL to the entry in
+   KeePassXC, or type one it has. **Back** returns to the password
+   dialog.
+2. Pick one of the entries found (KeePassXC lists them by title and
+   user; never a password). **Remember it for this domain**, ticked,
+   shows the ``[[credential]]`` block it adds to ``config.toml``, for
+   exactly this domain and user, so the next request finds the entry
+   without asking::
+
+      [[credential]]
+      domain = "nas.example.com"
+      user = "admin"
+      keepassxc = "box.example.com"
+
+   The block goes just before the one that applied to the request, with
+   its settings; if that one already is exactly for this domain and
+   user, the lookup is added to it. Widen it later on the editor's
+   Passwords page.
+
+   A block with a ``user`` also applies to requests that name no user,
+   and one without a user to every user. When the block would change
+   other requests for the domain, the dialog says which, and Remember
+   starts unticked. A block for one user always does, when it was asked
+   for that user: a later request that names no user would take the
+   block's user, and its password. Nothing is
+   remembered for a domain with ``*`` in it, which would be a pattern,
+   or when ``config.toml`` changed while the dialog was open.
+
+Pointing to the entry is your answer, as typing the password is: it is
+handed out as from that store, after the rules (a deny still refuses),
+and *Allow it for this session* applies as when typing. sesscred never
+changes the store. Remembering needs ``tomlkit`` (``sesscred[edit]``)
+and a configuration file; without them the entry is used once. Other
+dialogs and the terminal type the password as before.
 
 Who is the ``label`` of the program the deciding rule names; without
 one, words such as *the script ~/bin/mount-nas.sh, through sudo (run
@@ -726,7 +778,9 @@ now (in red: caching for longer, saving what you type, dialogs offering
   **Remove…**, **Up** and **Down** change the blocks. An empty field is
   not set: beside it is what applies then, and whether it comes from
   ``[defaults]``. Store names are checklists (ordered ones have Up and
-  Down), a user is Any / This / No user, and a known lookup such as
+  Down); in a block that does not set them, the default's names are
+  shown ticked and greyed: **Change…** sets them in the block, to edit,
+  and **Use the default** unsets them again, a user is Any / This / No user, and a known lookup such as
   KeePassXC is separate URL, title and login fields; unknown plug-in
   values can still be entered as TOML. The uncommon **input** and
   **allow_session** settings are under **Advanced**, open by itself when

@@ -162,13 +162,24 @@ def no_wheel(widget):
 class Checklist(Gtk.Box):
     """Names ticked from a finite list, optionally in order (Up, Down).
     Its value is the text ``a, b`` (``[]`` for none), or the original
-    text while the choice is what it was."""
+    text while the choice is what it was.
 
-    def __init__(self, text, options, ordered=True, selected=None):
+    With ``inherited`` (the list used when the setting is not set), an
+    unset setting shows those names ticked and greyed; **Change…** makes
+    them the setting's own, to edit, and **Use the default** unsets it
+    again (value ``""``)."""
+
+    def __init__(self, text, options, ordered=True, selected=None,
+                 inherited=None):  # fmt: skip
         super().__init__(spacing=PAD)
         chosen = list(_names(text) if selected is None else selected)
         self.original_text, self.original = text, list(chosen)
         self.ordered, self.callbacks = ordered, []
+        self.inherited = None if inherited is None else list(inherited)
+        self.inheriting = (self.inherited is not None
+                           and not text.strip())  # fmt: skip
+        if self.inheriting:
+            chosen = list(self.inherited)
         # ticked, name
         self.store = Gtk.ListStore(bool, str)
         for name in dict.fromkeys([*chosen, *options]):
@@ -182,6 +193,7 @@ class Checklist(Gtk.Box):
         column = Gtk.TreeViewColumn("", text_cell)
         column.set_cell_data_func(text_cell, _shown_name)
         self.tree.append_column(column)
+        self.toggle, self.text_cell = toggle, text_cell
         rows = max(1, min(7, len(self.store)))
         box = scrolled(self.tree)
         box.set_min_content_height(rows * 24)
@@ -194,8 +206,45 @@ class Checklist(Gtk.Box):
             button = Gtk.Button(label=text_)
             button.connect("clicked", lambda _, s=step: self.move(s))
             self.buttons.pack_start(button, False, False, 0)
-        if ordered:
+        self.switch = None
+        if self.inherited is not None:
+            self.switch = Gtk.Button()
+            self.switch.connect("clicked", lambda _: self._switch())
+            self.buttons.pack_start(self.switch, False, False, 0)
+        if ordered or self.switch is not None:
             self.pack_start(self.buttons, False, False, 0)
+        self._show_state()
+
+    def _show_state(self):
+        """Grey and lock the names while inherited; the button says
+        what it does."""
+        for cell in (self.toggle, self.text_cell):
+            cell.set_property("sensitive", not self.inheriting)
+        self.toggle.set_property("activatable", not self.inheriting)
+        for child in self.buttons.get_children():
+            if child is not self.switch:
+                child.set_sensitive(not self.inheriting)
+        if self.switch is not None:
+            self.switch.set_label("Change…" if self.inheriting
+                                  else "Use the default")  # fmt: skip
+            self.switch.set_tooltip_text(
+                "Not set here: the default is used. Change… sets it here."
+                if self.inheriting else
+                "Unset it here, to use the default."
+            )  # fmt: skip
+        self.tree.queue_draw()
+
+    def _switch(self):
+        """From inherited to the setting's own, or back."""
+        self.inheriting = not self.inheriting
+        if self.inheriting:
+            names = [r[1] for r in self.store]
+            self.store.clear()
+            for name in dict.fromkeys([*self.inherited, *names]):
+                self.store.append([name in self.inherited, name])
+            self._sort()
+        self._show_state()
+        self._changed()
 
     def _sort(self):
         """Ticked names first, in their order."""
@@ -241,8 +290,12 @@ class Checklist(Gtk.Box):
         self._changed()
 
     def get(self):
+        if self.inheriting:
+            return ""  # not set: the default is used
         names = self.chosen()
-        if names == self.original:
+        if names == self.original and (
+            self.original_text.strip() or self.inherited is None
+        ):
             return self.original_text
         return ", ".join(names) if names else "[]"
 

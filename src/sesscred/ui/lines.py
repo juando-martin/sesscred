@@ -20,7 +20,7 @@ from ..values import display
 from ..prompt.gui import GRACE
 from ..wording import lines
 from .base import AFTER_SAVE, DENY, ONCE, SESSION, UI, Confirm, Form
-from .base import EXTRA, Notice, Text, Type, YesNo
+from .base import EXTRA, Lookup, Notice, Pick, Text, Type, YesNo
 
 log = logging.getLogger("sesscred")
 
@@ -88,17 +88,27 @@ class LineUI(UI):
                 domain=question.subject.domain,
                 word=question.subject.secret,
                 offer_session=question.sessions,
+                offer_stored=question.stored and self.prompter.has_stored,
             )
+            refused = f"The last {question.subject.secret} was refused."
+            if self.prompter.has_details_button:
+                # Who asks and why always shown; the rest behind Details.
+                req = self._request(
+                    question, True, (refused,) if question.retry else (),
+                    user=question.user, domain=question.subject.domain,
+                    word=question.subject.secret,
+                    offer_session=question.sessions,
+                    offer_stored=question.stored
+                    and self.prompter.has_stored,
+                )  # fmt: skip
+                return self.prompter.ask_credentials(req)
             if not self.details and question.details is not None:
                 # Why it is asked, without who asks: as compact as ever.
                 req = dataclasses.replace(
                     req, details=tuple(question.details.notes)
                 )
             if question.retry:  # shown even without the details
-                req = dataclasses.replace(req, details=(
-                    f"The last {question.subject.secret} was refused.",
-                    *req.details,
-                ))  # fmt: skip
+                req = dataclasses.replace(req, details=(refused, *req.details))
             return self.prompter.ask_credentials(req)
         if isinstance(question, Form):
             req = self._request(question, True, message=question.message,
@@ -121,6 +131,19 @@ class LineUI(UI):
         if isinstance(question, Text):
             req = self._request(question, True, message=question.message)
             return self.prompter.ask_text(req, secret=question.secret)
+        if isinstance(question, Lookup):
+            req = self._request(question, False, message=question.message)
+            return self.prompter.ask_lookup(
+                req, list(question.stores), question.store, question.text,
+                question.problem,
+            )  # fmt: skip
+        if isinstance(question, Pick):
+            req = self._request(question, False, message=question.message)
+            return self.prompter.ask_pick(
+                req, list(question.entries),
+                None if question.blocks is None else list(question.blocks),
+                None if question.affects is None else list(question.affects),
+            )  # fmt: skip
         if isinstance(question, Notice):
             req = self._request(question, True, message=question.message)
             self.prompter.notify(req)
@@ -131,6 +154,22 @@ class LineUI(UI):
         subject's lines (or ``message``), and if ``full`` the details."""
         if message is None:
             message = "\n".join(lines(question.subject))
+        if self.prompter.has_details_button:
+            # The notes are short and must be seen: with the message. The
+            # rest is behind the dialog's Details button.
+            shown = [*notes]
+            if question.details is not None:
+                shown += question.details.notes
+            if shown:
+                message = "\n".join([message, *shown]) if message else (
+                    "\n".join(shown))  # fmt: skip
+            details = ()
+            if question.details is not None:
+                details = self._details(question.details, notes_too=False)
+            return Request(
+                title=question.title, message=message, details=details,
+                timeout=question.timeout, open_details=self.details, **kw,
+            )  # fmt: skip
         details = tuple(notes)
         if full and question.details is not None:
             details = self._details(question.details, notes)
@@ -143,10 +182,10 @@ class LineUI(UI):
         )
 
     @staticmethod
-    def _details(details, notes=()):
+    def _details(details, notes=(), *, notes_too=True):
         """The detail lines: notes, where it comes from, the permission
         and why, then who asks."""
-        out = [*notes, *details.notes]
+        out = [*notes, *details.notes] if notes_too else []
         if details.origin is not None:
             out.append(f"From: {details.origin}")
         if details.permission is not None:

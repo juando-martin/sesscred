@@ -69,6 +69,13 @@ class Request:
     #: The extra button of :meth:`Prompter.choose` grants nothing (a
     #: "Cancel"): a dialog may put it where Escape lands.
     extra_safe: bool = False
+    #: Show the details at once, for a prompter with
+    #: :attr:`Prompter.has_details_button` (``prompt.details``).
+    open_details: bool = False
+    #: In typing dialogs, offer "Use a stored entry…"
+    #: (:attr:`Answer.stored`), for a prompter with
+    #: :attr:`Prompter.has_stored`.
+    offer_stored: bool = False
     #: What is typed, ``"password"`` or ``"passphrase"``, when
     #: :attr:`domain` is cut; None decides it from :attr:`domain`.
     word: Optional[str] = None
@@ -118,6 +125,9 @@ class Answer:
     password: str = field(repr=False)
     #: The user chose "this session" (:attr:`Request.offer_session`).
     session: bool = False
+    #: The user chose to point to an entry already in a store instead
+    #: (:attr:`Request.offer_stored`); then nothing was typed.
+    stored: bool = False
 
 
 #: Answers of :meth:`Prompter.choose`: the accept button, the extra
@@ -218,6 +228,14 @@ class Prompter(abc.ABC):
     #: ``"allow"`` or ``"deny"``: what the last :data:`ALWAYS` answer
     #: chose, for a prompter with :attr:`has_remember`; else None.
     always_action = None
+    #: True if every dialog keeps
+    #: :attr:`~sesscred.prompt.Request.details` behind a
+    #: Details button, in the same window: the message then carries the
+    #: short notes that must be seen.
+    has_details_button = False
+    #: True if :meth:`ask_credentials` can offer "Use a stored entry…"
+    #: and :meth:`ask_lookup` and :meth:`ask_pick` show dialogs.
+    has_stored = False
 
     @classmethod
     @abc.abstractmethod
@@ -324,6 +342,43 @@ class Prompter(abc.ABC):
             shown = dataclasses.replace(
                 req, message=f"{req.message}\n\n{problem}"
             )
+        return None
+
+    def ask_lookup(self, req, stores, store, text, problem=None):
+        """Ask which store, and how to find the entry in it.
+
+        Args:
+            req: The :class:`Request`.
+            stores: ``(name, hint)`` pairs: each store offered, and what
+                to type for it ("the entry's URL, as KeePassXC shows
+                it").
+            store: The store chosen first.
+            text: The text shown first.
+            problem: Why it is asked again (nothing found), or None.
+
+        Returns:
+            tuple or None: ``(store, text)``, or None to go back. The
+            default shows nothing.
+        """
+        return None
+
+    def ask_pick(self, req, entries, blocks, affects=None):
+        """Ask which of the entries found to use, and whether to
+        remember it.
+
+        Args:
+            req: The :class:`Request`.
+            entries: What each entry is, in words (no secret).
+            blocks: For each entry, the ``[[credential]]`` block that
+                would remember it; or None if it cannot be remembered.
+            affects: For each entry, what else its block would change
+                (``""`` for nothing), or None: Remember starts unticked
+                for one that changes more.
+
+        Returns:
+            tuple or None: ``(index, remember)``, or None to go back.
+            The default shows nothing.
+        """
         return None
 
     def show_form(self, req, fields):

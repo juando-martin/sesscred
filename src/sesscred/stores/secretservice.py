@@ -411,6 +411,7 @@ class SecretServiceStore(Reader, Writer):
     type = "secretservice"
     name = "secretservice"
     TITLE = "Secret Service"
+    LOOKUP_HINT = "The service the item is stored for."
     SETTINGS = {
         "unlock": Setting(
             S.boolean,

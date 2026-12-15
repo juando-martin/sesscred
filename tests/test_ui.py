@@ -696,3 +696,38 @@ def test_remember_always_cancelled_asks_again():
     tool = Remember((ALWAYS, "allow"), NO, NO)
     assert LineUI(tool).ask(confirm(always=lambda: proposal)) == DENY
     assert proposal.added == [] and len(tool.asked) == 3
+
+
+class Gtkish(Tool):
+    """A tool that keeps the details behind a Details button."""
+
+    name = "gtkish"
+    has_more = False
+    has_details_button = True
+
+
+def test_a_details_button_keeps_who_asks_and_the_notes_in_view():
+    noted = dataclasses.replace(DETAILS, notes=("KeePassXC is locked.",))
+    tool = Gtkish(YES)
+    assert LineUI(tool).ask(confirm(details=noted)) == ONCE
+    _, req, _, _ = tool.asked[0]
+    # Who asks and the note: always shown. The rest: behind the button,
+    # closed unless prompt.details is set.
+    assert req.message.startswith(wording.lines(SUBJECT)[0])
+    assert req.message.endswith("KeePassXC is locked.")
+    assert "KeePassXC is locked." not in req.details
+    assert "From: the session cache" in req.details
+    assert req.details[-1] == "~/bin/mount-nas.sh  (pid 7)"
+    assert not req.open_details
+    tool = Gtkish(YES)
+    LineUI(tool, details=True).ask(confirm(details=noted))
+    assert tool.asked[0][1].open_details
+
+
+def test_a_refused_password_is_said_outside_the_details():
+    tool = Gtkish(Answer("alice", "pw"))
+    q = Type(**Q, details=DETAILS, user="alice", retry=True)
+    LineUI(tool).ask(q)
+    _, req = tool.asked[0]
+    assert req.message.endswith("The last password was refused.")
+    assert "From: the session cache" in req.details

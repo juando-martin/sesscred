@@ -744,8 +744,14 @@ class PasswordsPage(ConfigPage):
     def _policy(self, rows, draft, key):
         text = draft.policy[key]
         if key in C.LISTS:
-            widget = Checklist(text, _store_names(self.model, key),
-                               ordered=key == "stores")  # fmt: skip
+            cfg = self.model.cfg
+            value = (cfg.defaults[key] if key in cfg.defaults
+                     else POLICY[key].default)  # fmt: skip
+            widget = Checklist(
+                text, _store_names(self.model, key), ordered=key == "stores",
+                inherited=list(value) if isinstance(value, (list, tuple))
+                else None,
+            )  # fmt: skip
         elif key == "cache":
             widget = choice(text, CACHE, entry=True)
         elif key in C.CHOICES:

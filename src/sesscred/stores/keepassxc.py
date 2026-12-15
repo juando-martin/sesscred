@@ -42,7 +42,17 @@ from ..errors import (
 from ..runtime import FileLock, read_private, write_private
 from ..schema import Setting, suggestion
 from ..values import display
-from . import CHOICE, INFO, Conflict, Field, Found, Reader, Saved, Writer
+from . import (
+    CHOICE,
+    INFO,
+    Conflict,
+    Field,
+    Found,
+    Match,
+    Reader,
+    Saved,
+    Writer,
+)
 
 log = logging.getLogger("sesscred")
 
@@ -104,6 +114,14 @@ class KeePassXCStore(Reader, Writer):
     type = "keepassxc"
     name = "keepassxc"
     TITLE = "KeePassXC"
+    LOOKUP_HINT = (
+        "A URL the entry has, as KeePassXC shows it (https:// may be left "
+        "out)."
+    )
+    LOOKUP_MISSING = (
+        "KeePassXC has no entry with the URL {text}. Type a URL the entry "
+        "has, or add this one to it in KeePassXC and try again."
+    )
     LOOKUP_KEYS = LOOKUP_KEYS
     SETTINGS = {
         "socket": Setting(
@@ -435,6 +453,73 @@ class KeePassXCStore(Reader, Writer):
             if not login and not mapped and fallback is None:
                 fallback = e
         return fallback
+
+    def matches(self, domain, user, lookup):
+        """The entries KeePassXC has for the lookup's URL, each with the
+        lookup that finds just it for this request (``title`` and
+        ``login`` added when needed). Entries no lookup can tell apart
+        are shown once.
+
+        Raises:
+            sesscred.errors.StoreUnavailable: KeePassXC cannot be used.
+        """
+        from .kpxc import (
+            ERR_ACTION_CANCELLED_OR_DENIED,
+            KpxcError,
+            ProtocolError,
+        )
+
+        urls = self.urls(domain, lookup)
+        if not urls:
+            return []
+        client, assoc = self._ready()
+        entries = []
+        for url in urls:
+            try:
+                entries = client.get_logins(url, assoc["id"], assoc["key"])
+            except KpxcError as e:
+                if e.code == ERR_ACTION_CANCELLED_OR_DENIED:
+                    return []
+                raise StoreUnavailable(f"KeePassXC: {e}") from None
+            except (ProtocolError, TimeoutError, OSError) as e:
+                raise StoreUnavailable(f"KeePassXC: {e}") from None
+            entries = [e for e in entries
+                       if isinstance(e.get("password"), str)]  # fmt: skip
+            if entries:
+                break
+        out, seen = [], set()
+        for e in entries:
+            title = e.get("name") or ""
+            login = e.get("login") or ""
+            if (title, login) in seen:
+                continue
+            seen.add((title, login))
+            found = self._finding(entries, e, lookup, user)
+            if found is not None:
+                out.append(Match(title or None, login, found))
+        return out
+
+    def _finding(self, entries, entry, lookup, user):
+        """The simplest lookup (as written in the file) that makes
+        :meth:`select` choose ``entry`` among ``entries``, or None."""
+        base = {"url": lookup["url"]}
+        title = entry.get("name") or ""
+        login = entry.get("login") or ""
+        tries = [base]
+        if title:
+            tries.append({**base, "title": title})
+        if login:
+            tries.append({**base, "login": login})
+            if title:
+                tries.append({**base, "title": title, "login": login})
+        for t in tries:
+            chosen = self.select(entries, t, user)
+            if chosen is not None and (
+                (chosen.get("name") or "", chosen.get("login") or "")
+                == (title, login)
+            ):
+                return t["url"] if len(t) == 1 else t
+        return None
 
     def find(self, domain, user, lookup):
         """Look the credential up in KeePassXC.

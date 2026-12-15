@@ -8,6 +8,7 @@ import sys
 import time
 
 import pytest
+from helpers import wait_for_display
 
 from sesscred.prompt import (
     ABORT,
@@ -87,6 +88,36 @@ def test_credentials(monkeypatch):
     assert G.GtkPrompter().ask_credentials(REQ).session is False
 
 
+def test_stored_entry_answers(monkeypatch):
+    import dataclasses
+
+    offered = dataclasses.replace(REQ, user="alice", offer_stored=True)
+    answering(monkeypatch, {"stored": True, "session": True})
+    a = G.GtkPrompter().ask_credentials(offered)
+    assert (a.user, a.password, a.session, a.stored) == (
+        "alice", "", True, True,
+    )  # fmt: skip
+    # Not offered: an answer with typed nothing is no answer.
+    assert G.GtkPrompter().ask_credentials(REQ) is None
+    stores = [("keepassxc", "A URL"), ("pass", "A name")]
+    answering(monkeypatch, {"store": "pass", "text": " web/nas "})
+    assert G.GtkPrompter().ask_lookup(REQ, stores, "pass", "") == (
+        "pass", "web/nas",
+    )  # fmt: skip
+    for bad in ({"store": "other", "text": "x"}, {"store": "pass"}, None):
+        answering(monkeypatch, bad)
+        assert G.GtkPrompter().ask_lookup(REQ, stores, "pass", "") is None
+    entries = ["NAS (admin)", "Guest (guest)"]
+    blocks = ["[[credential]]\na = 1\n", "[[credential]]\nb = 2\n"]
+    sent = answering(monkeypatch, {"index": 1, "remember": True})
+    assert G.GtkPrompter().ask_pick(REQ, entries, blocks) == (1, True)
+    assert sent[0]["blocks"][1] == ["[[credential]]", "b = 2"]
+    assert G.GtkPrompter().ask_pick(REQ, entries, None) == (1, False)
+    for bad in ({"index": 2}, {"index": "1"}, {"index": True}, None):
+        answering(monkeypatch, bad)
+        assert G.GtkPrompter().ask_pick(REQ, entries, blocks) is None
+
+
 def test_text_and_form(monkeypatch):
     answering(monkeypatch, "typed")
     assert G.GtkPrompter().ask_text(REQ) == "typed"
@@ -145,6 +176,13 @@ def run(self):
         check = isinstance(w, Gtk.CheckButton) and not radio
         if check and step.get("check"):
             w.set_active(True)
+        if check and step.get("uncheck_then_radio"):
+            w.set_active(False)
+    if step.get("uncheck_then_radio"):
+        for w in walk(self):
+            if (isinstance(w, Gtk.RadioButton)
+                    and w.get_label() == step["uncheck_then_radio"]):
+                w.set_active(True)
     def row(w):
         while w.get_parent() is not None and not isinstance(
                 w.get_parent(), Gtk.Grid):
@@ -161,7 +199,8 @@ requests = json.loads(sys.stdin.read())
 out = []
 for r in requests:
     out.append({"choose": D.choose, "credentials": D.credentials,
-                "text": D.text, "form": D.form}[r["kind"]](Gtk, r))
+                "text": D.text, "form": D.form, "lookup": D.lookup,
+                "pick": D.pick}[r["kind"]](Gtk, r))
 print(json.dumps(out))
 """
 
@@ -190,6 +229,23 @@ def test_the_dialogs_under_xvfb():
             {"label": "Name", "kind": "text", "default": "x"},
             {"label": "Type", "kind": "choice", "default": "a",
              "choices": ["a", "b"]}]},
+        {"kind": "credentials", "req": {**REQUEST, "offer_stored": True}},
+        {"kind": "credentials", "req": REQUEST},  # not offered
+        {"kind": "lookup", "req": REQUEST, "store": "pass", "text": "",
+         "problem": "Nothing found.",
+         "stores": [{"name": "keepassxc", "hint": "A URL"},
+                    {"name": "pass", "hint": "A name"}]},
+        {"kind": "lookup", "req": REQUEST, "store": "keepassxc",
+         "text": "x", "stores": [{"name": "keepassxc", "hint": "A URL"}]},
+        {"kind": "pick", "req": REQUEST, "entries": ["NAS (admin)",
+         "Guest (guest)"], "blocks": [["[[credential]]", "a = 1"],
+                                      ["[[credential]]", "b = 2"]]},
+        {"kind": "pick", "req": REQUEST, "entries": ["NAS (admin)"],
+         "blocks": None},
+        {"kind": "pick", "req": REQUEST, "entries": ["NAS (admin)",
+         "Guest (guest)"], "blocks": [["[[credential]]", "a = 1"],
+                                      ["[[credential]]", "b = 2"]],
+         "affects": ["", ""]},
     ]  # fmt: skip
     script = [
         {"response": 1},  # Allow
@@ -202,12 +258,20 @@ def test_the_dialogs_under_xvfb():
         {"response": -5, "type": ["pw"]},
         {"response": -5, "type": ["free"]},
         {"response": -5, "type": ["", "b"]},
+        {"response": 5},  # Use a stored entry…
+        {"response": 5},  # a button it does not have
+        {"response": -5, "type": ["web/nas"]},  # Find
+        {"response": -6},  # Back
+        {"response": -5, "radio": "Guest (guest)"},  # Use it
+        {"response": -5, "check": True},  # nothing to remember
+        # Remember unticked, then another entry: it stays unticked.
+        {"response": -5, "uncheck_then_radio": "Guest (guest)"},
     ]
     display = f":{120 + os.getpid() % 100}"
     server = subprocess.Popen(["Xvfb", display, "-nolisten", "tcp"],
                               stderr=subprocess.DEVNULL)  # fmt: skip
     try:
-        time.sleep(2)
+        wait_for_display(display, server)
         env = dict(os.environ, DISPLAY=display)
         out = subprocess.run(
             [sys.executable, "-c", DRIVE, json.dumps(script)],
@@ -230,6 +294,13 @@ def test_the_dialogs_under_xvfb():
         {"user": "alice", "password": "pw", "session": False},
         "free",
         ["", "b"],
+        {"stored": True, "session": False},
+        None,
+        {"store": "pass", "text": "web/nas"},
+        None,
+        {"index": 1, "remember": True},
+        {"index": 0, "remember": False},
+        {"index": 1, "remember": False},
     ]
 
 
@@ -240,7 +311,7 @@ def test_the_dialog_closes_at_its_timeout():
     server = subprocess.Popen(["Xvfb", display, "-nolisten", "tcp"],
                               stderr=subprocess.DEVNULL)  # fmt: skip
     try:
-        time.sleep(2)
+        wait_for_display(display, server)
         os.environ["DISPLAY"] = display
         req = Request(title="t", message="m", timeout=2)
         start = time.monotonic()
@@ -283,3 +354,65 @@ def test_the_dialog_keeps_the_packages_but_not_the_directory(monkeypatch):
     )
     assert G.GtkPrompter().run({"kind": "choose"}, 5) == "no"
     assert seen["args"][1] == "-P" and "-I" not in seen["args"]
+
+
+#: Shows a confirmation with details: says whether they are shown at
+#: first, and after clicking Details.
+DETAILS_DRIVE = r"""
+import json, sys
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+from sesscred.prompt import gtkdialog as D
+
+seen = []
+def run(self):
+    def walk(w):
+        yield w
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                yield from walk(c)
+    widgets = list(walk(self))
+    revealer = next(w for w in widgets if isinstance(w, Gtk.Revealer))
+    button = next(w for w in widgets if isinstance(w, Gtk.ToggleButton)
+                  and w.get_label() == "Details")
+    first = revealer.get_reveal_child()
+    button.clicked()
+    seen.append([first, revealer.get_reveal_child()])
+    return 2
+Gtk.Dialog.run = run
+for r in json.loads(sys.stdin.read()):
+    D.choose(Gtk, r)
+print(json.dumps(seen))
+"""
+
+
+@pytest.mark.skipif(not shutil.which("Xvfb"), reason="Xvfb is missing")
+def test_details_are_behind_a_button():
+    pytest.importorskip("gi")
+    import json
+
+    req = {**REQUEST, "details": ["From: the session cache", "pid 7"]}
+    requests = [
+        {"kind": "choose", "req": req, "remember": True,
+         "extra": "Allow for this session"},
+        {"kind": "choose", "req": {**req, "open_details": True},
+         "remember": True, "extra": "Allow for this session"},
+    ]  # fmt: skip
+    display = f":{60 + os.getpid() % 50}"
+    server = subprocess.Popen(["Xvfb", display, "-nolisten", "tcp"],
+                              stderr=subprocess.DEVNULL)  # fmt: skip
+    try:
+        wait_for_display(display, server)
+        env = dict(os.environ, DISPLAY=display)
+        out = subprocess.run(
+            [sys.executable, "-c", DETAILS_DRIVE], input=json.dumps(requests),
+            env=env, capture_output=True, text=True, timeout=120,
+        )  # fmt: skip
+        assert out.returncode == 0, out.stderr[-3000:]
+    finally:
+        server.terminate()
+        server.wait()
+    # Closed at first, opened by a click; with prompt.details, the other
+    # way round.
+    assert json.loads(out.stdout) == [[False, True], [True, False]]

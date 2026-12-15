@@ -195,7 +195,11 @@ work.
 Its settings and lookups are checked by ``sesscred config check``
 through the schema it declares (:mod:`sesscred.schema`). A store that
 can store credentials also derives from :class:`sesscred.stores.Writer`
-and describes its save form with ``save_fields()``.
+and describes its save form with ``save_fields()``. A store whose
+lookup can be typed as text is offered in *Use a stored entry*
+(:ref:`stored-entry`); its ``LOOKUP_HINT`` says what to type, and
+``matches()`` may list the entries a lookup finds, for the user to pick
+one.
 
 What not to depend on
 ---------------------

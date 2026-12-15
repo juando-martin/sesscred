@@ -63,7 +63,8 @@ Store plug-ins
 ---------------
 
 .. automodule:: sesscred.stores
-   :members: Store, Reader, Writer, Found, Saved, Conflict, StoreContext,
+   :members: Store, Reader, Writer, Found, Match, Saved, Conflict,
+      StoreContext,
       capabilities, registry, register, unregister, Registered, GROUP,
       BUILTIN, RESERVED, TYPE_KEY
 

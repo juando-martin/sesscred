@@ -48,3 +48,25 @@ def requester(*steps, tool=None, command=(), origin="unknown"):
     if tool is not None:
         tool_step = step(f"/usr/bin/{tool}", *command, role=TOOL)
     return Requester(Facts(tool, tool_step, steps, origin))
+
+
+def wait_for_display(display, server, seconds=20):
+    """Wait until the X server ``server`` (a Popen) accepts connections
+    on ``display`` (":N"): a test display may take a while to start (an
+    Xephyr wrapper on a busy desktop). Fails the test if it ends or does
+    not come."""
+    import socket
+    import time
+
+    path = f"/tmp/.X11-unix/X{display.lstrip(':')}"
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        assert server.poll() is None, "the X server ended"
+        with socket.socket(socket.AF_UNIX) as s:
+            try:
+                s.connect(path)
+                return
+            except OSError:
+                pass
+        time.sleep(0.2)
+    raise AssertionError(f"no X server on {display}")

@@ -129,6 +129,9 @@ class Type(Question):
     #: The previous credential was wrong; the UI says so ("The last
     #: password was refused.").
     retry: bool = False
+    #: Offer "Use a stored entry…" where the UI can. The answer then
+    #: has :attr:`~sesscred.prompt.Answer.stored` set, and no password.
+    stored: bool = False
 
     def __post_init__(self):
         _need_subject(self)
@@ -185,6 +188,39 @@ class Text(Question):
     message: str = ""
     #: Hide what is typed.
     secret: bool = True
+
+
+@dataclass(frozen=True)
+class Lookup(Question):
+    """Which store, and what finds the entry in it ("Use a stored
+    entry", DESIGN §7.1b). Answered with ``(store, text)``, or None to
+    go back."""
+
+    message: str = ""
+    #: ``(name, hint)`` of each store offered.
+    stores: tuple = ()
+    #: The store chosen first.
+    store: str = ""
+    #: The text shown first.
+    text: str = ""
+    #: Why it is asked again, or None.
+    problem: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class Pick(Question):
+    """Which entry found to use, and whether to remember it. Answered
+    with ``(index, remember)``, or None to go back."""
+
+    message: str = ""
+    #: The entries, in words.
+    entries: tuple = ()
+    #: For each entry, the block that remembers it; None if it cannot
+    #: be remembered.
+    blocks: Optional[tuple] = None
+    #: For each entry, what else the block would change, ``""`` for
+    #: nothing; Remember is then not ticked at first.
+    affects: Optional[tuple] = None
 
 
 @dataclass(frozen=True)

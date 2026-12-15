@@ -82,6 +82,8 @@ def _request(req):
         "user": None if req.user is None else display(req.user, 200),
         "secret": req.secret,
         "offer_session": bool(req.offer_session),
+        "offer_stored": bool(req.offer_stored),
+        "open_details": bool(req.open_details),
     }
 
 
@@ -90,6 +92,8 @@ class GtkPrompter(Prompter):
 
     name = "gtk"
     has_always = True
+    has_stored = True
+    has_details_button = True
     #: :meth:`choose` shows "for this session" and "always…" as a
     #: Remember choice, given ``remember=True``.
     has_remember = True
@@ -177,6 +181,10 @@ class GtkPrompter(Prompter):
                           req.timeout)  # fmt: skip
         if not isinstance(answer, dict):
             return None
+        if answer.get("stored") is True and req.offer_stored:
+            user = req.user if req.user is not None else ""
+            return Answer(user, "", answer.get("session") is True,
+                          stored=True)  # fmt: skip
         user, password = answer.get("user"), answer.get("password")
         if req.user is not None:
             user = req.user
@@ -184,6 +192,42 @@ class GtkPrompter(Prompter):
             return None
         return Answer(user.strip(), password,
                       answer.get("session") is True)  # fmt: skip
+
+    def ask_lookup(self, req, stores, store, text, problem=None):
+        """The store (a choice) and the text to find the entry by."""
+        names = [display(n, 60) for n, _ in stores]
+        answer = self.run({
+            "kind": "lookup", "req": _request(req),
+            "stores": [{"name": display(n, 60), "hint": display(h, 300)}
+                       for n, h in stores],
+            "store": display(store, 60), "text": display(text, 1000),
+            "problem": None if problem is None else display(problem, 600),
+        }, req.timeout)  # fmt: skip
+        if not isinstance(answer, dict):
+            return None
+        name, typed = answer.get("store"), answer.get("text")
+        if name not in names or not isinstance(typed, str):
+            return None
+        return stores[names.index(name)][0], typed.strip()
+
+    def ask_pick(self, req, entries, blocks, affects=None):
+        """One of the entries, and Remember: ticked at first unless its
+        block would change other requests too."""
+        answer = self.run({
+            "kind": "pick", "req": _request(req),
+            "entries": [display(e, 200) for e in entries],
+            "blocks": None if blocks is None else [
+                [display(line, 300) for line in b.splitlines()[:40]]
+                for b in blocks],
+            "affects": None if affects is None else [
+                display(a, 600) for a in affects],
+        }, req.timeout)  # fmt: skip
+        if not isinstance(answer, dict):
+            return None
+        index, remember = answer.get("index"), answer.get("remember")
+        if type(index) is not int or not 0 <= index < len(entries):
+            return None
+        return index, remember is True and blocks is not None
 
     def ask_text(self, req, secret=True):
         """Free text, hidden if ``secret``."""

@@ -58,9 +58,9 @@ from .runtime import FileLock, runtime_dir, store_state_dir
 from . import hardening, refusals
 from .config import ANY_WRITER
 from .prompt import CHOICE, EXTRA, NO, YES, Field
-from .stores import Conflict, StoreContext, capabilities
+from .stores import Conflict, Found, Match, StoreContext, capabilities
 from .values import check_domain, check_user, cut, display, secret_word
-from .ui import Confirm, Details, Form, Type, YesNo
+from .ui import Confirm, Details, Form, Lookup, Pick, Type, YesNo
 from .ui.base import AFTER_SAVE, EXTRA as THIRD
 from .ui.lines import (  # noqa: F401 (here before 0.10)
     MIN_DIALOG,
@@ -184,6 +184,57 @@ class Asker:
     retries: bool = False
     attempt: int = 1
     interactive: bool = False
+
+
+#: Most times the password dialog and the "Use a stored entry" dialogs
+#: are shown again in one query (going back and forth).
+POINT_ROUNDS = 5
+
+
+def _for(user, match):
+    """The user an entry picked for a request is remembered for: the
+    requested one, else the entry's, else none."""
+    if user is not None:
+        return user
+    return match.user or None
+
+
+def _valid_match(m):
+    """True for a :class:`~sesscred.stores.Match` that can be shown."""
+    return (
+        isinstance(m, Match)
+        and (m.entry is None or isinstance(m.entry, str))
+        and isinstance(m.user, str)
+        and len(m.user) <= 1000
+        and (m.entry is None or len(m.entry) <= 1000)
+    )
+
+
+def _checked_found(found, user):
+    """``found`` with its user (the requested one, else the entry's)
+    checked as a store's answer is, its ref kept only if text and its
+    entry only if text; None if it cannot be used."""
+    try:
+        got = user if user is not None else found.user
+        if not isinstance(got, str):
+            return None
+        got = check_user(got) or ""
+    except (ValueError, AttributeError):
+        return None
+    password = getattr(found, "password", None)
+    if not isinstance(password, str):
+        return None
+    ref = getattr(found, "ref", None)
+    entry = getattr(found, "entry", None)
+    return Found(got, password, entry if isinstance(entry, str) else None,
+                 ref if isinstance(ref, str) else None)  # fmt: skip
+
+
+def _entry_words(match):
+    """An entry found, in words (no secret)."""
+    title = display(match.entry, 100) if match.entry else "(no title)"
+    who = display(match.user, 100) if match.user else "no user"
+    return f"{title} ({who})"
 
 
 def current_requester(config, start_pid):
@@ -1267,20 +1318,31 @@ class Engine:
             res.policy
         )
         notes = (note,) if note else ()
-        answer = self.ask(Type(
-            title=TITLE,
-            timeout=self.config.timeout,
-            subject=subject(self.requester, user, res.domain, before),
-            details=self._details(notes=notes),
-            user=user,
-            sessions=offer,
-            retry=retry,
-        ))  # fmt: skip
+        pointable = self._pointable(res)
 
         def remember(how):
             # The user as requested: what was typed could be a slip.
             self._remember(res.domain, user, how)
 
+        for _ in range(POINT_ROUNDS):
+            answer = self.ask(Type(
+                title=TITLE,
+                timeout=self.config.timeout,
+                subject=subject(self.requester, user, res.domain, before),
+                details=self._details(notes=notes),
+                user=user,
+                sessions=offer,
+                retry=retry,
+                stored=bool(pointable),
+            ))  # fmt: skip
+            if answer is None or not answer.stored:
+                break
+            session = offer and answer.session
+            done = self._use_stored(res, user, before, session, pointable)
+            if done is not None:
+                return done
+        else:
+            answer = None
         if answer is None:
             remember("cancelled")
             return Result(Status.CANCELLED, message="cancelled")
@@ -1313,6 +1375,181 @@ class Engine:
         return Result(
             Status.OK, Credential(typed_user, answer.password), source="prompt"
         )
+
+    def _pointable(self, res):
+        """The stores the user may point to an entry in ("Use a stored
+        entry", DESIGN §7.1b), as ``(name, hint)``: those the policy
+        asks first, then the others that can read and take a lookup."""
+        out = []
+        asked = list(res.policy.stores)
+        order = {n: i for i, n in enumerate(asked)}
+        instances = sorted(
+            self.config.store_instances(),
+            key=lambda s: order.get(s[0], len(order)),
+        )
+        for name, _, cls in instances:
+            if "read" not in capabilities(cls):
+                continue
+            try:
+                cls.check_lookup("x")
+            except Exception:
+                continue  # no lookup, or not one typed as text
+            hint = getattr(cls, "LOOKUP_HINT", "") or (
+                f'How {name} names the entry, as in {name} = "..."'
+            )
+            out.append((name, hint))
+        return tuple(out)
+
+    def _use_stored(self, res, user, before, session, pointable):
+        """ "Use a stored entry": ask which store and how to find the
+        entry, find it, let the user pick one, and hand it out as from
+        that store; remember it in the configuration if asked
+        (:mod:`sesscred.pointing`). Pointing to it is the user's word,
+        as typing it is; a deny rule still refuses.
+
+        Returns:
+            Result or None: None to go back to the password dialog.
+        """
+        from . import pointing
+
+        word = secret_word(res.domain)
+        who = display(user, 60) if user else "(any user)"
+        message = (f"Use a {word} already in a store, for {who} on "
+                   f"{display(res.domain, 120)}.")  # fmt: skip
+        store, text, problem = pointable[0][0], "", None
+        subj = subject(self.requester, user, res.domain, before)
+        for _ in range(POINT_ROUNDS):
+            got = self.ask(Lookup(
+                title=TITLE, timeout=self.config.timeout, subject=subj,
+                message=message, stores=pointable, store=store, text=text,
+                problem=problem,
+            ))  # fmt: skip
+            if got is None:
+                return None
+            store, text = got
+            problem = None
+            if not text:
+                problem = "Type how to find the entry."
+                continue
+            try:
+                src = self._open_store(store)
+                checked = type(src).check_lookup(text)
+                matches = self._matches(src, res, user, text, checked)
+            except (ValueError, StoreUnavailable) as e:
+                problem = f"{display(store, 60)}: {display(str(e), 300)}"
+                continue
+            except Exception as e:  # never its text: it may hold a secret
+                problem = (
+                    f"{display(store, 60)}: it failed ({type(e).__name__})"
+                )
+                continue
+            if not matches:
+                missing = getattr(type(src), "LOOKUP_MISSING", "")
+                problem = (
+                    missing or "{store} has no entry for {text}."
+                ).format(store=display(store, 60), text=display(text, 200))
+                continue
+            plans = [pointing.plan(self.config, res, _for(user, m), store,
+                                   m.lookup) for m in matches]  # fmt: skip
+            whole = all(plans)
+            picked = self.ask(Pick(
+                title=TITLE, timeout=self.config.timeout, subject=subj,
+                message=f"{display(store, 60)} has these entries for "
+                f"{display(text, 200)}:",
+                entries=tuple(_entry_words(m) for m in matches),
+                blocks=tuple(p.block for p in plans) if whole else None,
+                affects=(tuple("; ".join(p.affects) for p in plans)
+                         if whole else None),  # fmt: skip
+            ))  # fmt: skip
+            if picked is None:
+                continue  # back to the store and entry
+            index, keep = picked
+            match = matches[index]
+            try:
+                checked = type(src).check_lookup(match.lookup)
+                found = src.find(res.domain, user, checked)
+            except (ValueError, StoreUnavailable) as e:
+                problem = f"{display(store, 60)}: {display(str(e), 300)}"
+                continue
+            except Exception as e:  # never its text: it may hold a secret
+                problem = (
+                    f"{display(store, 60)}: it failed ({type(e).__name__})"
+                )
+                continue
+            if found is None:
+                problem = "That entry could not be read. Try again."
+                continue
+            found = _checked_found(found, user)
+            if found is None:
+                log.warning("%s returned an invalid entry", store)
+                problem = (f"{display(store, 60)} returned an entry that "
+                           "cannot be used.")  # fmt: skip
+                continue
+            return self._hand_stored(
+                res,
+                user,
+                store,
+                found,
+                before,
+                session,
+                plans[index] if keep else None,
+            )
+        return None
+
+    @staticmethod
+    def _matches(src, res, user, text, checked):
+        """The entries ``src`` has for the lookup: listed if it can,
+        else the one :meth:`~sesscred.stores.Reader.find` finds.
+
+        Raises:
+            sesscred.errors.StoreUnavailable: It cannot be used.
+        """
+        try:
+            lister = getattr(src, "matches", None)  # not in old plug-ins
+            listed = None if lister is None else lister(res.domain, user,
+                                                        checked)  # fmt: skip
+            if listed is not None:
+                return [m for m in listed if _valid_match(m)]
+            found = src.find(res.domain, user, checked)
+        except StoreUnavailable:
+            raise
+        except Exception as e:  # never its text: it may hold a secret
+            raise StoreUnavailable(f"it failed ({type(e).__name__})") from None
+        if found is None:
+            return []
+        found = _checked_found(found, user)
+        if found is None:
+            return []
+        return [Match(found.entry, found.user, text)]
+
+    def _hand_stored(self, res, user, store, found, before, session, plan):
+        """Hand out an entry the user pointed to, as a store's credential
+        is, after the rules; write ``plan`` if given."""
+        got_user = found.user  # checked: the requested user, else its
+        ruling = self._decide(res.policy, res.domain, got_user)
+        if ruling.decision is Decision.DENY:
+            self._remember(res.domain, user, "denied")
+            return self._denied(ruling)
+        self._remember(res.domain, user, f"pointed to {store}")
+        self._forget_refusal(res.domain, got_user, found.password)
+        allowed = ()
+        if ruling.decision is Decision.ASK and session:
+            allowed = (self.requester.fingerprint,)
+        if plan is not None:
+            try:
+                plan.save()
+                log.info("remembered in %s: %s for %s", plan.path, store,
+                         res.domain)  # fmt: skip
+            except SesscredError as e:
+                log.warning("not remembered: %s", e)
+        self._handout_entry = make_entry(
+            res.domain, got_user, found.password, store, found.entry,
+            ref=found.ref,
+        )  # fmt: skip
+        self._put_entry(res, got_user, found.password, store, found.entry,
+                        found.ref, None, allowed)  # fmt: skip
+        return Result(Status.OK, Credential(got_user, found.password),
+                      source=store)  # fmt: skip
 
     def _remember_refusal(self, domain, user, password=None, mark=None):
         """Record a refused password without writing the password."""

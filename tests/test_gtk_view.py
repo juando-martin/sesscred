@@ -10,6 +10,7 @@ import pytest
 
 pytest.importorskip("gi")
 
+from helpers import wait_for_display  # noqa: E402
 from test_rules_edit import TEXT  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
@@ -101,7 +102,7 @@ def run(code, path):
         ["Xvfb", display, "-nolisten", "tcp"], stderr=subprocess.DEVNULL
     )
     try:
-        time.sleep(2)
+        wait_for_display(display, server)
         env = dict(os.environ, DISPLAY=display, SESSCRED_CONFIG=str(path),
                    PYTHONPATH=os.path.dirname(__file__))  # fmt: skip
         out = subprocess.run([sys.executable, "-c", code], env=env,
@@ -134,6 +135,7 @@ cache = "1h"
 """
 
 PAGES = r"""
+import os
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
@@ -162,6 +164,26 @@ w.stack.set_visible_child(p)
 assert [r[1] for r in p.store_] == ["Defaults for every password", "nas"]
 p.select(0)
 assert p.title.get_text() == "Block #1" and p.fields["cache"].get() == "1h"
+# Stores not set in the block: [defaults]'s, ticked and greyed.
+s = p.fields["stores"]
+assert s.inheriting and s.chosen() == ["pass"] and s.get() == ""
+if os.environ.get("SHOT"):
+    import time
+    for _ in range(40):
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        time.sleep(0.02)
+    win = w.get_window()
+    pb = gi.repository.Gdk.pixbuf_get_from_window(
+        win, 0, 0, win.get_width(), win.get_height())
+    pb.savev(os.path.join(os.environ["SHOT"], "inherited.png"), "png", [], [])
+assert not s.text_cell.get_property("sensitive")
+s.switch.clicked()  # Change…: its own, to edit
+assert not s.inheriting and s.get() == "pass"
+s.tick("pass", False)
+assert s.get() == "[]"
+s.switch.clicked()  # Use the default
+assert s.inheriting and s.chosen() == ["pass"] and s.get() == ""
 p.fields["domain"].set_text("nas, web")
 p.update()
 assert p.save_button.get_sensitive() and p.dirty()
