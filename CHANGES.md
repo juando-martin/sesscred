@@ -1,6 +1,6 @@
 # Changes
 
-## 0.12.0 (in development)
+## 0.12.0
 
 - **Use a stored entry…**: when no store has the password, sesscred's
   own dialog lets you point to an entry already in a store instead of
@@ -17,7 +17,6 @@
 - The editor shows the stores a block inherits (from `[defaults]`)
   ticked and greyed, with **Change…** to set them in the block and
   **Use the default** to unset them.
-
 - What sesscred knows about processes without configuration (shells,
   interpreters, wrappers, tools, desktops, cron, sshd) is now a data
   file in its package, `recognize.toml`, in the format of
