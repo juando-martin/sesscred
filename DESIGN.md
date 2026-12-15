@@ -1337,6 +1337,13 @@ minutes. That signal also says where the password came from (store,
 item label and reference), since `delete_password` forgets the cache
 entry at once: the retry can still offer to update the store item.
 
+Not done, by choice: the store is updated when the user presses Update,
+not only once the new password has worked (a pending update, like the
+pending saves of §7a.2, would be possible); no guessing for
+python-keyring, git and askpass; and sesscred never watches exit codes,
+sends desktop notifications, or tries a password against the server
+before handing it out (that could lock the account).
+
 ## 10. Configuration
 
 
@@ -2448,4 +2455,13 @@ Google-style docstrings, viewcode), following the setup of kp-sync's
 - Recording a request that had to be asked but could not be (no dialog),
   so that it shows on the Requests page (§7b.9).
 - Further store plug-ins where a command line is not enough (a native
-  KWallet 5 client, say).
+  KWallet 5 client, say). Not planned: `systemd-creds` (secrets of
+  services, not of user logins), the xdg-desktop-portal Secret (one
+  master secret per sandboxed app) and reading keyring files directly
+  (they need the login password).
+- "Use a stored entry…" and the Details button in zenity and yad, which
+  have only sesscred's own dialog for now (§7.1b).
+- In the editor: keyboard shortcuts (save, reload, discard), the file's
+  name in the window title (it matters with `-c`), and a Passwords list
+  that says more than domains and user (where each block looks the
+  password up, whether it is cached, when it asks).

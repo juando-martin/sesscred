@@ -74,6 +74,31 @@ first, ssh password and passphrase prompts, and helpers such as
 password typers. Test them in your own session before a release, with
 synthetic credentials where possible.
 
+Releasing
+---------
+
+Releases are published from GitHub to PyPI by
+``.github/workflows/release.yml`` with PyPI Trusted Publishing (no API
+token), from the GitHub environment ``pypi``. CI runs on every branch
+push and pull request; Read the Docs rebuilds the manual on pushes to
+``main`` and on new tags.
+
+1. Set ``__version__`` in ``src/sesscred/__init__.py`` (``pyproject.toml``
+   reads it) and finish the ``CHANGES.md`` entry.
+2. Run the checks above, and the manual tests.
+3. Merge to ``main`` as one commit, push it and wait for CI.
+4. ``git tag -a vX.Y.Z -m "sesscred X.Y.Z"`` and push the tag. The
+   workflow runs the tests again, builds the sdist and wheel, runs
+   ``twine check --strict``, checks that the tag is the package's
+   version, and uploads.
+5. Check the PyPI page (wheel and sdist) and a fresh
+   ``pip install --no-cache-dir sesscred==X.Y.Z``.
+
+PyPI never accepts a version twice, even after it is deleted: a fix is a
+new version. To build locally, run ``python -P -m build``: ``-P`` keeps a
+``build/`` folder in the current directory from hiding the ``build``
+module.
+
 Consistency
 -----------
 
