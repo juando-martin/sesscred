@@ -317,6 +317,7 @@ class RulesPage(Gtk.Box):
         self.main = window
         self.set_border_width(PAD)
         self.rows = []
+        self.refreshing = False
         top = Gtk.Box(spacing=PAD)
         self.search = Gtk.SearchEntry(placeholder_text="Search…")
         self.search.connect("search-changed", lambda _: self.refilter())
@@ -429,6 +430,11 @@ class RulesPage(Gtk.Box):
     def refresh(self):
         selected = self.selected()
         editor = self.main.editor
+        # Clearing moves GTK's cursor to rows of the old list, selecting
+        # them: the form ignores that, and the old rows go before the new
+        # list replaces them.
+        self.refreshing = True
+        self.store.clear()
         self.rows = editor.rows()
         names = editor.program_names()
         self.program.fill([("", "any program"),
@@ -437,7 +443,6 @@ class RulesPage(Gtk.Box):
         self.under.fill([("", "anything")] + [(n, n) for n in names])
         self.tool.fill([("", "any way"), ("none", "asking itself")]
                        + [(t, t) for t in TOOLS])  # fmt: skip
-        self.store.clear()
         packages = None
         for i, row in enumerate(self.rows):
             who = ("⚠ " if row.warnings else "") + row.who
@@ -463,11 +468,14 @@ class RulesPage(Gtk.Box):
                 values[0] = ""
             self.store.append(parent, values)
         self.tree.expand_all()
+        self.refreshing = False
         self.select_row(selected)
 
     def _visible(self, model, it, _data):
         text = self.search.get_text().strip().lower()
         if not text or model[it][KIND] in ("group", "otherwise"):
+            return True
+        if not 0 <= model[it][ROW] < len(self.rows):
             return True
         row = self.rows[model[it][ROW]]
         hay = " ".join((row.where, row.who, row.how, row.what, row.action,
@@ -482,7 +490,7 @@ class RulesPage(Gtk.Box):
         """The selected row (:class:`~sesscred.editor.rules_edit.Row`
         position in ``rows``), or None."""
         model, it = self.tree.get_selection().get_selected()
-        if it is None or model[it][ROW] < 0:
+        if it is None or not 0 <= model[it][ROW] < len(self.rows):
             return None
         return model[it][ROW]
 
@@ -514,6 +522,8 @@ class RulesPage(Gtk.Box):
 
     def load(self):
         """Fill the form from the selected row."""
+        if self.refreshing:
+            return
         row = self.current()
         own = row is not None and row.kind == "rule"
         for widget in self.fields:
@@ -973,11 +983,13 @@ class ProgramsPage(Gtk.Box):
             buttons.pack_start(button, False, False, 0)
         self.pack_start(buttons, False, False, 0)
         self.programs = []
+        self.refreshing = False
 
     def refresh(self):
         selected = self.current_name()
-        self.programs = self.main.editor.programs()
+        self.refreshing = True  # as on the Rules page
         self.store.clear()
+        self.programs = self.main.editor.programs()
         for name, table, used in self.programs:
             where = table.get("path", table.get("name", ""))
             self.store.append(
@@ -988,11 +1000,12 @@ class ProgramsPage(Gtk.Box):
                     str(used),
                 ]
             )
+        self.refreshing = False
         self.select(selected)
 
     def current_name(self):
         model, it = self.tree.get_selection().get_selected()
-        if it is None:
+        if it is None or model.get_path(it)[0] >= len(self.programs):
             return None
         return self.programs[model.get_path(it)[0]][0]
 
@@ -1004,6 +1017,8 @@ class ProgramsPage(Gtk.Box):
         self.load()
 
     def load(self):
+        if self.refreshing:
+            return
         name = self.current_name()
         table = dict(self.programs_by_name().get(name, {}))
         self.entries["name"].set_text(name or "")

@@ -1,5 +1,11 @@
 # Changes
 
+## 0.12.1
+
+- Editor: deleting a rule or a program no longer raises an `IndexError`
+  (printed to the terminal) when the deleted row had been clicked. The
+  list now ignores the selections GTK makes while it is refilled.
+
 ## 0.12.0
 
 - **Use a stored entry…**: when no store has the password, sesscred's

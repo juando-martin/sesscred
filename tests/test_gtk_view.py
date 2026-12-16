@@ -367,3 +367,49 @@ def test_recognize_page(write_config, tmpfs):
 
     run(RECOGNIZE, write_config("[recognize.cinnamon]\noff = true\n",
                                 rules=RULES))  # fmt: skip
+
+
+REMOVE = r"""
+import sys
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+from sesscred.editor import gtk_view
+from sesscred.editor.model import Model
+
+# An exception in a GTK callback is only printed: record it.
+raised = []
+sys.excepthook = lambda *a: (raised.append(a[1]), sys.__excepthook__(*a))
+w = gtk_view.Window(Model())
+w.show_all()
+def spin():
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+spin()
+def click(tree, row):
+    # As a click: the cursor moves too, and GTK moves it to a neighbour
+    # (selecting it) when its row goes.
+    tree.set_cursor(Gtk.TreePath(row), None, False); spin()
+
+# Rules: delete the first rule while it is selected, then the other.
+page = w.rules
+click(page.tree, 0); page.delete(); spin()
+click(page.tree, 0); page.delete(); spin()
+assert [r.kind for r in page.rows] == ["otherwise"], page.rows
+# Programs: add one, select it, delete it.
+progs = w.programs
+progs.new()
+progs.entries["name"].set_text("web")
+progs.entries["path"].set_text("/usr/bin/web")
+progs.apply(); spin()
+click(progs.tree, [p[0] for p in progs.programs].index("web"))
+progs.delete(); spin()
+assert "web" not in [p[0] for p in progs.programs]
+assert not raised, raised
+w.destroy()
+print("GTK OK")
+"""
+
+
+def test_removing_the_selected_row(write_config, isolated_env):
+    run(REMOVE, write_config("", rules=TEXT))
