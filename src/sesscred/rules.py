@@ -186,20 +186,28 @@ class Program:
         return self.label or self.name
 
     def fits(self, step):
-        """Return the arguments that go with a step if the program fits
-        it, else None.
+        """Return every argument list that goes with a step the program
+        fits (a tuple of them, empty if it does not fit).
 
         A step fits by its recognised name with its recognised arguments,
         or by its own executable with all its arguments: a rule written
         before a ``[recognize]`` entry existed keeps working, and a deny
-        for ``java`` still covers every jar.
+        for ``java`` still covers every jar. Both may fit, so a rule's own
+        ``args`` are to be tried against each.
         """
         r = step.recognized
         tries = []
         if self.ident is not None:
             # A recogniser's identity, or a verified name: not one a
             # process gave itself, nor one inferred from it.
-            sure = (r.verified or r.by is not None) and not r.inferred
+            # A script is a file, not an identity: only if its place is
+            # sure.
+            p = step.process
+            script = r.name.startswith("/") or (
+                p.kind == "script" and r.name == p.path
+            )
+            given = r.by is not None and not script
+            sure = (r.verified or given) and not r.inferred
             tries.append((sure and self.ident.match(r.name), r.args))
         else:
             tries.append((self._path_fits(r.name, r.verified), r.args))
@@ -208,10 +216,15 @@ class Program:
             tries.append(
                 (self._path_fits(exe, p.exe is not None), step.raw_args)
             )
+        out = []
         for ok, args in tries:
-            if ok and (self.args is None or self.args.match(args)):
-                return args
-        return None
+            if (
+                ok
+                and args not in out
+                and (self.args is None or self.args.match(args))
+            ):
+                out.append(args)
+        return tuple(out)
 
     def _path_fits(self, path, verified):
         """True if ``path`` fits :attr:`path`, either of them with its
@@ -259,7 +272,7 @@ class Rule:
     only: bool = False
     #: :class:`Text` objects, or None (any domain).
     domains: Optional[tuple] = None
-    #: A :class:`Text`, or None (any user).
+    #: A :class:`Text` (exactly ``""``: no user), or None (any user).
     user: Optional[Text] = None
     note: Optional[str] = None
     #: The kind's name, or None for a plain rule.
@@ -494,7 +507,9 @@ def check_rule(table, kinds=None, file=None, index=0):
         kw["domains"] = _one_or_list(table["domain"], "domain", check_text)
     if "user" in table:
         value = table["user"]
-        if isinstance(value, dict):
+        if value == {"exact": ""}:
+            text = Text("", exact=True)  # a password without a user
+        elif isinstance(value, dict):
             text = check_text(value, "user")
         else:
             check_user(_string(value, "user"))
@@ -686,6 +701,12 @@ def own(programs, rule):
     return programs.get(rule.file, {})
 
 
+def _args_fit(wanted, found):
+    """True if a program fitted (``found``: :meth:`Program.fits`) with
+    arguments a rule wants (an :class:`Args`, or None for any)."""
+    return any(wanted is None or wanted.match(args) for args in found)
+
+
 def _steps_for(rule, programs, steps):
     """The (program index, under index or None) pairs fitting a rule."""
     if rule.program is None:
@@ -696,10 +717,7 @@ def _steps_for(rule, programs, steps):
     program = programs[rule.program]
     out = []
     for i, step in enumerate(steps):
-        args = program.fits(step)
-        if args is None:
-            continue
-        if rule.args is not None and not rule.args.match(args):
+        if not _args_fit(rule.args, program.fits(step)):
             continue
         if rule.under is None:
             if not rule.only or len(steps) == 1:
@@ -707,12 +725,7 @@ def _steps_for(rule, programs, steps):
             continue
         outer = programs[rule.under[0]]
         for j in range(i + 1, len(steps)):
-            outer_args = outer.fits(steps[j])
-            if outer_args is None:
-                continue
-            if rule.under[1] is not None and not rule.under[1].match(
-                outer_args
-            ):
+            if not _args_fit(rule.under[1], outer.fits(steps[j])):
                 continue
             if not rule.only or len(steps) == 2:
                 out.append((i, j))
@@ -783,6 +796,10 @@ def fit(rule, programs, request, memory=None, kinds=None):
     return Fit(result, reason, named)
 
 
+#: Why an allow is an ask when the chain changed or is not whole.
+UNREAD = "the processes asking changed or could not all be read"
+
+
 @dataclass(frozen=True)
 class Ruling:
     """What :func:`decide` decided, and why."""
@@ -808,7 +825,7 @@ class Ruling:
     #: How the rule's kind failed, when that denied the request, or "".
     failed: str = ""
 
-    def lower(self, why):
+    def lower(self, why=UNREAD):
         """This ruling with an allow made an ask, saying why."""
         if self.decision is not Decision.ALLOW:
             return self
@@ -962,6 +979,13 @@ def _quoted(text, limit=60):
     return '"' + display(text, limit) + '"'
 
 
+def user_words(user):
+    """A rule's user (a :class:`Text`), for messages."""
+    if user.exact and not user.text:
+        return "no user"
+    return display(str(user), 40)
+
+
 def describe_rule(rule, programs):
     """A rule in one line, for ``config explain`` and messages."""
     parts = []
@@ -992,7 +1016,7 @@ def describe_rule(rule, programs):
     if rule.domains is not None:
         what = ", ".join(_quoted(str(d)) for d in rule.domains)
     if rule.user is not None:
-        what = f"{display(str(rule.user), 40)} @ {what}"
+        what = f"{user_words(rule.user)} @ {what}"
     parts.append(what)
     if rule.type is not None:
         parts.append(f"[{display(rule.type, 30)}]")

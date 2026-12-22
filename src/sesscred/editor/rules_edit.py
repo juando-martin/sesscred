@@ -21,7 +21,8 @@ from typing import Optional
 
 from .. import rulefiles
 from ..recognize import ORIGINS
-from ..rules import NONE, Decision, Request, decide, own, warnings
+from ..rules import NONE, Decision, Request, decide, own, user_words
+from ..rules import warnings
 from ..values import display
 from .files import Refused
 from .mainfile import RulesFile
@@ -97,7 +98,7 @@ def columns(rule, programs):
     if rule.domains is not None:
         what = ", ".join(display(str(d), 60) for d in rule.domains)
     if rule.user is not None:
-        what = f"{display(str(rule.user), 40)} @ {what}"
+        what = f"{user_words(rule.user)} @ {what}"
     if rule.type is not None:
         what += f" [{display(rule.type, 30)}]"
     return who, how, what
@@ -124,7 +125,7 @@ class Form:
     origins: tuple = ()
     #: A pattern, or TOML (a list of them).
     domain: str = ""
-    #: A pattern, or TOML (``{ exact = "..." }``).
+    #: A pattern, or TOML (``{ exact = "..." }``; ``""``: no user).
     user: str = ""
     action: str = "ask"
     note: str = ""
@@ -423,9 +424,10 @@ class RulesEditor:
         """The :class:`~sesscred.rules.Ruling` of a recorded request with
         the rules as changed (or ``rules``)."""
         rs = rules or self.rules
-        return decide(rs.rules, rs.programs,
-                      Request(self.facts(seen), seen.domain, seen.user),
-                      rs.otherwise)  # fmt: skip
+        ruling = decide(rs.rules, rs.programs,
+                        Request(self.facts(seen), seen.domain, seen.user),
+                        rs.otherwise)  # fmt: skip
+        return ruling.lower() if seen.changed else ruling
 
     def facts(self, seen):
         """The facts of a recorded request, with the recognition of the
@@ -450,6 +452,11 @@ class RulesEditor:
         """
         from ..always import CannotPropose, narrowest
 
+        if seen.changed:
+            raise Refused(
+                "the processes of this request changed or could not all be "
+                "read: it may not say who asked"
+            )
         try:
             table, program = narrowest(
                 self.facts(seen), seen.domain, seen.user, self.data

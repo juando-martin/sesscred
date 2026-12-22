@@ -99,8 +99,14 @@ def test_without_a_rule_it_goes_at_the_end_and_reuses_a_program(tmp_path):
     data = tomllib.loads((tmp_path / "rules.toml").read_text())
     assert list(data["program"]) == ["nas"]
     assert data["rule"][0]["program"] == "nas"
-    assert data["rule"][0]["tool"] == "none" and "user" not in data["rule"][0]
-    assert again(tmp_path, req, user=None).decision is ALLOW
+    assert data["rule"][0]["tool"] == "none"
+    # A password without a user: not a rule for every user, and the
+    # dialog says so.
+    assert data["rule"][0]["user"] == {"exact": ""}
+    assert "no user @ " in p.lines[1]
+    assert again(tmp_path, req, user="").decision is ALLOW
+    assert again(tmp_path, req, user="bob").decision is ASK
+    assert again(tmp_path, req, user=None).provisional is False
 
 
 def test_no_file_yet(tmp_path):

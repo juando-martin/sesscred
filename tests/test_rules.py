@@ -406,6 +406,35 @@ def test_toml_values_are_written_back_as_they_were(value):
     assert tomllib.loads(text)["x"] == value
 
 
+def test_a_broken_link_for_the_package_folder_is_an_error(tmp_path):
+    """Taken for "no folder", its denies would be lost."""
+    (tmp_path / "rules.d").symlink_to(tmp_path / "gone")
+    problems = []
+    rulefiles.load(tmp_path, problems)
+    assert len(problems) == 1 and "is a broken link" in problems[0]
+    (tmp_path / "rules.d").unlink()
+    problems = []
+    rulefiles.load(tmp_path, problems)
+    assert problems == []
+
+
+def test_a_rule_for_a_password_without_a_user():
+    from sesscred.editor.rules_edit import form_of, table_of
+    from sesscred.rules import describe_rule
+
+    rule = {"user": {"exact": ""}, "action": "allow"}
+    text = '[[rule]]\nuser = { exact = "" }\naction = "allow"\n'
+    rs = from_text(text)
+    assert "no user @ " in describe_rule(rs.rules[0], rs.programs)
+    assert table_of(form_of(rule)) == rule
+    for user, wanted in (("", ALLOW), ("alice", ASK)):
+        r = decide(rs.rules, rs.programs,
+                   Request(requester(NAS).facts, "h", user))  # fmt: skip
+        assert r.decision is wanted
+    with pytest.raises(ConfigError):
+        from_text('[[rule]]\nuser = ""\naction = "allow"\n')
+
+
 def test_paths_with_home_and_links(tmp_path, monkeypatch):
     from sesscred import rules as R
 
@@ -420,13 +449,13 @@ def test_paths_with_home_and_links(tmp_path, monkeypatch):
         program = rs.programs[None]["n"]
         assert program.path.text.startswith(str(tmp_path) + "/")
         for seen in (tmp_path / "bin" / "nas.sh", real):
-            assert program.fits(step(str(seen))) is not None, (path, seen)
+            assert program.fits(step(str(seen))) == ((),), (path, seen)
     # A name a process gave itself is not resolved.
     program = from_text('[program.n]\npath = "~/real/nas.sh"\n').programs[
         None
     ]["n"]
     link = str(tmp_path / "bin" / "nas.sh")
-    assert program.fits(step(link, verified=False)) is None
+    assert program.fits(step(link, verified=False)) == ()
 
 
 def test_a_kind_that_fails_denies():

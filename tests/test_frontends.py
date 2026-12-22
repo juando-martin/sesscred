@@ -355,6 +355,25 @@ def test_nothing_without_host_or_credential(fake_engine):
     assert answer("get", "host=git.example.com\n\n") == ""
 
 
+@pytest.mark.parametrize(
+    "request_, domain",
+    [
+        ("protocol=https\nhost=git.example.com", "git.example.com"),
+        ("protocol=http\nhost=git.example.com", "git.example.com[http]"),
+        ("protocol=HTTP\nhost=nas:8080", "nas:8080[http]"),
+        ("host=git.example.com", "git.example.com"),
+        ("protocol=http\nhost=", None),
+    ],
+)
+def test_http_has_a_domain_of_its_own(request_, domain):
+    """Sent unencrypted: never the https password, nor its rules."""
+    from sesscred.values import Pattern
+
+    assert gitcred.domain_of(gitcred.parse(request_ + "\n\n")) == domain
+    if domain and domain.endswith("[http]"):
+        assert not Pattern("*.example.com").match(domain)
+
+
 def test_main_ignores_unknown_actions(monkeypatch):
     monkeypatch.setattr(gitcred.sys, "stdin", io.StringIO(""))
     assert gitcred.main(["frobnicate"]) == 0

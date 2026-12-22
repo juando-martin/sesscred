@@ -652,7 +652,10 @@ def _show_facts(requester):
             break
     print(f"Started from: {f.origin}")
     if requester.changed:
-        print("Note: a process changed while being read: an allow would ask")
+        print(
+            "Note: a process changed while being read, or not all could be "
+            "read: an allow would ask"
+        )
     tty = requester.tty
     print(f"Terminal: {tty or '(none)'}")
     print(f"In words: {requester.words or '(nothing known)'}")
@@ -691,8 +694,10 @@ def _with_rulings(cfg, seen, lines):
     for s, line in zip(seen, lines):
         ruling = decide(rs.rules, rs.programs,
                         Request(s.facts(cfg.table), s.domain,
-                                s.user or None),
+                                s.user),
                         rs.otherwise)  # fmt: skip
+        if s.changed:
+            ruling = ruling.lower()
         where = ruling.rule.where() if ruling.rule else "otherwise"
         out.append(f"{line}\n      now: {ruling.decision.value} ({where})")
     return out

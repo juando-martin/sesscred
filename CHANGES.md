@@ -28,6 +28,42 @@ Fixes for wrong or lost passwords:
 - git: a refused password that another credential helper gave no longer
   makes sesscred forget its own and ask.
 
+Fixes for rules that decided wrongly:
+
+- An `allow` becomes an `ask` whenever the processes asking could not all
+  be read: one ended meanwhile or ran another program, there are more
+  than 32, or none could be read (as for a script that is the first
+  process of a container). Before, the outer ones could be missing
+  without a word, and a `deny` for them did not apply.
+- A script started by a relative path (`./run.sh`) that changes directory
+  is no longer taken for a file of that name in the new directory.
+  sesscred finds the file the shell has open, or the directory the script
+  was started in; if neither is sure, the name is shown as not verified
+  and rules with its full path do not fit, so it may ask more often.
+- A recorded request whose processes could not all be read says so: the
+  editor shows it as asking, and makes no rule from it.
+- A script that runs another with the same command line (`./build.sh` in
+  two directories) no longer hides it.
+- The value of an option sesscred does not know is no longer taken for
+  the script (`node --env-file .env app.js` was `.env`). More options of
+  `node`, `php`, `ruby`, `fish`, `zsh` and `bash` are known, and
+  `[recognize.NAME]` takes `flags`, the long options without a value.
+  **If you have an entry with `role = "runs"`** for an interpreter used
+  with such options, list them there: otherwise the interpreter is the
+  program.
+- A rule's `args` are tried with both names of a program that runs
+  another: a deny for `java` with `-jar *` was missed when `java` was
+  recognized by its jar.
+- "Always…" for a password without a user makes a rule for that one, not
+  for every user. By hand, that is `user = { exact = "" }`.
+- A `rules.d` that is a broken link is an error; before, the package
+  rules were ignored without a word.
+- git: an `http://` remote, which sends the password unencrypted, has a
+  domain of its own, `HOST[http]`. It no longer gets the `https://`
+  password, nor fits its rules. **If you use one**, sesscred asks for its
+  password again, and its rules and `[[credential]]` blocks need the new
+  name.
+
 ## 0.12.1
 
 - Editor: deleting a rule or a program no longer raises an `IndexError`

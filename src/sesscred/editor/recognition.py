@@ -33,7 +33,9 @@ ROLE_WORDS = {
     R.ORIGIN: "where requests start",
 }
 #: The keys of a ``runs`` entry besides the path.
-RUNS_KEYS = ("program", "value_options", "no_program", "attached", "shell")
+RUNS_KEYS = (
+    "program", "value_options", "no_program", "attached", "flags", "shell",
+)  # fmt: skip
 #: The decisions, from the narrowest.
 _RANK = {"deny": 0, "ask": 1, "allow": 2}
 
@@ -170,7 +172,7 @@ class EntryDraft:
     #: The text of each key (``path``, ``regex``, ``versions`` as "true"
     #: or "",
     #: ``role``, ``origin``, ``program``, ``value_options``,
-    #: ``no_program``, ``attached``, ``shell``).
+    #: ``no_program``, ``attached``, ``flags``, ``shell``).
     fields: dict = field(default_factory=dict)
 
     @classmethod
@@ -200,6 +202,7 @@ class EntryDraft:
             "value_options": _list_text(table.get("value_options")),
             "no_program": _list_text(table.get("no_program")),
             "attached": _list_text(table.get("attached")),
+            "flags": _list_text(table.get("flags")),
             "shell": "true" if table.get("shell") else "",
         }
 
@@ -238,7 +241,7 @@ class EntryDraft:
                 out["program"] = {words[0]: words[1]}
             elif words and words != [R.FIRST]:
                 raise Refused('program: "first", "option -jar" or "after run"')
-            for key in ("value_options", "no_program", "attached"):
+            for key in ("value_options", "no_program", "attached", "flags"):
                 if _items(f[key]):
                     out[key] = _items(f[key])
             if f["shell"] == "true":

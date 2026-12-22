@@ -49,8 +49,9 @@ from .errors import (
 from .process import (
     is_alive,
     is_interactive_shell,
-    process_chain,
+    read_chain,
     read_process,
+    unchanged,
 )
 from .recognize import facts as read_facts
 from .requester import Requester
@@ -244,8 +245,9 @@ def current_requester(config, start_pid):
     """Identify the requester starting at a process.
 
     Each process is read once (DESIGN §8.3), then checked again: if
-    one went away or was replaced meanwhile, the chain read may not be
-    the one asking (:attr:`~sesscred.requester.Requester.changed`).
+    one went away, was replaced or runs another program, or not all of
+    them could be read, the chain may not be the one asking
+    (:attr:`~sesscred.requester.Requester.changed`).
 
     Args:
         config: The :class:`~sesscred.config.Config` (its
@@ -258,9 +260,10 @@ def current_requester(config, start_pid):
     Raises:
         sesscred.recognize.RecognizerError: A recognizer failed.
     """
-    raw = tuple(process_chain(start_pid))
+    raw, whole = read_chain(start_pid)
+    raw = tuple(raw)
     facts = read_facts(raw, config.table)
-    changed = not all(is_alive(p.pid, p.start) for p in raw)
+    changed = not (whole or facts.cut) or not all(unchanged(p) for p in raw)
     return Requester(facts, raw, changed)
 
 
@@ -667,7 +670,7 @@ class Engine:
             Request(self.requester.facts, domain, user), rules.otherwise,
         )  # fmt: skip
         if self.requester.changed:
-            ruling = ruling.lower("the processes changed while being read")
+            ruling = ruling.lower()
         log.debug("permission: %s", ruling.explain())
         return ruling
 

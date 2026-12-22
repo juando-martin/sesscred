@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .errors import SesscredError
-from .process import _MULTICALL, find_script
+from .process import _MULTICALL, INLINE, UNKNOWN_OPTION, scan
 from .process import is_user_service_manager
 from .values import Pattern
 
@@ -93,6 +93,9 @@ class Entry:
     no_program: frozenset = frozenset()
     #: For :data:`RUNS`: short options whose value can only be attached.
     attached: frozenset = frozenset()
+    #: For :data:`RUNS`: long options without a value (their ``--no-``
+    #: forms too). After any other, nothing is taken for the program.
+    flags: frozenset = frozenset()
     #: For :data:`ORIGIN`: one of :data:`ORIGINS`.
     origin: Optional[str] = None
     #: In place of :attr:`paths`: a regular expression the whole name
@@ -231,7 +234,7 @@ def _shipped_entries():
 
 
 class _Family:
-    """The parts of an entry :func:`~sesscred.process.find_script`
+    """The parts of an entry :func:`~sesscred.process.scan`
     reads."""
 
     def __init__(self, entry):
@@ -239,10 +242,11 @@ class _Family:
         self.with_value = entry.value_options
         self.no_script = entry.no_program
         self.attached = entry.attached
+        self.flags = entry.flags
 
 
 def shipped_interpreter(name):
-    """What :func:`~sesscred.process.find_script` needs to know of a
+    """What :func:`~sesscred.process.scan` needs to know of a
     shipped ``runs`` entry about a program called ``name`` (taking the
     first argument that is not an option), or None."""
     for entry in BUILTIN:
@@ -255,60 +259,70 @@ def shipped_interpreter(name):
     return None
 
 
-def _absolute(path, cwd):
-    """A program path made absolute with the working directory."""
-    if os.path.isabs(path) or not cwd:
-        return path
-    return os.path.normpath(os.path.join(cwd, path))
+def _located(p, path):
+    """Where a program path of process ``p`` leads: (the path made
+    absolute, True if that is sure). The program of an entry of the
+    user's (a jar) is only sure if the process is still in the directory
+    it was started in."""
+    if os.path.isabs(path):
+        return path, True
+    if path == p.script_arg:
+        return p.path, p.placed is not False
+    if not p.cwd:
+        return path, False
+    path = os.path.normpath(os.path.join(p.cwd, path))
+    return path, p.moved is not True
 
 
 def _find(entry, args):
-    """Return the index of the program among ``args``, or None."""
+    """Return (the index of the program among ``args`` or None, why as
+    :func:`~sesscred.process.scan` says or None)."""
     family = _Family(entry)
     spec = entry.program
     if spec == FIRST:
-        return find_script(family, args)
+        return scan(family, args)
     kind, word = spec
     if kind == OPTION:
         i = 0
         while i < len(args):
             arg = args[i]
             if arg == "--":
-                return None
+                return None, None
             if arg == word:
-                return i + 1 if i + 1 < len(args) and args[i + 1] else None
+                if i + 1 < len(args) and args[i + 1]:
+                    return i + 1, None
+                return None, None
             if arg.startswith(word + "="):
-                return ("=", i)
+                return ("=", i), None
             if arg in entry.no_program:
-                return None
+                return None, None
             i += 2 if arg in entry.value_options else 1
-        return None
+        return None, None
     # AFTER: the subcommand, then the first argument that is not an
     # option.
-    i = find_script(family, args)
+    i, why = scan(family, args)
     if i is None or args[i] != word:
-        return None
-    rest = find_script(family, args[i + 1 :])
-    return None if rest is None else i + 1 + rest
+        return None, why
+    rest, why = scan(family, args[i + 1 :])
+    return (None, why) if rest is None else (i + 1 + rest, None)
 
 
 def _runs(entry, p):
-    """What a process of a :data:`RUNS` entry ran, or None."""
+    """What a process of a :data:`RUNS` entry ran: ((its path as given,
+    its arguments) or None, why not, as :func:`_find`)."""
     argv = list(p.argv)
     rest = argv[1:]
     if p.exe and os.path.basename(p.exe) in _MULTICALL:
         if argv and os.path.basename(argv[0]) in _MULTICALL and rest:
             rest = rest[1:]
-    where = _find(entry, rest)
+    where, why = _find(entry, rest)
     if where is None:
-        return None
+        return None, why
     if isinstance(where, tuple):  # --option=value
         i = where[1]
         name = rest[i].split("=", 1)[1]
-        if not name:
-            return None
-        return _absolute(name, p.cwd), tuple(rest[i + 1 :])
-    return _absolute(rest[where], p.cwd), tuple(rest[where + 1 :])
+        return ((name, tuple(rest[i + 1 :])) if name else None), None
+    return (rest[where], tuple(rest[where + 1 :])), None
 
 
 def _is_user_systemd(p):
@@ -427,21 +441,24 @@ class Table:
         if entry.role == ORIGIN:
             return Recognized(ORIGIN, *_parts(p), entry.name,
                               entry.origin)  # fmt: skip
-        found = _runs(entry, p)
+        found, why = _runs(entry, p)
         if found is None and getattr(p, "inferred", None):
             # The name and PATH are the process's own word: shown, and
             # matched by a name pattern, never as a verified path.
             return Recognized(RUNS, p.inferred, tuple(p.argv[1:]), False,
                               entry.name, inferred=True)  # fmt: skip
         if found is None:
-            if self._inline(entry, p):
+            if why == INLINE or (
+                why != UNKNOWN_OPTION and self._inline(entry, p)
+            ):
                 return Recognized("looked through", *_parts(p),
                                   entry.name)  # fmt: skip
             return _own(p, entry.name)
         name, args = found
-        # A script is sure only if a real interpreter runs it: not a
-        # program that called itself "python".
-        verified = entry.how(p) == "exe"
+        name, sure = _located(p, name)
+        # A script is sure only if a real interpreter runs it (not a
+        # program that called itself "python") and its place is known.
+        verified = sure and entry.how(p) == "exe"
         return Recognized(RUNS, name, args, verified, entry.name)
 
     @staticmethod
@@ -520,6 +537,10 @@ class Facts:
     #: and whether it is in the request's scope: (process,
     #: :class:`Recognized`, in scope).
     annotated: tuple = ()
+    #: True if the chain was cut at a process seen to be outside the
+    #: request (another terminal, or an origin of the user's): what is
+    #: further out, read or not, changes nothing.
+    cut: bool = False
 
     @property
     def command(self):
@@ -552,6 +573,20 @@ def _system(raw, i):
     return i > 0 and all(p.foreign for p in raw[i:])
 
 
+def _same_name(outer, step):
+    """True if two processes with one command line are the same program:
+    a fork, or one name that does not rest on a guessed directory."""
+    if step.process.forked:
+        return True
+    guessed = (
+        step.recognized.role == RUNS
+        and step.process.exe is not None
+        and not step.recognized.verified
+        and not step.recognized.inferred
+    )
+    return outer.name == step.name and not guessed
+
+
 def facts(raw, table=None):
     """Work out the facts of a request from its process chain.
 
@@ -564,7 +599,7 @@ def facts(raw, table=None):
     a set-uid program we started, such as ``su``, has ours above it).
     Inside, wrappers and interpreters with nothing to name are looked
     through, and a process running exactly its parent's command (a
-    subshell) is kept once.
+    subshell) is kept once, unless it is another script of that name.
 
     Args:
         raw: The process chain, nearest first
@@ -580,13 +615,16 @@ def facts(raw, table=None):
     table = table or Table()
     tty = raw[0].tty_nr if raw else 0
     origin, scope, annotated = UNKNOWN, len(raw), []
+    cut = False
     found = [_in_run(raw, i, table.recognize(p)) for i, p in enumerate(raw)]
     for i, (p, r) in enumerate(zip(raw, found)):
         if r.role == ORIGIN:
             origin, scope = r.origin, i
+            cut = not p.foreign
             break
         if tty and p.tty_nr != tty:
             origin, scope = TERMINAL, i
+            cut = True
             break
         if _system(raw, i):
             scope = i
@@ -601,7 +639,8 @@ def facts(raw, table=None):
             continue
         kept.append(Step(p, r))
     # A subshell: a child with exactly its parent's command; keep the
-    # outer one (later in nearest-first order).
+    # outer one (later in nearest-first order). Not another script of the
+    # same relative name (./build.sh running ./build.sh elsewhere).
     steps = []
     for k, step in enumerate(kept):
         outer = kept[k + 1] if k + 1 < len(kept) else None
@@ -609,6 +648,7 @@ def facts(raw, table=None):
             outer is not None
             and tuple(outer.process.argv) == tuple(step.process.argv)
             and outer.process.exe == step.process.exe
+            and _same_name(outer, step)
         ):
             continue
         steps.append(step)
@@ -616,7 +656,7 @@ def facts(raw, table=None):
     if steps and steps[0].recognized.role == TOOL:
         tool_step, steps = steps[0], steps[1:]
     tool = os.path.basename(tool_step.exe) if tool_step else None
-    return Facts(tool, tool_step, tuple(steps), origin, tuple(annotated))
+    return Facts(tool, tool_step, tuple(steps), origin, tuple(annotated), cut)
 
 
 # Checking [recognize.NAME] tables ----------------------------------------
@@ -699,8 +739,8 @@ def check_entry(name, table, entry_name=None):
     if "off" in table:
         return _off(name, table, entry_name)
     keys = {"off", "path", "regex", "versions", "role", "program",
-            "value_options", "no_program", "attached", "shell",
-            "origin"}  # fmt: skip
+            "value_options", "no_program", "attached", "flags",
+            "shell", "origin"}  # fmt: skip
     for key in table:
         if key not in keys:
             raise ValueError(f'unknown key "{key}"' + suggestion(key, keys))
@@ -737,12 +777,12 @@ def check_entry(name, table, entry_name=None):
                 'program: expected "first", { option = "-jar" } or '
                 '{ after = "run" }'
             )
-        for key in ("value_options", "no_program", "attached"):
+        for key in ("value_options", "no_program", "attached", "flags"):
             if key in table:
                 kw[key] = _string_set(table[key], key)
         kw["shell"] = _flag(table, "shell")
         extra -= {"program", "value_options", "no_program", "attached",
-                  "shell"}  # fmt: skip
+                  "flags", "shell"}  # fmt: skip
     elif role == ORIGIN:
         if table.get("origin") not in ORIGINS[:-1]:
             raise ValueError(

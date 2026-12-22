@@ -31,7 +31,7 @@ def process(tmp_path, *argv, pid=[10]):
 
 
 def fits(program, p):
-    return program.fits(facts((p,)).steps[0]) is not None
+    return bool(program.fits(facts((p,)).steps[0]))
 
 
 @pytest.mark.parametrize(
@@ -97,7 +97,7 @@ def test_recorded_arguments_walk_the_rules_again(tmpfs, tmp_path):
     (step,) = s.facts().steps
     assert step.args == ("a b", "c")
     assert fits(program('["a b", "c"]'), p)
-    assert program('["a b", "c"]').fits(step) is not None
+    assert program('["a b", "c"]').fits(step) == (("a b", "c"),)
 
 
 def requester_of(p):

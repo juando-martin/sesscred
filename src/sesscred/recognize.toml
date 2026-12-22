@@ -5,6 +5,10 @@
 # the same NAME is tried first; entries are tried in the order written.
 # Only full paths may say what a process of the system is: a script of
 # yours called "backup-session" is not the desktop.
+#
+# "flags" are the long options known to take no value (and their --no-
+# forms). After a long option that is in no list, the next argument may be
+# its value: then the interpreter itself is the program, never a guess.
 
 # Shells run the script they are given.
 
@@ -14,6 +18,9 @@ role = "runs"
 shell = true
 value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
 no_program = ["-", "-c", "-s"]
+flags = [
+    "--login",
+]
 
 [recognize.bash]
 path = "bash"
@@ -21,6 +28,10 @@ role = "runs"
 shell = true
 value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
 no_program = ["-", "-c", "-s"]
+flags = [
+    "--debug", "--debugger", "--login", "--noediting", "--noprofile",
+    "--norc", "--posix", "--restricted", "--verbose",
+]
 
 [recognize.csh]
 path = "csh"
@@ -40,8 +51,14 @@ no_program = ["-", "-c", "-s"]
 path = "fish"
 role = "runs"
 shell = true
-value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
-no_program = ["-", "-c", "-s"]
+value_options = [
+    "--debug", "--debug-output", "--features", "--init-command", "--profile",
+    "--profile-startup", "-C", "-d", "-f", "-o", "-p",
+]
+no_program = ["-", "--command", "-c"]
+flags = [
+    "--interactive", "--login", "--no-config", "--no-execute", "--private",
+]
 
 [recognize.hush]
 path = "hush"
@@ -84,6 +101,10 @@ role = "runs"
 shell = true
 value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
 no_program = ["-", "-c", "-s"]
+flags = [
+    "--debug", "--debugger", "--login", "--noediting", "--noprofile",
+    "--norc", "--posix", "--restricted", "--verbose",
+]
 
 [recognize.tcsh]
 path = "tcsh"
@@ -103,8 +124,12 @@ no_program = ["-", "-c", "-s"]
 path = "zsh"
 role = "runs"
 shell = true
-value_options = ["+O", "+o", "--init-file", "--rcfile", "-O", "-o"]
+value_options = ["+O", "+o", "--emulate", "--init-file", "--rcfile", "-O", "-o"]
 no_program = ["-", "-c", "-s"]
+flags = [
+    "--login", "--interactive", "--rcs", "--globalrcs", "--errexit",
+    "--xtrace", "--verbose",
+]
 
 # Interpreters, whatever their version (python3.13).
 
@@ -112,7 +137,7 @@ no_program = ["-", "-c", "-s"]
 path = ["pypy", "python"]
 versions = true
 role = "runs"
-value_options = ["--check-hash-based-pycs", "-W", "-X"]
+value_options = ["--check-hash-based-pycs", "--jit", "-W", "-X"]
 no_program = ["-", "-c", "-m"]
 
 [recognize.perl]
@@ -127,22 +152,69 @@ attached = ["-C", "-D", "-F", "-V", "-d", "-i", "-x"]
 path = "ruby"
 versions = true
 role = "runs"
-value_options = ["-C", "-E", "-I", "-r"]
+value_options = [
+    "--backtrace-limit", "--disable", "--enable", "--encoding",
+    "--external-encoding", "--internal-encoding", "-C", "-E", "-I", "-r",
+]
 no_program = ["-", "-e"]
+flags = [
+    "--debug", "--disable-all", "--disable-gems", "--jit", "--verbose",
+    "--yjit",
+]
 attached = ["-F", "-K", "-T", "-W", "-i", "-x"]
 
 [recognize.node]
 path = ["node", "nodejs"]
 role = "runs"
-value_options = ["--import", "--loader", "--require", "-r"]
-no_program = ["-", "--eval", "--print", "-e", "-p"]
+value_options = [
+    "--allow-fs-read", "--allow-fs-write", "--conditions", "--cpu-prof-dir",
+    "--cpu-prof-interval", "--cpu-prof-name", "--diagnostic-dir",
+    "--disable-proto", "--disable-warning", "--dns-result-order",
+    "--env-file", "--env-file-if-exists", "--experimental-config-file",
+    "--experimental-loader", "--heap-prof-dir", "--heap-prof-interval",
+    "--heap-prof-name", "--heapsnapshot-signal", "--icu-data-dir", "--import",
+    "--input-type", "--inspect-port", "--loader", "--localstorage-file",
+    "--max-http-header-size", "--openssl-config", "--redirect-warnings",
+    "--report-dir", "--report-directory", "--report-filename",
+    "--report-signal", "--require", "--secure-heap", "--secure-heap-min",
+    "--stack-trace-limit", "--title", "--tls-cipher-list", "--tls-keylog",
+    "--trace-event-categories", "--trace-event-file-pattern",
+    "--trace-require-module", "--unhandled-rejections", "--watch-path", "-C",
+    "-r",
+]
+no_program = ["-", "--eval", "--print", "--run", "-e", "-p"]
+flags = [
+    "--abort-on-uncaught-exception", "--addons", "--check", "--cpu-prof",
+    "--deprecation", "--enable-source-maps", "--experimental-require-module",
+    "--experimental-sqlite", "--experimental-strip-types",
+    "--experimental-transform-types", "--experimental-vm-modules",
+    "--expose-gc", "--force-fips", "--frozen-intrinsics",
+    "--global-search-paths", "--heap-prof", "--insecure-http-parser",
+    "--inspect", "--inspect-brk", "--inspect-wait", "--interactive",
+    "--network-family-autoselection", "--openssl-legacy-provider",
+    "--pending-deprecation", "--permission", "--preserve-symlinks",
+    "--preserve-symlinks-main", "--prof", "--report-on-fatalerror",
+    "--report-on-signal", "--report-uncaught-exception", "--strip-types",
+    "--test", "--test-only", "--throw-deprecation", "--trace-deprecation",
+    "--trace-exit", "--trace-sigint", "--trace-uncaught", "--trace-warnings",
+    "--use-bundled-ca", "--use-env-proxy", "--use-openssl-ca",
+    "--use-system-ca", "--warnings", "--watch", "--watch-preserve-output",
+    "--zero-fill-buffers",
+]
 
 [recognize.php]
 path = "php"
 versions = true
 role = "runs"
-value_options = ["-c", "-d", "-z"]
-no_program = ["-", "-a", "-r"]
+value_options = [
+    "--define", "--docroot", "--php-ini", "--server", "--zend-extension",
+    "-S", "-c", "-d", "-t", "-z",
+]
+no_program = [
+    "-", "--interactive", "--process-begin", "--process-code",
+    "--process-end", "--run", "-B", "-E", "-R", "-a", "-r",
+]
+flags = ["--no-chdir", "--no-header", "--no-php-ini"]
 
 [recognize.lua]
 path = ["lua", "luajit"]

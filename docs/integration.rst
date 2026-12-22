@@ -140,7 +140,10 @@ give.
 
 git then gets HTTPS credentials from sesscred: the cache, your stores
 and, failing those, sesscred's dialog, for the domain ``HOST`` (or
-``HOST:PORT``) and the user in the URL. git tells sesscred what
+``HOST:PORT``) and the user in the URL. An ``http://`` remote sends the
+password unencrypted, so it has a domain of its own, ``HOST[http]``: it
+never gets the ``https://`` password, and rules and ``[[credential]]``
+blocks for ``HOST`` do not cover it. git tells sesscred what
 happened, which makes saving reliable: when the server accepted the
 credential, a save you approved (*when it works*) is written at once;
 when it refused it, the next attempt asks you again and offers to update

@@ -87,7 +87,8 @@ def narrowest(facts, domain, user, data):
     Args:
         facts: The request's :class:`~sesscred.recognize.Facts`.
         domain: The domain.
-        user: The user, or None/``""`` when not known.
+        user: The user, ``""`` for a password without one, or None when
+            not known (the rule is then for any user).
         data: The rules file's current data (a dict).
     """
     rule = {}
@@ -108,8 +109,8 @@ def narrowest(facts, domain, user, data):
         rule["tool"] = NONE
     rule["from"] = facts.origin
     rule["domain"] = _text(domain)
-    if user:
-        rule["user"] = _text(user)
+    if user is not None:
+        rule["user"] = _text(user) if user else {"exact": ""}
     rule["note"] = "made from a dialog on " + time.strftime("%Y-%m-%d")
     return rule, new
 
@@ -148,7 +149,7 @@ def propose(cfg, requester, domain, user, ruling):
         cfg: The :class:`~sesscred.config.Config` that decided.
         requester: The :class:`~sesscred.requester.Requester`.
         domain: The domain.
-        user: The user, or None/``""``.
+        user: The user, or None/``""`` as for :func:`narrowest`.
         ruling: The :class:`~sesscred.rules.Ruling` that asked.
 
     Raises:
@@ -185,7 +186,7 @@ def propose(cfg, requester, domain, user, ruling):
     added = next(r for r in rs.rules if r.file is None and r.index == position
                  + 1)  # fmt: skip
     check = decide(rs.rules, rs.programs, Request(
-        requester.facts, domain, user or None), rs.otherwise)  # fmt: skip
+        requester.facts, domain, user), rs.otherwise)  # fmt: skip
     if check.rule is not added:
         raise CannotPropose("a rule for it would not decide it")
     text = describe_rule(added, rs.programs).split(": ", 1)[1]

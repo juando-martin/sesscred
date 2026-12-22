@@ -667,20 +667,29 @@ interface; the memory, `decided` and its lock come with them (§16).
   request whose arguments contain `*` would be wider than the request.
   Exact values are written apart: `args = { exact = ["--mount", "a*b"] }`,
   and likewise `command`, `domain` and `user`. Dialogs write the exact
-  form; it is turned into a pattern in the editor.
+  form; it is turned into a pattern in the editor. `user = { exact = "" }`
+  is a password without a user: "Always…" writes it for one, since a rule
+  without `user` is for every user.
 - **Which step.** A rule fits when some step fits `program` and `args`;
   with `under`, when also some step further out fits it; with `only`,
   there are no other steps. If a program appears twice in the chain, any
   fitting pair will do. When a `[program.X]` and the rule both have
-  `args`, both must fit the same arguments.
+  `args`, both must fit the same arguments: those of either of the
+  step's two names (§8.3).
 - **Rule ids.** Each rule may have an `id`, a short random name. Records
   and a kind's memory go by it, so they follow a rule that is moved. One
   is added to each rule that lacks it when the file is written anew
   (§10.6).
-- **A chain that changed while it was read.** Each process is checked
-  again (PID and start time) after reading it. What could not be read is
-  unknown: a key that needs it does not fit, and if any process changed
-  or went away, an allow becomes an ask.
+- **A chain that changed while it was read, or was not read whole.** Each
+  process is checked again (PID, start time, parent, executable,
+  command line and where that is in memory: `exec` keeps the first two) after reading it. What could
+  not be read is unknown: a key that needs it does not fit. An allow
+  becomes an ask, and there is no "Allow for this session" nor "Always…",
+  if a process changed or went away, if nothing could be read, or if
+  there are more than 32; not if what is missing is further out than the
+  terminal emulator or the origin, where the request ends anyway.
+  Processes of other users that /proc hides (`hidepid`) count as the end
+  of the chain: they can never be read there.
 - **Writing the files.** Dialogs, the editor and `rule approve` take a
   lock, read the file again, apply their one change and replace the file
   in one step; a change made on a copy that has since changed is refused
@@ -792,7 +801,7 @@ permission settings is refused with a message naming the script (§10.3).
 ### 8.1 The process chain
 
 sesscred walks the process tree upwards and keeps, for each process,
-its PID, start time, executable, command line, working directory,
+its PID, parent, start time, executable, command line, working directory,
 controlling terminal, whether it runs as another user and its control
 group, read from `/proc/PID/{stat,cmdline,exe,cwd,status,cgroup}`.
 
@@ -823,14 +832,35 @@ group, read from `/proc/PID/{stat,cmdline,exe,cwd,status,cgroup}`.
 Each process gets a **path**, used for matching and display:
 
 - If it is an interpreter running a script, the path is the script,
-  made absolute with the process's working directory. Interpreters:
+  made absolute as said below. Interpreters:
   `sh bash dash zsh ksh mksh fish tcsh csh` and `python* perl ruby node
   php lua tclsh`, recognised by the basename of the executable or of
   `argv[0]` (so `#!` scripts are recognised too). The script is the
   first argument that is not an option, knowing which options take a
   value (`-o`, `-O`, `--rcfile`, `-W`, `-X`, `-I`, …). Options that
   mean "inline code" or "read stdin" (`-c`, `-e`, `-E`, `-s`, `-m`,
-  `-r`, `-`) mean there is no script.
+  `-r`, `-`) mean there is no script. After a long option it does not
+  know (not in `value_options` nor `flags`, without `=`), an argument
+  that is not an option may be its value: the script is not guessed and
+  the interpreter is the program.
+- A script given by a **relative path** may have changed directory since,
+  so the working directory does not say where it is. In order:
+  1. A shell keeps its script open: `/proc/PID/fd/255` (bash) or 10 to 12
+     (dash, BusyBox) is the kernel's word. The path as given is kept if
+     it leads to that file (a link keeps its name); else the file's own
+     path, if it has the same name. Two such files (one inherited): not
+     sure.
+  2. The `PWD` of the environment it was started with, if that directory
+     holds the script and the working directory does not hold another of
+     that name.
+  3. Else the likely path is shown, and the name is **not verified**: no
+     rule with a full path fits it, and "Always…" makes none.
+
+  A subshell (a fork: the same arguments at the same address) has its
+  parent's name. The program of a `[recognize]` entry of the user's (a
+  jar) counts as sure while the process is in the directory of its `PWD`.
+  Of an environment only `PWD` is kept, and it is read only for a process
+  with a relative path among its arguments.
 - An interpreter of the user's that renamed itself (`setproctitle`:
   `python3.13` showing only `cinnamon-launcher`) has no script among
   its arguments. Its name is looked for in the `PATH` it was started
@@ -891,7 +921,9 @@ lets a version number follow, so `python` matches `python3.13`), or a
   (`java -jar`), or the argument after a word (`uv run`). Options meaning
   "inline code" (`-c`, `-e`...) mean nothing to name: it is looked
   through. `attached` options take a value only joined to them
-  (`perl -i.bak`); a `shell` reads `+o` as an option too.
+  (`perl -i.bak`); `flags` are the long options without a value (their
+  `--no-` forms too), needed only when an argument that is not an option
+  follows; a `shell` reads `+o` as an option too.
 - `wrapper`: looked through (`env nice ionice nohup setsid stdbuf timeout
   time flock xargs chrt taskset`).
 - `tool`: as above.
@@ -923,9 +955,10 @@ are still needed for what runs as the user below that point (the
 desktop's shell, panels, launchers), and to name the origin. Inside,
 wrappers and interpreters with nothing to name are looked through, and a
 process running exactly its parent's command (a subshell such as `$(…)`)
-is kept once. `~` in a `path` is the home directory from the password
-database, never `$HOME`, and paths are compared after resolving symbolic
-links.
+is kept once, unless it is another script of the same relative name
+(`./build.sh` running `./build.sh` in another directory) or may be one.
+`~` in a `path` is the home directory from the password database, never
+`$HOME`, and paths are compared after resolving symbolic links.
 
 A process is not always the program (`python3 backup.py` is backup.py,
 `java -jar app.jar` is app.jar), and no list of interpreters is ever
@@ -952,7 +985,7 @@ complete. So recognition has three layers:
 - **Both names fit.** A `[program.X]` fits a step by its recognised name
   or by its executable, each with its own arguments, so a rule written
   before an entry existed keeps working, and a deny for `java` still
-  covers every jar.
+  covers every jar. A rule's `args` are tried with both.
 - **A program working through a child** is a child step: "rsync, but
   only when backup.sh runs it" is `program` and `under`.
 - **Seeing it**: `sesscred requester` and "explain" say, for each
@@ -1023,7 +1056,10 @@ would.
 
 It also keeps the whole chain as read (§8.1): each process's executable
 (when it could be read), command line, kernel name, working directory,
-terminal, whether it runs as another user, and control group. A
+terminal, whether it runs as another user, control group, and where its
+script was (§8.2), which the disk may not say later. A record says too
+if the chain changed or was not read whole (§7b.9): its simulation lowers
+an allow as live, and no rule is made from it. A
 simulation recognizes it again with the table in use, so a change of
 `[recognize]` shows exactly, and the Requests page can show every
 process and what it is taken for. A chain with a text over 1000
@@ -1532,7 +1568,8 @@ use, whichever it is (`rulefiles.py`; §7b.5, §7b.6).
 - A broken link, an unreadable directory, or any problem in any file is
   an error naming the file, and sesscred stops: skipping a file could lose
   a `deny`. A broken link on the way to the default configuration
-  (`~/.config` on a volume not mounted) is an error too, not "no file".
+  (`~/.config` on a volume not mounted) is an error too, not "no file",
+  and so is one for `rules.d`, not "no package files".
 - Writing (`rule approve`, "Always…") goes through `rulefiles.change`:
   under a lock, only if the file is still the one read, checked with the
   package files, replaced in one step (following a symlink, keeping the
@@ -2358,7 +2395,9 @@ on each run.
 `git-credential-sesscred` (`git config credential.helper sesscred`)
 speaks git's credential protocol: an action argument and `key=value`
 lines on stdin, up to an empty line; `[]` keys (`capability[]`) are
-ignored. The domain is `host` as git gives it (with `:port`), the user
+ignored. The domain is `host` as git gives it (with `:port`), or
+`host[http]` for `protocol=http`, which sends the password unencrypted:
+it never gets the `https://` password nor fits its rules. The user is
 `username`; requests without a host (`protocol=cert`) are ignored. The
 requester is git (the helper's parent).
 

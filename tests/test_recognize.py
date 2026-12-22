@@ -459,9 +459,9 @@ def test_the_environment_is_read_only_when_needed(tmp_path, monkeypatch):
     import sesscred.process as P
 
     read = []
-    real = P._search_path
+    real = P._environment
     monkeypatch.setattr(
-        P, "_search_path", lambda base: read.append(base) or real(base)
+        P, "_environment", lambda *a: read.append(a) or real(*a)
     )
     add(tmp_path, 10, 1, ["kitty"], exe="/usr/bin/kitty",
         environ={"TOKEN": "x"})  # fmt: skip
@@ -515,10 +515,13 @@ def test_a_name_rule_does_not_match_an_inferred_program():
     from helpers import step
 
     base = step("/usr/bin/python3.13")
-    sure = Recognized(RUNS, "/home/u/bin/mytool", (), False, "builtin:python")
-    assert program.fits(Step(base.process, sure)) is not None
+    sure = Recognized(RUNS, "/home/u/bin/mytool", (), True, "builtin:python")
+    assert program.fits(Step(base.process, sure)) == ((),)
+    # Nor by a script whose place is not sure.
+    unsure = dataclasses.replace(sure, verified=False)
+    assert program.fits(Step(base.process, unsure)) == ()
     guess = dataclasses.replace(sure, inferred=True)
-    assert program.fits(Step(base.process, guess)) is None
+    assert program.fits(Step(base.process, guess)) == ()
 
 
 def test_the_parent_s_path_only_when_the_environment_was_wiped(tmp_path):

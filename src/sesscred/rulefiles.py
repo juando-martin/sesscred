@@ -279,6 +279,11 @@ def _read_dir(directory, problems):
     try:
         fd = os.open(directory, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
     except FileNotFoundError:
+        link = broken_link(directory)
+        if link is not None:  # not "no directory": a deny would be lost
+            problems.append(
+                f"{where}: {display(str(link), 300)} is a broken link"
+            )
         return out
     except (OSError, ValueError) as e:
         why = getattr(e, "strerror", None) or "invalid path"

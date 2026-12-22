@@ -18,10 +18,11 @@ def add(
     uid=None,
     cgroup=None,
     environ=None,
+    fds=None,
 ):
     """A process; ``uid`` is its effective user: by default root when
     ``exe`` is None (as for sudo), else ours. ``cgroup``: the text of
-    ``/proc/PID/cgroup``."""
+    ``/proc/PID/cgroup``. ``fds``: open files, number to path."""
     d = root / str(pid)
     d.mkdir(parents=True)
     comm = comm or os.path.basename(argv[0])[:15]
@@ -46,6 +47,9 @@ def add(
         (d / "environ").write_bytes(
             b"".join(f"{k}={v}".encode() + b"\0" for k, v in environ.items())
         )
+    for fd, target in (fds or {}).items():
+        (d / "fd").mkdir(exist_ok=True)
+        os.symlink(target, d / "fd" / str(fd))
     return pid
 
 
@@ -60,6 +64,7 @@ def sudo_mount_tree(root):
         ["/bin/bash", "./mount-nas.sh", "--all"],
         exe="/usr/bin/bash",
         cwd="/home/u/bin",
+        fds={255: "/home/u/bin/mount-nas.sh"},
         tty_nr=(136 << 8) | 3,
     )
     add(root, 40, 30, ["sudo", "-A", "mount", "/nas"], exe=None,

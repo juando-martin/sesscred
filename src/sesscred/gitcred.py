@@ -13,7 +13,8 @@ its standard input as ``key=value`` lines (``protocol``, ``host``,
 ``get``
     Answer with ``username=`` and ``password=`` lines: sesscred's cache,
     stores or dialog, for the domain ``host`` (with ``:port`` when git
-    gives one) and the user ``username``. Nothing printed means "none":
+    gives one; ``host[http]`` for an ``http://`` remote, which sends it
+    unencrypted) and the user ``username``. Nothing printed means "none":
     git then asks in its own way.
 ``store``
     git used the credential and the server accepted it. If it is the
@@ -79,9 +80,15 @@ def parse(text):
 
 def domain_of(request):
     """The sesscred domain of a request: its ``host`` (with the port, as
-    git gives it), or None without one."""
+    git gives it), or None without one. ``http://`` has a domain of its
+    own, ``host[http]``: a password meant for ``https://`` is never sent
+    unencrypted, nor given by its rules."""
     host = request.get("host", "").strip()
-    return host or None
+    if not host:
+        return None
+    if request.get("protocol", "").strip().lower() == "http":
+        return host + "[http]"
+    return host
 
 
 def _read_erased(now):

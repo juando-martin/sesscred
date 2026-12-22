@@ -13,7 +13,7 @@ as proof of identity. Only ``/proc`` is read; nothing is written.
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 #: Maximum number of processes walked up from the requester.
@@ -22,6 +22,10 @@ MAX_HOPS = 32
 #: Multi-call executables, which run the applet named by ``argv[0]``
 #: (or by ``argv[1]`` when ``argv[0]`` is their own name).
 _MULTICALL = {"busybox", "toybox"}
+
+#: Where shells keep the script they read open: bash at 255, dash,
+#: BusyBox and others at the first free one from 10.
+_SCRIPT_FDS = (255, 10, 11, 12)
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,23 @@ class Process:
     #: by that name in its ``PATH`` and checked by its ``#!`` line
     #: (:func:`infer_program`); else None.
     inferred: Optional[str] = None
+    #: For a script given by a relative path, that path as given; else
+    #: None. :attr:`path` is where it was found (DESIGN §8.2).
+    script_arg: Optional[str] = None
+    #: With :attr:`script_arg`: True if :attr:`path` is confirmed, False
+    #: if it is only the likely place; None if not known (built in tests,
+    #: or recorded before 0.12.2).
+    placed: Optional[bool] = None
+    #: True unless it is known to be still in the directory it was
+    #: started in: a relative path among its arguments may then mean
+    #: another file. None if not looked at.
+    moved: Optional[bool] = None
+    #: Where its arguments are in memory (``stat`` field 48), 0 if not
+    #: known. A fork keeps it; a program started anew gets another.
+    arg_start: int = 0
+    #: True if it is its parent, forked (a subshell), not a program
+    #: started with the same command line.
+    forked: bool = False
 
     @property
     def verified(self):
@@ -86,7 +107,7 @@ class Process:
         """True if :attr:`path` does not rest on ``argv[0]``, which a
         program chooses: it is the executable itself, or a script run by
         a real interpreter. (Its arguments are its own word anyway.)"""
-        if self.exe is None:
+        if self.exe is None or self.placed is False:
             return False
         if self.kind != "script":
             return self.path == self.exe
@@ -125,7 +146,7 @@ def interpreter_family(exe, argv0):
         argv0: The process's ``argv[0]``.
 
     Returns:
-        object or None: What :func:`find_script` needs to know of it,
+        object or None: What :func:`scan` needs to know of it,
         from the shipped ``runs`` entries
         (:data:`sesscred.recognize.SHIPPED`); None for a program that is
         not an interpreter.
@@ -142,35 +163,53 @@ def interpreter_family(exe, argv0):
     return None
 
 
-def find_script(family, args):
+#: Why :func:`scan` found no script: inline code, a module or standard
+#: input; nothing given; or an option it does not know, whose value may
+#: be what looks like the script.
+INLINE, NOTHING, UNKNOWN_OPTION = "inline", "nothing", "unknown option"
+
+
+def scan(family, args):
     """Find the script file among an interpreter's arguments.
 
     The script is the first argument that is not an option, skipping the
     values of options that take one (``bash -o pipefail x.sh``) and
     understanding clustered short options (``bash -ec``, ``perl -ne``).
-    This is a heuristic covering common invocations, not a full option
-    parser.
+    After a long option that is not known, an argument that is not an
+    option may be its value: then nothing is guessed. This is a heuristic
+    covering common invocations, not a full option parser.
 
     Args:
         family: Result of :func:`interpreter_family`.
         args: The command line without ``argv[0]``.
 
     Returns:
-        int or None: The index of the script in ``args``, or None when
-        the interpreter runs inline code, a module, standard input, or
-        nothing at all.
+        tuple: (the index of the script in ``args``, None), or (None,
+        why): :data:`INLINE`, :data:`NOTHING` or :data:`UNKNOWN_OPTION`.
     """
     i = 0
     while i < len(args):
         arg = args[i]
         if arg == "--":
-            return i + 1 if i + 1 < len(args) and args[i + 1] else None
+            if i + 1 < len(args) and args[i + 1]:
+                return i + 1, None
+            return None, NOTHING
         if arg in family.no_script:
-            return None
+            return None, INLINE
         if arg in family.with_value:
             i += 2
             continue
         if arg.startswith("--"):
+            name, joined, _ = arg.partition("=")
+            if joined and name in family.no_script:
+                return None, INLINE  # "--eval=code"
+            if (
+                not joined
+                and not _is_flag(family, arg)
+                and i + 1 < len(args)
+                and not (args[i + 1][:1] == "-" and args[i + 1] != "-")
+            ):
+                return None, UNKNOWN_OPTION
             i += 1
             continue
         if len(arg) > 1 and (
@@ -182,7 +221,7 @@ def find_script(family, args):
             for k, flag in enumerate(arg[1:], start=1):
                 option = arg[0] + flag
                 if option in family.no_script:
-                    return None
+                    return None, INLINE
                 if option in family.with_value:
                     if k == len(arg) - 1:
                         step = 2  # "-o pipefail": the next argument
@@ -191,17 +230,59 @@ def find_script(family, args):
                     break  # "-i.bak"
             i += step
             continue
-        return i if arg else None
-    return None
+        return (i, None) if arg else (None, NOTHING)
+    return None, NOTHING
+
+
+def _is_flag(family, option):
+    """True for a long option known to take no value, or its ``--no-``
+    form."""
+    return option in family.flags or (
+        option.startswith("--no-") and "--" + option[5:] in family.flags
+    )
+
+
+def find_script(family, args):
+    """The index of the script in ``args`` (:func:`scan`), or None."""
+    return scan(family, args)[0]
+
+
+def _analyse(exe, argv):
+    """What a process is, its script's path as given: (name, arguments,
+    kind, interpreter family or None)."""
+    argv0 = argv[0] if argv else ""
+    rest = list(argv[1:])
+    if exe and os.path.basename(exe) in _MULTICALL:
+        if os.path.basename(argv0) in _MULTICALL and rest:
+            argv0, rest = rest[0], rest[1:]  # "busybox APPLET ARGS"
+        family = interpreter_family(None, argv0)
+        if family is None:
+            return argv0, tuple(rest), "program", None
+    else:
+        family = interpreter_family(exe, argv0)
+    if family is None:
+        return exe or argv0, tuple(rest), "program", None
+    index, why = scan(family, rest)
+    if index is not None:
+        return rest[index], tuple(rest[index + 1 :]), "script", family
+    if argv0 and interpreter_family(None, argv0) is None:
+        # The process renamed itself (setproctitle): its name is more
+        # telling than the interpreter's.
+        return argv0, tuple(rest), "program", family
+    kind = "program" if why == UNKNOWN_OPTION else "interpreter"
+    return exe or argv0, tuple(rest), kind, family
 
 
 def identify(exe, argv, cwd):
     """Work out what a process is (DESIGN §8.2).
 
     - An interpreter running a script is identified by the script,
-      made absolute with the working directory.
+      made absolute with the working directory (:func:`read_process`
+      looks for the directory it was started in instead).
     - An interpreter whose ``argv[0]`` is not an interpreter name has
       renamed itself (``setproctitle``); ``argv[0]`` identifies it.
+    - One with an option that is not known, which may take the next
+      argument, is itself the program: the script is not guessed.
     - Other interpreters (an interactive shell, ``bash -c``) have kind
       ``"interpreter"`` and are later looked through.
     - Anything else is identified by its executable, or ``argv[0]``
@@ -218,29 +299,10 @@ def identify(exe, argv, cwd):
         tuple: ``(path, arguments, kind)``: :attr:`Process.path`,
         :attr:`Process.arg_list` and :attr:`Process.kind`.
     """
-    argv0 = argv[0] if argv else ""
-    rest = list(argv[1:])
-    if exe and os.path.basename(exe) in _MULTICALL:
-        if os.path.basename(argv0) in _MULTICALL and rest:
-            argv0, rest = rest[0], rest[1:]  # "busybox APPLET ARGS"
-        family = interpreter_family(None, argv0)
-        if family is None:
-            return argv0, tuple(rest), "program"
-    else:
-        family = interpreter_family(exe, argv0)
-    if family is not None:
-        index = find_script(family, rest)
-        if index is None:
-            if argv0 and interpreter_family(None, argv0) is None:
-                # The process renamed itself (setproctitle): its name
-                # is more telling than the interpreter's.
-                return argv0, tuple(rest), "program"
-            return exe or argv0, tuple(rest), "interpreter"
-        script = rest[index]
-        if not os.path.isabs(script) and cwd:
-            script = os.path.normpath(os.path.join(cwd, script))
-        return script, tuple(rest[index + 1 :]), "script"
-    return exe or argv0, tuple(rest), "program"
+    name, arguments, kind, _ = _analyse(exe, argv)
+    if kind == "script" and cwd and not os.path.isabs(name):
+        name = os.path.normpath(os.path.join(cwd, name))
+    return name, arguments, kind
 
 
 def describe_command(exe, argv, cwd):
@@ -266,20 +328,13 @@ def _readlink(path):
     return target
 
 
-def read_process(pid, proc="/proc"):
-    """Read one process from /proc.
+def _read_stat(pid, proc):
+    """What identifies a process and its program: (ppid, start, exe,
+    argv, comm, tty_nr, arg_start), or None if it cannot be read.
 
     ``stat`` is parsed after the last ``)``, since the command name may
     contain spaces and parentheses. Trailing empty arguments (padding
     left by processes that rewrote their command line) are dropped.
-
-    Args:
-        pid: Process ID.
-        proc: The proc file system root (tests use a fake tree).
-
-    Returns:
-        Process or None: None if the process does not exist or its
-        ``stat`` or ``cmdline`` cannot be read.
     """
     base = os.path.join(proc, str(pid))
     try:
@@ -297,6 +352,7 @@ def read_process(pid, proc="/proc"):
         ppid = int(fields[1])
         tty_nr = int(fields[4])
         start = int(fields[19])
+        arg_start = int(fields[45]) if len(fields) > 45 else 0
     except (ValueError, IndexError):
         return None
     parts = raw_argv.split(b"\0") if raw_argv else []
@@ -304,13 +360,45 @@ def read_process(pid, proc="/proc"):
         parts.pop()  # final NUL, or padding left by a renamed process
     argv = tuple(p.decode("utf-8", "surrogateescape") for p in parts)
     exe = _readlink(os.path.join(base, "exe"))
+    return ppid, start, exe, argv or (comm,), comm, tty_nr, arg_start
+
+
+def read_process(pid, proc="/proc"):
+    """Read one process from /proc.
+
+    Args:
+        pid: Process ID.
+        proc: The proc file system root (tests use a fake tree).
+
+    Returns:
+        Process or None: None if the process does not exist or its
+        ``stat`` or ``cmdline`` cannot be read.
+    """
+    base = os.path.join(proc, str(pid))
+    found = _read_stat(pid, proc)
+    if found is None:
+        return None
+    ppid, start, exe, argv, comm, tty_nr, arg_start = found
     cwd = _readlink(os.path.join(base, "cwd"))
     foreign = _effective_uid(base)
     foreign = foreign is not None and foreign != os.geteuid()
-    cgroup = _cgroup(base)
-    if not argv:
-        argv = (comm,)
-    path, arguments, kind = identify(exe, argv, cwd)
+    path, arguments, kind, family = _analyse(exe, argv)
+    script_arg = placed = moved = None
+    if exe is not None and (
+        any(_relative(a) for a in argv[1:])
+        or (kind == "script" and not os.path.isabs(path))  # "-- -x.py"
+    ):
+        started = _environment(base, b"PWD")
+        if started is None or not os.path.isabs(started):
+            started = None
+        moved = (
+            started is None or cwd is None or os.path.realpath(started) != cwd
+        )
+        if kind == "script" and not os.path.isabs(path):
+            script_arg = path
+            path, placed = _place(base, family, path, started, cwd)
+    elif kind == "script" and cwd and not os.path.isabs(path):
+        path = os.path.normpath(os.path.join(cwd, path))
     inferred = None
     if (
         not foreign
@@ -318,15 +406,15 @@ def read_process(pid, proc="/proc"):
         and renamed_interpreter(exe, argv)
         and _same_root(base)
     ):
-        found = _search_path(base)
-        if found is None and _wiped(base) and ppid > 1:
+        search = _environment(base, b"PATH")
+        if search is None and _wiped(base) and ppid > 1:
             # Renaming wrote over its environment: the parent's is the
             # best guess of the PATH it was started with, unless the
             # parent only adopted it (systemd --user).
             parent = os.path.join(proc, str(ppid))
             if _effective_uid(parent) == os.geteuid() and not _reaper(parent):
-                found = _search_path(parent)
-        inferred = infer_program(exe, argv, cwd, found)
+                search = _environment(parent, b"PATH")
+        inferred = infer_program(exe, argv, cwd, search)
     return Process(
         pid=pid,
         ppid=ppid,
@@ -341,8 +429,105 @@ def read_process(pid, proc="/proc"):
         kind=kind,
         arg_list=arguments,
         foreign=foreign,
-        cgroup=cgroup,
+        cgroup=_cgroup(base),
         inferred=inferred,
+        script_arg=script_arg,
+        placed=placed,
+        moved=moved,
+        arg_start=arg_start,
+    )
+
+
+def _relative(arg):
+    """True if an argument may hold a path that is not a full one."""
+    if arg.startswith("-"):
+        return "=" in arg
+    return arg != "" and not arg.startswith("/")
+
+
+def _same_file(a, b):
+    """True if two paths are the same file; False if either is gone."""
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
+
+
+def _place(base, family, script, started, cwd):
+    """Where a script given by a relative path is (DESIGN §8.2).
+
+    Its interpreter may have changed directory since, so the present one
+    proves nothing. A shell keeps the script open: the kernel says which
+    file it is. Else the directory it was started in, by the ``PWD`` of
+    its environment, counts if it holds the script and the present one
+    does not hold another of that name.
+
+    Args:
+        base: Its directory in /proc.
+        family: The interpreter.
+        script: The script's path, relative, as given.
+        started: The ``PWD`` it was started with, or None.
+        cwd: Its working directory, or None.
+
+    Returns:
+        tuple: (the path, True if it is sure; else the likely one).
+    """
+    # The files of a container or sandbox are seen through its root.
+    view = "" if _same_root(base) else os.path.join(base, "root")
+
+    def at(directory):
+        if not view:  # as /proc gives paths
+            directory = os.path.realpath(directory)
+        return os.path.normpath(os.path.join(directory, script))
+
+    first = at(started) if started else None
+    places = [first] if first else []
+    if cwd and at(cwd) != first:
+        places.append(at(cwd))
+    held = [p for p in places if os.path.exists(view + p)]
+    likely = (held or places or [script])[0]
+    if family.name == "shell":
+        opened, found = False, set()
+        for fd in _SCRIPT_FDS:
+            link = os.path.join(base, "fd", str(fd))
+            target = _readlink(link)
+            if (
+                target is None
+                or not target.startswith("/")
+                or target.startswith(("/dev/", "/proc/"))
+            ):
+                continue
+            opened = True
+            for p in places:
+                if p == target or _same_file(link, view + p):
+                    found.add(p)
+                    break
+            else:
+                if os.path.basename(target) == os.path.basename(script):
+                    found.add(target)
+            if fd == _SCRIPT_FDS[0]:
+                break  # bash: that one, whatever else is open
+        if len(found) == 1:
+            return found.pop(), True
+        if opened:  # another file, or two that may be it (inherited)
+            return likely, False
+    if first in held and all(
+        p == first or _same_file(view + first, view + p) for p in held
+    ):
+        return first, True
+    return likely, False
+
+
+def unchanged(p, proc="/proc"):
+    """True if a process read before is still there, running the same
+    program with the same command line, under the same parent. (``exec``
+    keeps the PID and the start time, but moves the arguments: another
+    script of the same relative name is seen too.)"""
+    now = _read_stat(p.pid, proc)
+    return (
+        now is not None
+        and now[:4] == (p.ppid, p.start, p.exe, p.argv)
+        and now[-1] == p.arg_start
     )
 
 
@@ -390,15 +575,16 @@ def _reaper(base):
     return os.path.basename(exe or "") == "systemd"
 
 
-def _search_path(base):
-    """The ``PATH`` in a process's environment, or None."""
+def _environment(base, name):
+    """A variable of the environment a process was started with, or None.
+    Only that one is kept: environments hold secrets."""
     try:
         raw = _read(os.path.join(base, "environ"))
     except OSError:
         return None
     for item in raw.split(b"\0"):
-        if item.startswith(b"PATH="):
-            return item[5:].decode("utf-8", "surrogateescape")
+        if item.startswith(name + b"="):
+            return item[len(name) + 1 :].decode("utf-8", "surrogateescape")
     return None
 
 
@@ -527,7 +713,8 @@ def process_chain(start_pid, proc="/proc", max_hops=MAX_HOPS):
     ours above them, and stay. The walk stops after our ``systemd
     --user`` and at PID 1 (not included), at a process that cannot be
     read, after ``max_hops`` processes, or on a cycle. Processes may
-    exit meanwhile; the chain is a best-effort snapshot.
+    exit meanwhile; the chain is a best-effort snapshot, and
+    :func:`read_chain` says if it is whole.
 
     Args:
         start_pid: First process: the parent of the ``sesscred``
@@ -538,19 +725,69 @@ def process_chain(start_pid, proc="/proc", max_hops=MAX_HOPS):
     Returns:
         list: :class:`Process` objects, nearest first.
     """
+    return read_chain(start_pid, proc, max_hops)[0]
+
+
+def read_chain(start_pid, proc="/proc", max_hops=MAX_HOPS):
+    """As :func:`process_chain`, saying too whether it is whole.
+
+    Returns:
+        tuple: (the chain, True if it was read up to where it ends). It
+        is not whole when it is empty, a process went away before it was
+        read, there are more than ``max_hops``, or on a cycle. Other
+        users' processes that /proc hides (``hidepid``) end it, whole:
+        nothing more can be known here.
+    """
     chain = []
     seen = set()
     pid = start_pid
-    while pid > 1 and pid not in seen and len(chain) < max_hops:
+    whole = True
+    while pid > 1:
+        if pid in seen or len(chain) >= max_hops:
+            whole = False
+            break
         seen.add(pid)
         info = read_process(pid, proc)
         if info is None:
+            whole = proc == "/proc" and _exists(pid)
             break
         chain.append(info)
         if is_user_service_manager(info):
             break
         pid = info.ppid
-    return chain[: system_start(chain) + 1]
+    for i in range(len(chain) - 2, -1, -1):
+        chain[i] = _subshell(chain[i], chain[i + 1])
+    return chain[: system_start(chain) + 1], whole and bool(chain)
+
+
+def _exists(pid):
+    """True if there is a process ``pid``, readable or not."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _subshell(p, parent):
+    """``p``, marked and named as its parent if it is a fork of it that
+    started no program: shells close the script in a subshell."""
+    if not p.arg_start or (p.arg_start, p.exe, p.argv) != (
+        parent.arg_start,
+        parent.exe,
+        parent.argv,
+    ):
+        return p
+    return replace(
+        p,
+        forked=True,
+        path=parent.path,
+        script_arg=parent.script_arg,
+        placed=parent.placed,
+        moved=parent.moved,
+    )
 
 
 def system_start(chain):

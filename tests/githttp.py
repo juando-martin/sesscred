@@ -51,7 +51,7 @@ class GitServer:
         )
         host, port = self._httpd.server_address
         self.url = f"http://{host}:{port}/test.git"
-        self.domain = f"{host}:{port}"
+        self.domain = f"{host}:{port}[http]"
 
     def start(self):
         threading.Thread(target=self._httpd.serve_forever, daemon=True).start()

@@ -221,6 +221,7 @@ class RecognizePage(ConfigPage):
             ("value_options", "Value options", "options taking a value"),
             ("no_program", "No program", "options with nothing to name"),
             ("attached", "Attached", "short options valued as -i.bak"),
+            ("flags", "Flags", "long options without a value"),
         ):
             rows.add(key, title, Entry(draft.fields[key]), hint, indent=True)
         rows.add(

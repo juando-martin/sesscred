@@ -112,6 +112,14 @@ are looked through. An interpreter running a script is that script.
 ``sesscred requester``, run from anywhere, shows what sesscred makes of
 it.
 
+A script started by a relative path (``./run.sh``) is looked for where it
+was started, also if it changed directory since. When sesscred cannot be
+sure where that was, its name is *not verified*: rules with its full path
+do not fit it. Start it by its full path to avoid that.
+
+An ``allow`` becomes an ``ask`` when the processes changed while sesscred
+read them, or could not all be read.
+
 Programs: ``[program.NAME]``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -245,8 +253,10 @@ the whole name (without its directory) must match, such as
    option, the default), ``{ option = "-jar" }`` (the one after it), or
    ``{ after = "run" }`` (the first after that subcommand).
    ``value_options`` are options that take a value, and ``no_program``
-   options that mean there is no script to name (``-c``). An option it
-   does not know leaves the interpreter as the program. ``attached``
+   options that mean there is no script to name (``-c``). ``flags`` are
+   the long options without a value (``--norc``). A long option in none
+   of them, followed by something that may be its value, leaves the
+   interpreter as the program. ``attached``
    are short options whose value can only be written joined to them
    (``perl -i.bak``), and ``shell = true`` says it is a shell, which
    reads ``+o`` as an option too.

@@ -115,6 +115,9 @@ class Seen:
     #: recognition starts from. Empty for a record of 0.11 or earlier,
     #: or one whose texts were too long.
     chain: tuple = ()
+    #: As :attr:`sesscred.requester.Requester.changed`: an allow was only
+    #: an ask, and no rule is made from it.
+    changed: bool = False
 
     def facts(self, table=None):
         """The :class:`~sesscred.recognize.Facts` as recorded, to walk
@@ -258,6 +261,7 @@ def _decode(item):
             item.get("marked") is True or item["answer"] == MARKED,
             str(item.get("origin", "unknown")),
             _tool(item, processes), _decode_chain(item.get("chain")),
+            item.get("changed") is True,
         )  # fmt: skip
     except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
         return None
@@ -319,6 +323,7 @@ def _encode(s):
         ],
         **({"saved": True, "id": s.id} if s.saved else {}),
         **({"marked": True} if s.marked else {}),
+        **({"changed": True} if s.changed else {}),
         **({"chain": [_encode_process(p) for p in s.chain]}
            if s.chain else {}),
     }  # fmt: skip
@@ -330,13 +335,18 @@ def _encode_process(p):
         "exe": p.exe, "argv": list(p.argv), "comm": p.comm, "cwd": p.cwd,
         "tty": p.tty_nr, "foreign": p.foreign, "cgroup": p.cgroup,
         **({"inferred": p.inferred} if p.inferred else {}),
+        # Where its script was, which the disk may not say later.
+        **({"script": p.path, "placed": p.placed}
+           if p.script_arg is not None else {}),
+        **({"moved": True} if p.moved else {}),
+        **({"forked": True} if p.forked else {}),
     }  # fmt: skip
 
 
 def _decode_chain(items):
     """A record's chain from its JSON form; empty if absent or
     malformed (the record is still used, as an older one)."""
-    from .process import Process, identify
+    from .process import Process, _analyse, identify
 
     if not isinstance(items, list) or len(items) > MAX_CHAIN:
         return ()
@@ -361,12 +371,20 @@ def _decode_chain(items):
             if foreign not in (True, False, None):
                 return ()
             path, args, kind = identify(exe, tuple(argv), cwd)
+            script_arg = placed = None
+            if "script" in item and kind == "script":
+                script_arg = _analyse(exe, tuple(argv))[0]
+                path = text(item["script"], False)
+                placed = item["placed"] is True
             out.append(Process(
                 pid=i + 2, ppid=i + 3, start=0, comm=text(item["comm"], False),
                 exe=exe, argv=tuple(argv), cwd=cwd, tty_nr=tty, path=path,
                 args=" ".join(args), kind=kind, arg_list=args,
                 foreign=foreign, cgroup=text(item.get("cgroup")),
                 inferred=text(item.get("inferred")),
+                script_arg=script_arg, placed=placed,
+                moved=item.get("moved") is True,
+                forked=item.get("forked") is True,
             ))  # fmt: skip
     except (KeyError, TypeError, AttributeError):
         return ()
@@ -499,6 +517,7 @@ def _seen(domain, user, requester, answer):
               for s in chain),
         requester.words, answer, origin=requester.facts.origin,
         tool=requester.facts.tool, chain=_chain(requester.raw),
+        changed=requester.changed,
     )  # fmt: skip
 
 
@@ -512,6 +531,7 @@ def _chain(raw):
         or len(p.cgroup or "") > MAX_TEXT
         or len(p.exe or "") > MAX_TEXT
         or len(p.inferred or "") > MAX_TEXT
+        or len(p.path) > MAX_TEXT
         for p in raw
     ):
         return ()

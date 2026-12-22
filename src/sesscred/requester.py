@@ -140,7 +140,7 @@ class Requester:
     #: still tells the terminal.
     raw: tuple = ()
     #: True if a process went away or was replaced while the chain was
-    #: read: an allow is then only an ask.
+    #: read, or not all of it could be read: an allow is then only an ask.
     changed: bool = False
 
     @property
