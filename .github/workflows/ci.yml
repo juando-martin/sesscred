@@ -18,19 +18,24 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # tools/convert-rules.py needs the v0.10.0 tag
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring pass
-          python -m pip install -e '.[docs,dev]'
+          sudo apt-get install -y --no-install-recommends \
+            dbus-daemon gnome-keyring pass \
+            xvfb gir1.2-gtk-3.0 \
+            gcc pkg-config libcairo2-dev libgirepository-2.0-dev
+          python -m pip install -e '.[docs,dev]' 'PyGObject>=3.52'
       - name: Style
         run: |
           python -m black --check src tests tools docs
           python -m pycodestyle src tests tools docs
       - name: Tests (real kernel keyring)
-        run: python -m pytest -v
+        run: python -m pytest -v --no-skips
       - name: Documentation
         run: python tools/docs.py build

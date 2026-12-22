@@ -59,7 +59,12 @@ requires. The test suite:
   a pseudo-terminal;
 * drives the GTK3 editor and sesscred's own dialogs under Xvfb, and
   skips those tests without Xvfb or PyGObject;
-* skips the documentation build when Sphinx is not installed.
+* skips the documentation build when Sphinx is not installed, and the
+  tests of ``tools/convert-rules.py`` without the ``v0.10.0`` tag.
+
+With ``--no-skips`` a skipped test fails. CI uses it, so that a missing
+program cannot hide tests: a test that needs a new one needs it
+installed in ``.github/workflows/ci.yml`` too.
 
 Run it under both the oldest supported Python (3.11) and a current one.
 

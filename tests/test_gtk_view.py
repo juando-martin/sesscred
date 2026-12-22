@@ -115,7 +115,7 @@ def run(code, path):
         server.wait()
 
 
-def test_window(write_config, isolated_env):
+def test_window(write_config, tmpfs):
     run(CODE, write_config("", rules=TEXT))
 
 
