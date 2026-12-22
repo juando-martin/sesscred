@@ -243,7 +243,9 @@ def answered(runtime, parent):
 def remember(runtime, parent, domain, user, prompt):
     """Record that ``parent`` was given a password for (domain, user).
 
-    Only answered prompts are recorded: a refused or cancelled query
+    Every answer is recorded, also to the same prompt: their number is
+    the attempt, which tells an accepted password from sudo giving up
+    (DESIGN §7a.3). Only answered prompts are: a refused or cancelled query
     makes ssh ask again, which must not count as a wrong password.
 
     Args:
@@ -260,12 +262,8 @@ def remember(runtime, parent, domain, user, prompt):
     from .runtime import write_private
 
     records = [list(r) for r in answered(runtime, parent)]
-    record = [domain, user, prompt]
-    if record not in records:
-        records.append(record)
-        write_private(
-            _state_path(runtime, parent), json.dumps(records).encode()
-        )
+    records.append([domain, user, prompt])
+    write_private(_state_path(runtime, parent), json.dumps(records).encode())
 
 
 def is_sudo_password(prompt, earlier):
@@ -339,7 +337,13 @@ def run(prompt, *, config=None, name=None):
                 (d, u) == (kind.domain, kind.user) for d, u, _ in earlier
             )
             asker = Asker(parent.pid, parent.start, True, attempt)
-        engine = Engine(cfg, name=name, start_pid=os.getppid(), asker=asker)
+        engine = Engine(
+            cfg,
+            name=name,
+            start_pid=os.getppid(),
+            asker=asker,
+            record_handouts=asker is not None,
+        )
         log.debug("askpass: %s %s", kind.action, kind.domain or "")
 
         if kind.action in ("confirm", "notify", "text"):

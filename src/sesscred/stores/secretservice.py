@@ -76,14 +76,21 @@ HOST = re.compile(r"[A-Za-z0-9.-]+")
 
 @dataclass(frozen=True)
 class Query:
-    """One search: attributes to match and where the login is."""
+    """One search: attributes to match and where the login is.
+
+    Programs differ in the attribute they use, so when the convention's
+    is missing the others of :data:`USER_ATTRS` are tried: an item with
+    another login must not count as having none, which serves any user.
+    """
 
     #: Convention name, for log messages.
     name: str
     #: Attributes the items must have (exact match).
     attributes: Dict[str, str]
-    #: Attribute holding the login, or None to try :data:`USER_ATTRS`.
+    #: Attribute holding the login, tried first; None if not known.
     user_attr: Optional[str]
+    #: The user named ``user_attr`` in a lookup: try no other.
+    only: bool = False
 
 
 def _sesscred(domain):
@@ -484,7 +491,8 @@ class SecretServiceStore(Reader, Writer):
             attributes = {
                 k: v for k, v in lookup.items() if k != USER_ATTR_KEY
             }
-            return [Query("lookup", attributes, lookup.get(USER_ATTR_KEY))]
+            named = lookup.get(USER_ATTR_KEY)
+            return [Query("lookup", attributes, named, named is not None)]
         queries = []
         for name in self.settings.get("search", tuple(CONVENTIONS)):
             query = CONVENTIONS[name](domain)
@@ -493,11 +501,12 @@ class SecretServiceStore(Reader, Writer):
         return queries
 
     @staticmethod
-    def login(item, user_attr):
-        """The login stored in ``item``, or None if it has none."""
-        if user_attr is not None:
-            return item.attributes.get(user_attr) or None
-        for attr in USER_ATTRS:
+    def login(item, user_attr=None, only=False):
+        """The login stored in ``item``, or None if it has none: the
+        attribute ``user_attr``, else (unless ``only``) the first of
+        :data:`USER_ATTRS` it has."""
+        attrs = () if user_attr is None else (user_attr,)
+        for attr in attrs if only else attrs + USER_ATTRS:
             if item.attributes.get(attr):
                 return item.attributes[attr]
         return None
@@ -515,10 +524,10 @@ class SecretServiceStore(Reader, Writer):
         if user is None:
             return ordered[0] if ordered else None
         for item in ordered:
-            if cls.login(item, query.user_attr) == user:
+            if cls.login(item, query.user_attr, query.only) == user:
                 return item
         for item in ordered:
-            if cls.login(item, query.user_attr) is None:
+            if cls.login(item, query.user_attr, query.only) is None:
                 return item
         return None
 
@@ -555,7 +564,7 @@ class SecretServiceStore(Reader, Writer):
                 item = self.select([bus.item(p) for p in opened], query, user)
             if item is None:
                 continue
-            login = self.login(item, query.user_attr)
+            login = self.login(item, query.user_attr, query.only)
             return Found(
                 user=user if user is not None else (login or ""),
                 password=bus.secret(item.path),
@@ -681,7 +690,10 @@ class SecretServiceStore(Reader, Writer):
                 item.attributes.get(k) == v
                 for k, v in query.attributes.items()
             )
-            if matches and self.login(item, query.user_attr) in (user, None):
+            if matches and self.login(item, query.user_attr, query.only) in (
+                user,
+                None,
+            ):
                 break
         else:
             raise Conflict("the item no longer matches the credential")

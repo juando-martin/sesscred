@@ -423,6 +423,9 @@ Checked at the start of every later query (no background process):
 - **Other callers** (`sesscred get`, the library): a cache hit from a
   different process, with no `--retry` in between, writes it. A script
   that knows the login worked can run `sesscred save DOMAIN` at once.
+- The evidence is judged under the session lock on the entry as it is
+  then, and only the pending save it is about is written: one already
+  written, forgotten or replaced meanwhile is left alone.
 - `sesscred list` shows pending saves; they end with the session. With
   `-v`, every query says which pending saves wait and why.
 
@@ -1264,6 +1267,16 @@ done
 
 `sesscred-askpass` does this automatically (§13.3).
 
+Several programs may hold the same wrong password and retry at once.
+What is wrong is therefore judged under the session lock, on the entry
+cached then: a password cached since the caller got its own is handed
+out (after the rules), not marked refused. The caller's own password is
+known from its last hand-out record (`handed.json`, below; the askpass
+helper keeps one too), or from the refusal git or python-keyring
+signalled; it is then marked refused, and its store item offered for
+update, even if the entry is gone. Without either, it is taken to be the one cached when the
+retry began.
+
 The typing dialog of a retry says why it asks ("The last password was
 refused.", or passphrase for an ssh key), with or without the details,
 and whether or not an entry was cached.
@@ -1305,7 +1318,8 @@ process lives. The file has a short lock of its own, held only to read
 and write it, so a cache hit never waits behind another query's dialog.
 Recording a hand-out, or checking for one, never fails the query: if
 the file or its lock cannot be used, the credential is handed out as
-before.
+before. If a hand-out cannot be recorded, the file is removed: an older
+record would make every retry of that caller give the same password.
 
 ### Remembering refusals
 
@@ -1789,9 +1803,16 @@ save_credential(domain, user=None, *, to=None, config=None,
   `refused.json` stores keyed digests, and `git-erased.json` and
   `keyring-deleted.json` mark explicit refusals by git and
   python-keyring (one file each, so one never takes the other's
-  signal). All are mode 0600 and contain no passwords. Short locks,
+  signal); `git-given.json` holds keyed digests of what git was given
+  in the last ten minutes (§13a). All are mode 0600 and contain no passwords. Short locks,
   held only to read and write them: `handed.lock`, `refused.lock`, and
-  `retry.lock` for the two signal files.
+  `retry.lock` for the signal files and `git-given.json`.
+- `change.lock` is held for each single change of a cache entry, so that
+  "replace (or forget) it if it is still this password" is one step.
+  `forget`, git's `erase` and `delete_password` take it but not the
+  session lock, which a dialog may hold. If it cannot be had in 5
+  seconds, the change is made without it. An entry forgotten or replaced
+  while a dialog or a store was busy is never written back.
 
 ### 12.6 Process inspection
 
@@ -2023,8 +2044,8 @@ KWallet 6).
   login are found too.
 - Choice: unlocked items, then most recently modified; with a
   requested user, the first item whose login (the lookup's
-  `user_attr`, else `username`, `user`, `UserName`, `account`) is that
-  user, else the first item without a login, else none. `Found.ref` is
+  `user_attr` and no other; else the convention's own attribute, then
+  `username`, `user`, `UserName`, `account`) is that user, else the first item without a login, else none. `Found.ref` is
   the item's object path.
 - Locked items are considered only when no unlocked item fits: with
   `unlock = true` the service's `Unlock` prompt runs, waited for up to
@@ -2084,14 +2105,23 @@ stdin is not a terminal even without `-f`.
 - Output: `lines` (first line the password; `login:`/`user:`/
   `username:` gives the user; an entry for another user than the one
   asked is "nothing") or `json` (dotted paths). `Found.ref` is the
-  entry name.
+  entry name. No output at all, or JSON that is `null`, `{}` or `[]`,
+  is "no such entry"; other output without a password is an entry that
+  exists: nothing is found (with a warning), and it is not saved over.
 - Writing (only with `save`; `writable()` is false otherwise, so the
   instance is read-only for `config check`, `save` and `*`): the save
   form asks for the entry name; `save` reads the entry first (same
   password: done; another: `Conflict`), then writes the password, and
-  with `save_input = "password-and-login"` a `login:` line, to the
-  command's standard input. `update(ref)` checks that the entry still
-  exists for that user, then writes.
+  with `save_input` `"password-and-login"` or `"entry"` a `login:`
+  line, to the command's standard input. `update(ref)` checks that the entry still
+  exists for that user. With `save_input = "entry"` it writes back all
+  that `get` printed, byte for byte, with the first line replaced (a
+  `pass` entry keeps its notes and otpauth lines). A command may instead
+  take all it reads for the password, which sesscred cannot tell: so
+  without that setting an entry with lines other than those sesscred
+  itself writes is refused (`Conflict`), before writing anything. Also
+  refused: a `json` entry, since the output is not what `save` reads,
+  and one over 64 KiB, which was not read whole.
 - The type needs a table (`NEEDS_TABLE`): there is no implicit
   `command` instance, and `stores = ["command"]` is an error.
 
@@ -2319,7 +2349,8 @@ directory, the (domain, user, prompt) it gave a password for to that
 parent process, once the password is printed: a refused or cancelled
 query is not recorded, since ssh then asks again without the password
 being wrong. A second request for a recorded pair from the same parent
-is a retry (§9). Files of processes that no longer exist are removed
+is a retry (§9). Every answer is recorded, also to the same prompt:
+their number is the attempt that §7a.3 needs. Files of processes that no longer exist are removed
 on each run.
 
 ## 13a. git credential helper
@@ -2355,7 +2386,10 @@ requester is git (the helper's parent).
   then hands out a password cached since (another program's) instead
   of forgetting it. If another password is cached already when `erase`
   comes, it was cached after the refused one was given: no retry is
-  recorded. A `get` without a user also takes the records without one.
+  recorded. git also sends `erase` for a credential another helper gave:
+  if the password is not cached, it counts only if `git-given.json` says
+  that sesscred gave it in the last ten minutes (`cache = false`, or an
+  entry that expired). A `get` without a user also takes the records without one.
   The signal is recorded even if the cache cannot be read.
 - python-keyring's `delete_password(service, user)` records a retry
   signal of its own (`keyring-deleted.json`, with where the password

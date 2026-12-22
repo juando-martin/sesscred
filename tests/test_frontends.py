@@ -170,6 +170,9 @@ class FakeEngine:
     def put(self, domain, user, password, works=False, known=False):
         FakeEngine.calls.append(("put", domain, user, password, works, known))
 
+    def remember_given(self):
+        pass
+
     def refuse_given(self, domain, user, password):
         FakeEngine.calls.append(("refuse", domain, user, password))
         hit = FakeEngine.cached
@@ -262,6 +265,65 @@ def test_erase_of_the_cached_password_forgets_it_then(fake_engine):
     answer("erase", "host=git.example.com\nusername=alice\npassword=pw\n\n")
     answer("get", "host=git.example.com\nusername=alice\n\n")
     assert fake_engine.calls[-1] == ("get", "git.example.com", "alice", False)
+
+
+@pytest.fixture
+def git_engine(config, monkeypatch):
+    """The real engine of the helper, without dialogs."""
+    from sesscred.engine import Engine
+
+    monkeypatch.setattr(Engine, "ui", None)
+    return gitcred._engine()
+
+
+ALICE = "protocol=https\nhost=git.example.com\nusername=alice\n"
+
+
+def test_erase_of_another_helpers_password_is_ignored(git_engine):
+    # git tells every helper, also those that did not give it.
+    answer("erase", ALICE + "password=theirs\n\n")
+    assert gitcred.take_erased("git.example.com", "alice") is None
+
+
+def test_a_password_cached_after_the_erase_is_kept(git_engine):
+    from sesscred.cache import make_entry
+
+    cache = git_engine.cache
+    cache.put(make_entry("git.example.com", "alice", "old", "vault", "Git",
+                         ref="r"))  # fmt: skip
+    assert "password=old" in answer("get", ALICE + "\n")
+    cache.remove("git.example.com")  # expired, say, before the erase
+    answer("erase", ALICE + "password=old\n\n")
+    cache.put(make_entry("git.example.com", "alice", "good", "prompt"))
+    assert "password=good" in answer("get", ALICE + "\n")
+    assert cache.get("git.example.com", "alice").password == "good"
+
+
+def test_erase_of_a_password_given_but_not_cached_is_a_retry(git_engine):
+    from sesscred.cache import make_entry
+    from sesscred.refusals import origin
+
+    cache = git_engine.cache
+    cache.put(make_entry("git.example.com", "alice", "old", "vault", "Git",
+                         ref="r"))  # fmt: skip
+    answer("get", ALICE + "\n")
+    cache.remove("git.example.com")
+    answer("erase", ALICE + "password=old\n\n")
+    signal = gitcred.take_erased("git.example.com", "alice")
+    assert origin(signal) == ("vault", "Git", "r")
+    assert git_engine._was_refused("git.example.com", "alice", "old")
+
+
+def test_what_was_given_to_git_expires(isolated_env):
+    from sesscred.refusals import any_given, given, remember_given
+
+    where = ("vault", None, None)
+    remember_given("d", "u", "0" * 64, where, now=1000)
+    assert given("d", None, "0" * 64, now=1001) == ("u", where)
+    assert given("d", "other", "0" * 64, now=1001) is None
+    assert given("d", "u", "1" * 64, now=1001) is None
+    assert any_given("d", now=1001) and not any_given("x", now=1001)
+    assert not any_given("d", now=1000 + gitcred.ERASED_FOR)
 
 
 def test_erase_is_signalled_even_if_the_cache_fails(fake_engine):

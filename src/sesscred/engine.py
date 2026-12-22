@@ -21,6 +21,7 @@ another store or to the password dialog. The public entry points are
 the functions of :mod:`sesscred`; this class is internal.
 """
 
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -146,6 +147,8 @@ class Result:
 #: Seconds to wait for the lock of the hand-out records (held only to
 #: read and write a small file).
 HANDED_WAIT = 10
+#: Seconds to wait for the lock around one change of a cache entry.
+CHANGE_WAIT = 5
 
 _UNSET = object()
 #: What :meth:`Engine._offer_save` returns when nothing was written.
@@ -334,6 +337,9 @@ class Engine:
             request from the same caller for the same credential within
             60 seconds means the previous password was wrong (the
             command and the library; DESIGN §9).
+        record_handouts: Only record what is handed out, so that a retry
+            can tell the password its caller had from one cached since
+            (the askpass helper).
 
     An engine is not thread-safe; use one per query or per thread.
     """
@@ -352,6 +358,7 @@ class Engine:
         sources=None,
         asker=None,
         guess_retries=False,
+        record_handouts=False,
     ):
         self.config = config
         self.name = name or config.name
@@ -370,6 +377,7 @@ class Engine:
         self._start_ended = {}
         self._asker = asker
         self.guess_retries = guess_retries
+        self.record_handouts = record_handouts or guess_retries
         self._handout_entry = None
         #: True once this query's confirmation was recorded or answered.
         self._recorded = False
@@ -746,7 +754,7 @@ class Engine:
             result = self._get(domain, user, retry, interactive, refused_from)
             if not self._recorded:  # decided without a dialog
                 self._remember_unasked(domain, user, result)
-            if result.ok and self.guess_retries:
+            if result.ok and self.record_handouts:
                 self._record_handed(result)
             return result
         finally:
@@ -794,60 +802,9 @@ class Engine:
                 )
         self._settle()
         if retry:
-            # The guessed retry is about the user it was given to.
-            whose = user if guessed is None else guessed["user"]
-            old = cache.get(domain, whose)
-        else:
-            old = None
-        if (
-            guessed is not None
-            and old is not None
-            and not self._is_mark(old.password, guessed["mark"])
-        ):
-            # Another query cached a new password meanwhile: that one
-            # was not refused.
-            log.info("the cached password changed since it was given")
-            retry = False
-        elif (
-            guessed is None
-            and refused_from is not None
-            and old is not None
-            and not self._was_refused(old.domain, old.user, old.password)
-        ):
-            # The refused entry was forgotten when it was refused: this
-            # one was cached since.
-            log.info("a password was cached since the refusal")
-            retry = False
-        if retry:
-            if old is not None:
-                ruling = self._decide(policy, old.domain, old.user)
-                if ruling.decision is Decision.DENY:
-                    return self._denied(ruling)
-                if guessed is None:
-                    self._remember_refusal(old.domain, old.user, old.password)
-                cache.remove(old.domain, old.user)
-                user = old.user
-                log.debug("retry: forgot the cached entry")
-            elif refused_from is not None:
-                # Forgotten already: where it came from, for F3.
-                if guessed is not None:
-                    user = guessed["user"]
-                if user is not None:
-                    source, entry, ref = refused_from
-                    old = make_entry(domain, user, "", source, entry, ref=ref)
-            note = None
-            if guessed is not None and not (interactive and policy.input):
-                word = secret_word(domain)
-                note = f"The {word} given last was marked wrong."
-            with self.lock():
-                return self._ask_user(
-                    res,
-                    user,
-                    interactive,
-                    previous=old,
-                    note=note,
-                    retry=True,
-                )
+            return self._get_again(
+                res, user, interactive, guessed, refused_from
+            )
 
         hit = cache.get(domain, user)
         if hit is None:
@@ -866,6 +823,86 @@ class Engine:
             if result is not None:
                 return result
             return self._ask_user(res, user, interactive)
+
+    def _get_again(self, res, user, interactive, guessed, refused_from):
+        """The query of a retry: forget the wrong password and ask, or
+        hand out one that another query cached since it was given.
+
+        What is wrong is judged, and forgotten, under the session lock:
+        another retry of the same password may be asking for it now.
+
+        Args:
+            guessed: The hand-out the user said was wrong, or None.
+            refused_from: As for :meth:`get`.
+        """
+        domain = res.domain
+        # Which password the caller had: the hand-out the user was asked
+        # about, or else the last one recorded for this caller.
+        given = guessed
+        if given is None and refused_from is None:
+            given = self._given(domain, user)
+        whose = user if given is None else given["user"]
+        mark = None if given is None else given["mark"]
+
+        def known_wrong(entry):
+            # None: nothing says which password the caller had.
+            if mark is None and refused_from is None:
+                return None
+            if mark is not None and self._is_mark(entry.password, mark):
+                return True
+            return self._was_refused(entry.domain, entry.user, entry.password)
+
+        seen = self.cache.get(domain, whose)
+        if seen is not None:
+            ruling = self._decide(res.policy, seen.domain, seen.user)
+            if ruling.decision is Decision.DENY:
+                return self._denied(ruling)
+            if known_wrong(seen) is False:
+                log.info("a password was cached since the refused one")
+                result = self._release_cached(seen, res)
+                if result is not None:
+                    return result
+                seen = None  # it needs a dialog: below, under the lock
+        with self.lock():
+            old = self.cache.get(domain, whose)
+            if old is not None:
+                wrong = known_wrong(old)
+                if wrong is None:
+                    wrong = (
+                        seen is not None and seen.password == old.password
+                    ) or self._was_refused(old.domain, old.user, old.password)
+                if not wrong:
+                    log.info("a password was cached since the refused one")
+                    return self._release_cached(old, res, locked=True)
+                ruling = self._decide(res.policy, old.domain, old.user)
+                if ruling.decision is Decision.DENY:
+                    return self._denied(ruling)
+            else:
+                old = seen  # forgotten while waiting: where it came from
+            if old is not None:
+                if guessed is None:  # else remembered already
+                    self._remember_refusal(old.domain, old.user, old.password)
+                self._drop(old)
+                user = old.user
+                log.debug("retry: forgot the cached entry")
+            elif given is not None or refused_from is not None:
+                # Forgotten already: where it came from, for F3.
+                if given is not None:
+                    user = given["user"]
+                    refused_from = (
+                        given["origin"], given["entry"], given["ref"]
+                    )  # fmt: skip
+                    self._remember_refusal(domain, user, mark=mark)
+                if user is not None:
+                    source, entry, ref = refused_from
+                    old = make_entry(domain, user, "", source, entry, ref=ref)
+            note = None
+            if guessed is not None and not (interactive and res.policy.input):
+                word = secret_word(domain)
+                note = f"The {word} given last was marked wrong."
+            return self._ask_user(
+                res, user, interactive, previous=old, note=note, retry=True
+            )
 
     def _release_cached(self, hit, res, locked=False):
         """Release a cached entry after the policy's confirmation.
@@ -909,10 +946,10 @@ class Engine:
         elif pending.get("kind") == "reuse":
             log.debug("pending save: reused by another process")
             if locked:
-                self._commit(hit)
+                self._commit_same(hit)
             else:
                 with self.lock():
-                    self._commit(hit)
+                    self._commit_same(hit)
         self._handout_entry = hit
         return Result(
             Status.OK, Credential(hit.user, hit.password), source="cache"
@@ -1657,6 +1694,35 @@ class Engine:
                 "could not record the credential hand-out: %s",
                 type(e).__name__,
             )
+            # An older record would make each retry of this caller hand
+            # out the same password again: better none.
+            try:
+                self._handed_path().unlink(missing_ok=True)
+            except (SesscredError, OSError):
+                pass
+
+    def _given(self, domain, user):
+        """The last hand-out recorded for this caller (for ``user``, if
+        given), or None if there is none or it cannot be read."""
+        asker = self.asker if self.record_handouts else None
+        if asker is None:
+            return None
+        try:
+            with self._handed_lock():
+                records = self._read_handed(time.time())
+        except (SesscredError, OSError) as e:
+            log.warning(
+                "could not read the recorded hand-outs: %s", type(e).__name__
+            )
+            return None
+        mine = [
+            r
+            for r in records
+            if r["domain"] == domain
+            and (r["pid"], r["start"]) == (asker.pid, asker.start)
+            and (user is None or r["user"] == user)
+        ]
+        return max(mine, key=lambda r: r["at"], default=None)
 
     @staticmethod
     def _handed_path():
@@ -2189,6 +2255,23 @@ class Engine:
         # last attempt (then it gave up).
         return pending.get("attempt", 1) < TRIES
 
+    def _judge(self, entry):
+        """:meth:`_verdict` on the pending save of a cache entry; None
+        also if there is none that sudo or ssh decide."""
+        pending = entry.pending if entry is not None else None
+        if not pending or pending.get("kind") != "exit":
+            return None
+        verdict = self._verdict(pending, time.time())
+        if verdict is None:
+            log.debug(
+                "pending save to %s for %s: waiting (%s)",
+                pending.get("to"), entry.domain,
+                "the process that asked is asking now"
+                if self._same_asker(pending)
+                else f"it is still running, less than {SETTLE}s",
+            )  # fmt: skip
+        return verdict
+
     def _settle(self):
         """Write or discard the pending saves that sudo or ssh decided.
 
@@ -2205,35 +2288,37 @@ class Engine:
         except BackendError as e:
             log.debug("pending saves: %s", e)
             return
-        now = time.time()
         for info in waiting:
             entry = self.cache.get(info.domain, info.user)
-            if entry is None or not entry.pending:
-                continue
-            if entry.pending.get("kind") != "exit":
-                continue
-            verdict = self._verdict(entry.pending, now)
-            if verdict is None:
-                log.debug(
-                    "pending save to %s for %s: waiting (%s)",
-                    entry.pending.get("to"), entry.domain,
-                    "the process that asked is asking now"
-                    if self._same_asker(entry.pending)
-                    else f"it is still running, less than {SETTLE}s",
-                )  # fmt: skip
+            if self._judge(entry) is None:
                 continue
             with self.lock():
+                # Judged again: another query may have settled it, or
+                # cached another password with a pending save of its own.
                 entry = self.cache.get(info.domain, info.user)
-                if entry is None or not entry.pending:
-                    continue  # another query settled it
+                verdict = self._judge(entry)
                 if verdict:
                     log.debug("pending save: the password was accepted")
                     self._commit(entry)
-                else:
+                elif verdict is not None:
                     log.debug("pending save: discarded (attempts used up)")
                     self._restore(entry, entry.source, entry.entry,
                                   entry.ref)  # fmt: skip
         self.close()
+
+    def _commit_same(self, hit):
+        """:meth:`_commit` the pending save of ``hit``, unless it was
+        written, forgotten or replaced since ``hit`` was read. Call
+        under the lock."""
+        current = self.cache.get(hit.domain, hit.user)
+        if (
+            current is None
+            or current.password != hit.password
+            or current.pending != hit.pending
+        ):
+            log.debug("pending save: settled by another query")
+            return
+        self._commit(current)
 
     def _commit(self, entry):
         """Write a pending save (the user approved it in the save form);
@@ -2270,15 +2355,48 @@ class Engine:
             hit, source=source, entry=entry, ref=ref, pending=pending
         )
 
+    @contextlib.contextmanager
+    def _changing(self):
+        """A short lock around each change of a cache entry, so that one
+        that depends on what is there (:meth:`_rewrite`, :meth:`_drop`)
+        is a single step. Held only for that, never during a dialog or a
+        store's work: ``forget`` and ``refuse`` do not wait for those.
+        If it cannot be had, the change is made without it."""
+        lock = None
+        try:
+            lock = FileLock(
+                runtime_dir() / "change.lock", CHANGE_WAIT, "cache change lock"
+            ).acquire()
+        except (SesscredError, OSError) as e:
+            log.debug("changing the cache without its lock: %s", e)
+        try:
+            yield
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _drop(self, entry):
+        """Forget ``entry``, but not another password cached since."""
+        with self._changing():
+            current = self.cache.get(entry.domain, entry.user)
+            if current is not None and current.password == entry.password:
+                self.cache.remove(entry.domain, entry.user)
+
     def _rewrite(self, hit, **changes):
         """Store ``hit`` with ``changes``, keeping its expiry; return the
-        new entry (``hit`` itself if the cache refused)."""
-        ttl = None
-        if hit.expires is not None:
-            ttl = max(1, int(hit.expires - time.time()))
-        new = dataclasses.replace(hit, **changes)
+        new entry. ``hit`` itself, and nothing stored, if it was forgotten
+        or its password replaced meanwhile, or if the cache refused."""
         try:
-            self.cache.put(new, ttl)
+            with self._changing():
+                current = self.cache.get(hit.domain, hit.user)
+                if current is None or current.password != hit.password:
+                    log.debug("the cache entry changed meanwhile: left as is")
+                    return hit
+                ttl = None
+                if current.expires is not None:
+                    ttl = max(1, int(current.expires - time.time()))
+                new = dataclasses.replace(current, **changes)
+                self.cache.put(new, ttl)
         except BackendError as e:
             log.warning("could not update the cache entry: %s", e)
             return hit
@@ -2298,7 +2416,8 @@ class Engine:
             if pending or allowed:
                 new = dataclasses.replace(new, pending=pending,
                                           allowed=tuple(allowed))  # fmt: skip
-            self.cache.put(new, policy.ttl)
+            with self._changing():
+                self.cache.put(new, policy.ttl)
             log.debug("cached%s", f" for {policy.ttl}s" if policy.ttl else "")
         except BackendError as e:
             log.warning("could not cache the credential: %s", e)
@@ -2319,10 +2438,12 @@ class Engine:
         Raises:
             sesscred.errors.UsageError: Invalid or missing domain.
         """
-        if everything:
-            return self.cache.clear()
-        domain = check_domain(domain)
-        return self.cache.remove(domain, check_user(user))
+        if not everything:
+            domain, user = check_domain(domain), check_user(user)
+        with self._changing():
+            if everything:
+                return self.cache.clear()
+            return self.cache.remove(domain, user)
 
     def refuse(self, domain, user, password=None):
         """Remember and forget a cached credential a caller says failed.
@@ -2344,29 +2465,55 @@ class Engine:
         if hit is None or (password is not None and hit.password != password):
             return None
         self._remember_refusal(hit.domain, hit.user, hit.password)
-        # Not a password another query cached since (no lock here).
-        again = self.cache.get(hit.domain, hit.user)
-        if again is not None and again.password == hit.password:
-            self.cache.remove(hit.domain, hit.user)
+        self._drop(hit)
         return hit
+
+    def remember_given(self):
+        """Remember that the last query's credential was given to a
+        program that will say if it fails (git), for
+        :meth:`refuse_given`. A failure is only a warning."""
+        entry = self._handout_entry
+        if entry is None:
+            return
+        try:
+            refusals.remember_given(
+                entry.domain,
+                entry.user,
+                refusals.digest(self.cache, entry.password),
+                (entry.source, entry.entry, entry.ref),
+            )
+        except Exception as e:  # bookkeeping must not fail the query
+            log.warning(
+                "could not record the credential given: %s", type(e).__name__
+            )
 
     def refuse_given(self, domain, user, password):
         """:meth:`refuse` for a caller that says which password failed
         (git's ``erase``).
 
         Returns:
-            ``(entry, kept)``: the entry :meth:`refuse` returns, and
-            whether another password is cached for it instead (left
-            alone: it was cached after the refused one was given).
+            ``(entry, ignore)``: the refused entry, from the cache or, if
+            it is no longer there, as :meth:`remember_given` recorded it;
+            and whether the signal means nothing here: another password
+            is cached (after the refused one was given; it is left
+            alone), or sesscred did not give this one.
         """
         domain = check_domain(domain)
         user = check_user(user) if user is not None else None
         hit = self.cache.get(domain, user)
-        if hit is None:
-            return None, False
-        if hit.password != password:
+        if hit is not None:
+            if hit.password != password:
+                return None, True
+            return self.refuse(domain, hit.user, password), False
+        if not refusals.any_given(domain):
+            return None, True  # no key made just to check
+        mark = refusals.digest(self.cache, password)
+        given = refusals.given(domain, user, mark)
+        if given is None:
             return None, True
-        return self.refuse(domain, hit.user, password), False
+        whose, (source, entry, ref) = given
+        self._remember_refusal(domain, whose, mark=mark)
+        return make_entry(domain, whose, "", source, entry, ref=ref), False
 
     def entries(self):
         """Return the cached entries (no passwords), sorted."""

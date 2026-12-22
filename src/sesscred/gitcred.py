@@ -22,16 +22,17 @@ its standard input as ``key=value`` lines (``protocol``, ``host``,
     every helper, also for credentials another helper gave (GitHub
     CLI's token, say): those are ignored, never cached or offered.
 ``erase``
-    The server refused the credential. The next ``get`` for the same
-    domain and user (if ``get`` has none, the user last erased; a record
-    without one matches any), within ten minutes, is a retry: sesscred
-    remembers the password as refused, forgets the cached entry, asks
-    for the password, and offers to update the stored item it came
-    from. If ``erase`` gives the cached password, that is done at once,
-    and a password another program caches before the retry is handed
-    out instead; if another password is cached already, nothing is
-    done. Until logout, a store still returning
-    the refused password is skipped.
+    The server refused the credential. git tells every helper, also for
+    a credential another helper gave: only one that sesscred gave git in
+    the last ten minutes counts (or one ``erase`` does not say). It is
+    remembered as refused and forgotten at once, and the next ``get`` for
+    the same domain and user (if ``get`` has none, the user last erased;
+    a record without one matches any), within ten minutes, is a retry:
+    sesscred asks for the password and offers to update the stored item
+    the refused one came from. A password another program caches before
+    the retry is handed out instead; if another password is cached
+    already, nothing is done. Until logout, a store still returning the
+    refused password is skipped.
 
 The requester sesscred shows is git itself (the helper's parent). Only
 requests with a ``host`` are handled (not ``protocol=cert``).
@@ -99,25 +100,25 @@ def mark_erased(domain, user, now=None, origin=None):
 
 
 def _refuse(domain, user, password):
-    """Forget the cached credential git says failed, if it is the one
-    cached, remembering it as refused: then the signal carries where it
-    came from, and a password cached later is not taken for it.
+    """Forget the credential git says failed, if sesscred gave it,
+    remembering it as refused: then the signal carries where it came
+    from, and a password cached later is not taken for it.
 
     Returns:
-        ``(user, origin)`` for :func:`mark_erased`, or None when another
-        password is cached: it came after the refused one, so the next
-        ``get`` is no retry.
+        ``(user, origin)`` for :func:`mark_erased`, or None when the next
+        ``get`` is no retry: another password is cached (it came after
+        the refused one), or sesscred did not give this one.
     """
     if password is None:
         return user or "", None
     try:
-        removed, kept = _engine().refuse_given(domain, user, password)
+        removed, ignore = _engine().refuse_given(domain, user, password)
     except Exception as e:  # the signal must be recorded all the same
         log.debug("git: could not forget the refused credential: %s",
                   type(e).__name__)  # fmt: skip
         return user or "", None
-    if kept:
-        log.debug("git: another password is cached since; kept")
+    if ignore:
+        log.debug("git: not the credential sesscred has or gave; ignored")
         return None
     if removed is None:
         return user or "", None
@@ -164,7 +165,7 @@ def run(action, text, out):
         marked = _refuse(domain, user, request.get("password"))
         if marked is not None:
             mark_erased(domain, marked[0], origin=marked[1])
-        log.debug("git: credential refused; the next get is a retry")
+            log.debug("git: credential refused; the next get is a retry")
         return 0
     if action == "store":
         password = request.get("password")
@@ -178,7 +179,8 @@ def run(action, text, out):
     if signal is not None:
         log.debug("git: the previous credential was refused: retry")
         user = signal_user(signal, user)
-    result = _engine().get(
+    engine = _engine()
+    result = engine.get(
         domain, user, retry=signal is not None, refused_from=origin(signal)
     )
     if not result.ok:
@@ -188,6 +190,7 @@ def run(action, text, out):
     if any(c in s for s in (cred_user, password) for c in "\n\0"):
         log.error("git: the credential contains a newline; not given")
         return 0
+    engine.remember_given()
     out.write(f"username={cred_user}\npassword={password}\n")
     out.flush()
     return 0

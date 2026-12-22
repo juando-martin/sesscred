@@ -657,7 +657,7 @@ def test_a_signalled_retry_keeps_a_password_cached_since(handouts):
 
 def test_refuse_given_leaves_another_password(handouts):
     e, _ = make(answers=[Answer("alice", "pw")])
-    assert e.refuse_given("host", None, "pw") == (None, False)
+    assert e.refuse_given("host", None, "pw") == (None, True)  # not ours
     assert e.get("host").ok
     assert e.refuse_given("host", None, "old") == (None, True)
     assert e.cache.get("host", "alice").password == "pw"
@@ -1280,3 +1280,111 @@ def test_dialogs_show_the_terminal_of_the_whole_chain(tmp_path):
     empty = R(Facts(None, None, (), "unknown"))
     assert not any(line.startswith("Terminal") for line in
                    empty.describe())  # fmt: skip
+
+
+# Two queries at once --------------------------------------------------------
+
+
+def before_lock(engine, action):
+    """Run ``action`` once, when ``engine`` is about to take the session
+    lock: what another process does while this one waits for it."""
+    real, todo = engine.lock, [action]
+
+    def lock():
+        if todo:
+            todo.pop()()
+        return real()
+
+    engine.lock = lock
+
+
+def cached(password="old", user="alice"):
+    cache = MemoryCache()
+    cache.put(make_entry("host", user, password, "prompt"))
+    return cache
+
+
+def test_two_retries_at_once_ask_once(handouts):
+    cache = cached()
+    a, _ = make(cache=cache, answers=[Answer("alice", "new")])
+    b, p = make(cache=cache, answers=[Answer("alice", "again")])
+    before_lock(b, lambda: a.get("host", "alice", retry=True))
+    result = b.get("host", "alice", retry=True)
+    assert result.credential.password == "new" and p.asked == []
+    assert not b._was_refused("host", "alice", "new")
+    assert b._was_refused("host", "alice", "old")
+
+
+@pytest.mark.parametrize("user", ["alice", None])
+def test_a_retry_just_after_another_keeps_the_new_password(handouts, user):
+    cache = cached()
+    a, _ = make(cache=cache, answers=[Answer("alice", "new")],
+                asker=Asker(1, 1), guess_retries=True)  # fmt: skip
+    b, p = make(cache=cache, answers=[Answer("alice", "newer")],
+                asker=Asker(2, 2), guess_retries=True)  # fmt: skip
+    assert a.get("host", user).ok and b.get("host", user).ok
+    assert a.get("host", user, retry=True).credential.password == "new"
+    # Another user's, cached last, is not the one b had.
+    cache.put(make_entry("host", "bob", "b", "git"))
+    result = b.get("host", user, retry=True)
+    assert result.credential.password == "new" and p.asked == []
+    assert cache.get("host", "bob").password == "b"
+    # That one was wrong too: now it asks.
+    result = b.get("host", user, retry=True)
+    assert result.credential.password == "newer" and len(p.asked) == 1
+
+
+def test_a_hand_out_not_recorded_leaves_no_older_record(handouts, monkeypatch):
+    # Else each retry would hand out the same password again.
+    cache = cached()
+    e, p = make(cache=cache, answers=[Answer("alice", "newer")],
+                asker=Asker(1, 1), guess_retries=True)  # fmt: skip
+    assert e.get("host").ok
+    cache.put(make_entry("host", "alice", "new", "git"))
+
+    def full(self, records):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Engine, "_write_handed", full)
+    assert e.get("host", retry=True).credential.password == "new"
+    assert e.get("host", retry=True).credential.password == "newer"
+
+
+def test_a_retry_whose_entry_went_away_still_knows_it(handouts):
+    cache = cached()
+    e, p = make(cache=cache, answers=[Answer("alice", "new")])
+    before_lock(e, lambda: cache.remove("host", "alice"))
+    assert e.get("host", retry=True).credential.password == "new"
+    assert e._was_refused("host", "alice", "old")
+
+
+def test_a_password_cached_since_is_still_confirmed(handouts):
+    cache = cached()
+    e, p = make(cache=cache, rules=ASK, confirms=[False])
+    before_lock(
+        e, lambda: cache.put(make_entry("host", "alice", "new", "git"))
+    )
+    result = e.get("host", "alice", retry=True)
+    assert result.status is Status.DENIED
+    assert [kind for kind, _ in p.asked] == ["confirm"]
+    assert cache.get("host", "alice").password == "new"
+
+
+def test_only_the_password_judged_is_dropped(handouts):
+    cache = cached("new")
+    e, _ = make(cache=cache)
+    e._drop(make_entry("host", "alice", "old", "prompt"))
+    assert cache.get("host", "alice").password == "new"
+    e._drop(make_entry("host", "alice", "new", "prompt"))
+    assert cache.get("host", "alice") is None
+
+
+def test_the_cache_changes_without_its_lock(handouts, monkeypatch):
+    # Held by a stopped process, say: forgetting must still work.
+    import sesscred.engine as engine_module
+    from sesscred.runtime import FileLock, runtime_dir
+
+    monkeypatch.setattr(engine_module, "CHANGE_WAIT", 0)
+    e, _ = make(cache=cached())
+    with FileLock(runtime_dir() / "change.lock", 1):
+        assert e.forget("host") == 1

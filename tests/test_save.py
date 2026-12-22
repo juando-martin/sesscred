@@ -380,6 +380,19 @@ def test_guessed_retry_updates_store_item_without_cache():
     assert questions[1].accept == "Update"
 
 
+def test_a_retry_without_cache_still_knows_what_was_wrong():
+    # The entry expired, or cache = false: the hand-out record says it.
+    Vault.items["r"] = ("host", "alice", "old", {"label": "NAS"})
+    text = SAVE + "cache = false\n"
+    e, p = make(text, guess_retries=True, answers=[Answer("alice", "new")],
+                confirms=[False])  # fmt: skip
+    assert e.get("host").credential.password == "old"
+    assert e.get("host", retry=True).credential.password == "new"
+    question = [req for kind, req in p.asked if kind == "confirm"][0]
+    assert question.accept == "Update" and "NAS" in question.message
+    assert e._was_refused("host", "alice", "old")
+
+
 def test_refused_then_retried_still_offers_the_update():
     # python-keyring: delete_password forgets the entry before the retry.
     e, p = stored_engine(confirms=[True])
@@ -619,3 +632,72 @@ def test_a_store_that_recovers_is_offered(monkeypatch):
                 forms=[{"label": "mine", "when": "now"}])  # fmt: skip
     assert e.get("host").ok
     assert [s[:3] for s in Vault.saves] == [("host", "alice", "pw")]
+
+
+# Another query meanwhile ----------------------------------------------------
+
+
+def before_lock(engine, action):
+    """Run ``action`` once, when ``engine`` is about to take the session
+    lock: what another process does while this one waits for it."""
+    real, todo = engine.lock, [action]
+
+    def lock():
+        if todo:
+            todo.pop()()
+        return real()
+
+    engine.lock = lock
+
+
+def cache_new(cache, password="new", **pending):
+    from dataclasses import replace
+
+    from sesscred.cache import make_entry
+
+    entry = make_entry("host", "alice", password, "prompt")
+    cache.put(replace(entry, pending=pending or None))
+
+
+def test_two_reuses_at_once_save_once():
+    cache = pending_engine(Asker(ME.pid, ME.start))
+    a, _ = make(cache=cache, asker=OTHER)
+    b, _ = make(cache=cache, asker=Asker(ME.pid + 2, 1))
+    before_lock(a, lambda: b.get("host"))
+    assert a.get("host").credential.password == "pw"
+    assert len(Vault.saves) == 1 and cache.get("host").source == "vault"
+
+
+def test_a_password_replaced_meanwhile_is_not_saved_nor_put_back():
+    cache = pending_engine(Asker(ME.pid, ME.start))
+    e, _ = make(cache=cache, asker=OTHER)
+    before_lock(e, lambda: cache_new(cache))
+    e.get("host")
+    assert Vault.saves == [] and cache.get("host").password == "new"
+
+
+def test_forgotten_while_its_save_form_is_open_stays_forgotten():
+    cache = MemoryCache()
+    cache_new(cache, "pw")
+    e, p = make(cache=cache)
+
+    def ask_form(req, fields):
+        e.forget("host")
+        return {f.key: f.default for f in fields}
+
+    p.ask_form = ask_form
+    assert e.save("host").ok
+    assert len(Vault.saves) == 1 and cache.get("host") is None
+
+
+def test_the_verdict_is_on_the_pending_save_written():
+    # sudo ended: its password was accepted. While this query waits for
+    # the lock, a new one is typed for another sudo, still running.
+    cache = pending_engine(Asker(ME.pid, ME.start + 1, retries=True))
+    e, _ = make(cache=cache, asker=OTHER)
+    pending = dict(cache.get("host").pending, start=ME.start)
+    before_lock(e, lambda: cache_new(cache, "unproven", **pending))
+    e.get("other")
+    assert Vault.saves == []
+    hit = cache.get("host")
+    assert hit.password == "unproven" and hit.pending == pending

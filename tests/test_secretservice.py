@@ -244,6 +244,28 @@ def test_user_choice():
     assert find("d").password == "b"
 
 
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {"server": "nas", "username": "bob"},
+        {"service": "nas", "account": "bob"},
+        {"server": "nas", "UserName": "bob"},
+    ],
+)
+def test_a_login_in_another_attribute_is_seen(attributes):
+    # Not an item without a login, which would serve any user.
+    add(1, "bob's", "bob-pw", **attributes)
+    assert find("nas", "alice") is None
+    assert find("nas", "bob").password == "bob-pw"
+    assert find("nas").user == "bob"
+
+
+def test_the_conventions_own_attribute_comes_first():
+    add(1, "NAS", "pw", server="nas", user="alice", account="bob")
+    assert find("nas", "bob") is None
+    assert find("nas").user == "alice"
+
+
 def test_lookup_with_user_attr():
     add(1, "NAS", "kp-pw", Title="NAS", UserName="admin")
     add(2, "Other", "other", Title="Other", UserName="admin")

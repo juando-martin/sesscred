@@ -484,6 +484,7 @@ the like. Each tool is a ``[store.NAME]`` table of its own::
    type = "command"
    get  = ["pass", "show", "{lookup}"]
    save = ["pass", "insert", "-m", "-f", "{lookup}"]
+   save_input = "entry"          # it stores all it reads
    not_found = { exit = [1], message = "is not in the password store" }
 
    [[credential]]
@@ -533,7 +534,22 @@ overwritten. sesscred checks that by reading the entry first, so
 ``save`` requires the ``message`` form of ``not_found``: a save never
 relies on an exit code that might mean "locked". Tools do not protect
 the entry themselves: ``pass insert`` overwrites without asking when its
-input is not a terminal, with or without ``-f``.
+input is not a terminal, with or without ``-f``. An entry that exists
+but in which sesscred finds no password (an empty first line, a wrong
+``json_password``) is not overwritten either.
+
+``save_input`` says what the command reads: the password
+(``"password"``, the default), or also a ``login:`` line
+(``"password-and-login"``), or ``"entry"``. The last one matters when you
+correct a wrong password (*Update*) in an entry with other lines, such
+as notes, a URL or an ``otpauth`` line: ``save`` then gets the whole
+entry as ``get`` printed it, with only the first line changed, and
+nothing is lost. Set it only if the command stores all it reads, as
+``pass insert -m`` does: one that takes all of it for the password would
+save your notes as part of the password. Without it, such an entry is
+not updated, and a warning says so. A new entry gets the password and
+the ``login:`` line. A ``json`` entry is never updated: change it with
+the password manager.
 
 Allow for this session
 ----------------------

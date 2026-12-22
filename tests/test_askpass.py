@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Juan D. Martin
+import io
+import sys
+
 import pytest
 
 from fakeproc import add
@@ -112,8 +115,78 @@ def test_retry_state(tmp_path):
     remember(rt, parent, "d", "u", "p:")
     remember(rt, parent, "d", "u", "p:")
     remember(rt, parent, "d", "other", "q:")
-    assert answered(rt, parent) == [("d", "u", "p:"), ("d", "other", "q:")]
+    # Every answer counts, also to the same prompt: it is the attempt.
+    assert answered(rt, parent) == [
+        ("d", "u", "p:"), ("d", "u", "p:"), ("d", "other", "q:")
+    ]  # fmt: skip
     cleanup(rt, lambda pid, start: True)
     assert list(rt.glob("askpass-*.json"))
     cleanup(rt, lambda pid, start: False)
     assert not list(rt.glob("askpass-*.json"))
+
+
+def test_the_helper_counts_sudos_attempts(tmp_path, monkeypatch, write_config):
+    """A third wrong password is the third attempt: sudo ending after it
+    gave up, so a pending save must not be written (DESIGN §7a.3)."""
+    from sesscred import engine, process
+
+    parent = proc(tmp_path, ["sudo", "-A", "ls"], comm="sudo")
+    monkeypatch.setattr(process, "process_chain", lambda pid: [parent])
+    monkeypatch.setattr(process, "is_alive", lambda pid, start: True)
+    seen = []
+
+    def get(self, domain, user, retry=False):
+        seen.append((self.asker.attempt, retry))
+        return engine.Result(
+            engine.Status.OK, engine.Credential(user, "wrong")
+        )
+
+    monkeypatch.setattr(engine.Engine, "get", get)
+    config = write_config("")
+    for _ in range(3):
+        monkeypatch.setattr(sys, "stdout", io.StringIO())
+        assert askpass.run("[sudo] password for root: ", config=config) == 0
+    assert seen == [(1, False), (2, True), (3, True)]
+
+
+def test_two_sudos_with_the_same_wrong_password(
+    tmp_path, monkeypatch, write_config
+):
+    """The second to ask again gets the password typed for the first."""
+    from sesscred import engine, process
+    from sesscred.cache import make_entry
+    from sesscred.cache.memory import MemoryCache
+
+    parents = {}
+    for pid in (60, 61):
+        add(tmp_path, pid, 1, ["sudo", "-A", "ls"], comm="sudo")
+        parents[pid] = read_process(pid, proc=str(tmp_path))
+    monkeypatch.setattr(process, "is_alive", lambda pid, start: True)
+    monkeypatch.setattr(engine, "is_alive", lambda pid, start: True)
+    cache = MemoryCache()
+    monkeypatch.setattr(engine, "open_cache", lambda backend, name: cache)
+    typed = []
+
+    def ask_user(self, res, user, interactive, previous=None, **kw):
+        typed.append(previous.password)
+        cache.put(make_entry(res.domain, user, "new", "prompt"))
+        self._handout_entry = cache.get(res.domain, user)
+        return engine.Result(engine.Status.OK, engine.Credential(user, "new"))
+
+    monkeypatch.setattr(engine.Engine, "_ask_user", ask_user)
+    prompt = "[sudo] password for root: "
+    cache.put(make_entry(f"{askpass.short_hostname()}[sudo]", "root", "old",
+                         "prompt"))  # fmt: skip
+    config = write_config("")
+
+    def ask(pid):
+        monkeypatch.setattr(process, "process_chain", lambda _: [parents[pid]])
+        out = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", out)
+        assert askpass.run(prompt, config=config) == 0
+        return out.getvalue()
+
+    assert [ask(60), ask(61)] == ["old\n", "old\n"]
+    assert [ask(60), ask(61)] == ["new\n", "new\n"]
+    assert typed == ["old"]
+    assert ask(61) == "new\n" and typed == ["old", "new"]  # that is wrong too

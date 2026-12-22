@@ -11,6 +11,7 @@ tool::
     type = "command"
     get  = ["pass", "show", "{lookup}"]
     save = ["pass", "insert", "-m", "-f", "{lookup}"]
+    save_input = "entry"
 
     [[credential]]
     domain = "myhost[sudo]"
@@ -41,8 +42,12 @@ Rules:
   ``json_password`` and ``json_user``.
 - Saving writes the password (and, with ``save_input =
   "password-and-login"``, a ``login:`` line) to the ``save`` command's
-  standard input. An existing entry with another password is never
-  overwritten, except to correct the entry a wrong password came from.
+  standard input. An existing entry with another password, or whose
+  password was not understood, is never overwritten, except to correct
+  the entry a wrong password came from. If that entry has other lines,
+  it is corrected only with ``save_input = "entry"``, which says that
+  ``save`` stores all it reads: then it is written back whole, with its
+  first line replaced. A ``json`` entry is not corrected.
 
 The tool may show its own dialogs (a GPG pinentry, a vault unlock) and
 must finish within ``timeout``.
@@ -52,6 +57,8 @@ import json
 import logging
 import re
 import subprocess
+from dataclasses import dataclass, field
+from typing import Optional
 
 from .. import schema as S
 from ..errors import StoreUnavailable
@@ -201,6 +208,18 @@ def _dig(data, path):
     return data
 
 
+@dataclass(frozen=True)
+class _Entry:
+    """What ``get`` printed for an entry that exists."""
+
+    #: Its password, or None if none was found in the output.
+    password: Optional[str] = field(repr=False)
+    #: Its login, or None.
+    login: Optional[str]
+    #: The whole output.
+    output: bytes = field(repr=False)
+
+
 class CommandStore(Reader, Writer):
     """Credentials from a password manager's command-line tool.
 
@@ -241,10 +260,12 @@ class CommandStore(Reader, Writer):
             _path, "username", 'Path of the user in "json" output.'
         ),
         "save_input": Setting(
-            S.choice("password", "password-and-login"),
+            S.choice("password", "password-and-login", "entry"),
             "password",
-            'What "save" reads: the password line, or it and a'
-            ' "login: USER" line.',
+            'What "save" reads: "password", that line; "password-and-login",'
+            ' it and a "login: USER" line; "entry", the same for a new entry,'
+            " and to correct one the whole entry with its first line changed"
+            " (the command must store all it reads).",
         ),
         "not_found": Setting(
             _not_found,
@@ -322,14 +343,16 @@ class CommandStore(Reader, Writer):
             raise StoreUnavailable(
                 f"{display(argv[0], 60)}: {e.strerror or e}"
             ) from None
-        return (proc.returncode, proc.stdout[:MAX_OUTPUT],
+        # One byte more shows that there was more (see update()).
+        return (proc.returncode, proc.stdout[:MAX_OUTPUT + 1],
                 proc.stderr[:MAX_OUTPUT])  # fmt: skip
 
     def _values(self, domain, user, entry):
         return {"domain": domain, "user": user, "lookup": entry or domain}
 
     def _get(self, domain, user, entry):
-        """Run ``get``; return (password, login) or None if not found."""
+        """Run ``get``; return the :class:`_Entry`, or None if there is
+        none (also if nothing at all was printed: nothing to lose)."""
         argv = expand(self.settings["get"], self._values(domain, user, entry))
         status, out, err = self._run(argv)
         if status != 0 and self._missing(status, err):
@@ -346,24 +369,27 @@ class CommandStore(Reader, Writer):
                 raise StoreUnavailable(
                     f"{display(argv[0], 60)} did not print JSON"
                 ) from None
+            if not data:  # null, {} or []: some tools' "nothing found"
+                return None
             password = _dig(
                 data, self.settings.get("json_password", "password")
             )
             login = _dig(data, self.settings.get("json_user", "username"))
-            if not isinstance(password, str) or not password:
-                return None
-            return password, login if isinstance(login, str) else None
-        lines = text.split("\n")
-        password = lines[0].rstrip("\r")
-        if not password:
+            return _Entry(
+                password if isinstance(password, str) and password else None,
+                login if isinstance(login, str) else None,
+                out,
+            )
+        if not text.strip("\r\n"):  # a password may be spaces
             return None
+        lines = text.split("\n")
         login = None
         for line in lines[1:]:
             m = _LOGIN.match(line.rstrip("\r"))
             if m:
                 login = m.group(2).strip()
                 break
-        return password, login
+        return _Entry(lines[0].rstrip("\r") or None, login, out)
 
     def _missing(self, status, err):
         """True if a failed ``get`` means "no such entry"."""
@@ -381,7 +407,12 @@ class CommandStore(Reader, Writer):
         found = self._get(domain, user, lookup)
         if found is None:
             return None
-        password, login = found
+        if found.password is None:
+            log.warning("%s: the entry %r exists, but no password was found"
+                        " in it", self.name,
+                        display(lookup or domain, 80))  # fmt: skip
+            return None
+        password, login = found.password, found.login
         if user is not None and login and login != user:
             log.debug("%s: the entry is for another user", self.name)
             return None
@@ -402,20 +433,29 @@ class CommandStore(Reader, Writer):
             Field("user", "User name", user, kind=INFO),
         ]
 
-    def _store(self, domain, user, password, entry):
+    def _store(self, domain, user, password, entry, others=None):
+        """Run ``save`` with the password line and ``others``, the bytes
+        after it (default: those of a new entry)."""
         argv = expand(self.settings["save"], self._values(domain, user, entry))
-        data = password + "\n"
-        if self.settings.get("save_input") == "password-and-login" and user:
-            data += f"login: {user}\n"
-        status, _, _ = self._run(argv, data.encode("utf-8"))
+        if others is None:
+            others = self._new_lines(user)
+        data = password.encode("utf-8") + b"\n" + others
+        status, _, _ = self._run(argv, data)
         if status != 0:
             raise StoreUnavailable(
                 f"{display(argv[0], 60)} failed (exit {status})"
             )
         return Saved(entry, display(entry, 80))
 
+    def _new_lines(self, user):
+        """What sesscred writes after the password of a new entry."""
+        if self.settings.get("save_input", "password") == "password":
+            return b""
+        return f"login: {user}\n".encode("utf-8") if user else b""
+
     def save(self, domain, user, password, lookup, values):
-        """Store a new entry; never overwrite one with another password."""
+        """Store a new entry; never overwrite one with another password,
+        or whose password was not found."""
         if not self.settings.get("save"):
             raise StoreUnavailable(f"{self.name} has no save command")
         entry = values.get("entry") or lookup or domain
@@ -423,7 +463,12 @@ class CommandStore(Reader, Writer):
             raise StoreUnavailable("an entry name must not start with '-'")
         current = self._get(domain, user, entry)
         if current is not None:
-            if current[0] == password:
+            if current.password is None:
+                raise Conflict(
+                    f"{display(entry, 80)!r} already exists, but no password "
+                    "was found in it; not saved"
+                )
+            if current.password == password:
                 return Saved(entry, display(entry, 80))
             raise Conflict(
                 f"{display(entry, 80)!r} already holds another password; "
@@ -432,13 +477,34 @@ class CommandStore(Reader, Writer):
         return self._store(domain, user, password, entry)
 
     def update(self, ref, domain, user, password, lookup):
-        """Replace the password of the entry a wrong one came from."""
+        """Replace the password of the entry a wrong one came from. Its
+        other lines are kept, or it is refused: only the user knows
+        whether ``save`` stores all it reads or takes it all for the
+        password (``save_input``)."""
         if not self.settings.get("save"):
             raise StoreUnavailable(f"{self.name} has no save command")
         current = self._get(domain, user, ref)
         if current is None:
             raise Conflict("the entry no longer exists")
-        login = current[1]
-        if login and user and login != user:
+        if current.password is None:
+            raise Conflict("no password was found in the entry")
+        if current.login and user and current.login != user:
             raise Conflict("the entry no longer matches the credential")
+        if self.settings.get("format") == "json":
+            raise Conflict(
+                "sesscred cannot change only the password of a JSON entry; "
+                "change it with the password manager"
+            )
+        if len(current.output) > MAX_OUTPUT:
+            raise Conflict("the entry is too long to be written back")
+        others = current.output.partition(b"\n")[2]
+        if self.settings.get("save_input") == "entry":
+            return self._store(domain, user, password, ref, others)
+        if others.strip() not in (b"", self._new_lines(user).strip()):
+            raise Conflict(
+                "the entry has other lines, which would be lost; if the "
+                "save command stores all it reads (as pass insert -m does), "
+                'set save_input = "entry" in '
+                f"[store.{display(self.name, 60)}]"
+            )
         return self._store(domain, user, password, ref)

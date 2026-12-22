@@ -22,6 +22,9 @@ REFUSED = "refused.json"
 #: The file of each integration's retry signals (git's ``erase``,
 #: python-keyring's ``delete_password``).
 SIGNALS = {"git": "git-erased.json", "keyring": "keyring-deleted.json"}
+#: File of the digests of passwords given to git. Its ``erase`` goes to
+#: every helper, also for a password another one gave.
+GIVEN = "git-given.json"
 #: Most refused passwords remembered; the oldest are dropped.
 MAX_REFUSED = 64
 #: Seconds a retry signal marks the next request as a retry.
@@ -105,6 +108,67 @@ def forget(domain, user, mark, now=None):
         ]
         if len(keep) != len(records):
             write_private(_path(), json.dumps(keep).encode())
+
+
+def _read_given(now):
+    """The records in force: ``[domain, user, digest, time, source,
+    entry, ref]``."""
+    try:
+        raw = read_private(runtime_dir() / GIVEN)
+        records = json.loads(raw) if raw else []
+    except (ValueError, OSError):
+        return []
+    if not isinstance(records, list):
+        return []
+    return [
+        r
+        for r in records
+        if isinstance(r, list)
+        and len(r) == 7
+        and all(isinstance(v, str) for v in (*r[:3], r[4]))
+        and isinstance(r[3], (int, float))
+        and all(v is None or isinstance(v, str) for v in r[5:])
+        and 0 <= now - r[3] < RETRY_FOR
+    ]
+
+
+def remember_given(domain, user, mark, origin, now=None):
+    """Remember, for :data:`RETRY_FOR` seconds, that the password of
+    ``mark`` was given to git.
+
+    Args:
+        origin: Its ``(source, entry, ref)``.
+    """
+    now = time.time() if now is None else now
+    with FileLock(runtime_dir() / "retry.lock", 10, "retry lock"):
+        records = [
+            r for r in _read_given(now) if r[:3] != [domain, user, mark]
+        ]
+        records.append([domain, user, mark, now, *origin])
+        write_private(
+            runtime_dir() / GIVEN, json.dumps(records[-MAX_REFUSED:]).encode()
+        )
+
+
+def any_given(domain, now=None):
+    """Whether any password was given to git for ``domain`` lately (no
+    key is needed to know)."""
+    now = time.time() if now is None else now
+    return any(r[0] == domain for r in _read_given(now))
+
+
+def given(domain, user, mark, now=None):
+    """The ``(user, origin)`` of the password of ``mark`` if it was given
+    to git lately for ``domain`` (and ``user``, unless None), else None."""
+    now = time.time() if now is None else now
+    for r in reversed(_read_given(now)):
+        if (
+            r[0] == domain
+            and (user is None or r[1] == user)
+            and hmac.compare_digest(r[2], mark)
+        ):
+            return r[1], tuple(r[4:])
+    return None
 
 
 def _retry_path(kind):

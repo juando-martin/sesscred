@@ -1,5 +1,33 @@
 # Changes
 
+## Unreleased
+
+Fixes for wrong or lost passwords:
+
+- A third wrong password typed for `sudo` or `ssh` and marked to be
+  saved "when it works" is no longer saved in the store.
+- When two programs retry the same wrong password at once, the second
+  gets the password typed for the first. Before, sesscred could ask
+  again, or mark the new, good password as refused and forget it.
+- A cached password that is replaced or forgotten while another program
+  waits, or while a save form is open, no longer comes back, and a
+  save waiting for evidence is written only once, and only for the
+  password that was proved.
+- Command stores: **Update** no longer erases the other lines of the
+  entry (notes, URL, `otpauth`). With the new `save_input = "entry"` the
+  `save` command gets the whole entry with its first line changed. **If
+  you use `pass`, add that line** to its `[store.NAME]` table; set it
+  only for a command that stores all it reads. Without it, an entry with
+  other lines is not updated, and a warning says so. With `format =
+  "json"` the update is always refused, since the rest would be lost.
+- Command stores: an entry that exists but in which no password is found
+  is no longer overwritten by a save.
+- Secret Service: an item with another user's name in an attribute the
+  search did not expect (`server` with `username`, say) is no longer
+  handed out as yours.
+- git: a refused password that another credential helper gave no longer
+  makes sesscred forget its own and ask.
+
 ## 0.12.1
 
 - Editor: deleting a rule or a program no longer raises an `IndexError`

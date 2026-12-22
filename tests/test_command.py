@@ -16,7 +16,7 @@ from sesscred.engine import Asker, Engine
 from sesscred.errors import ConfigError, StoreUnavailable
 from sesscred.prompt import Answer, Prompter
 from sesscred.stores import Conflict, StoreContext, capabilities
-from sesscred.stores.command import CommandStore, expand
+from sesscred.stores.command import MAX_OUTPUT, CommandStore, expand
 
 # A fake "pass": entries in STORE (a JSON file), every argv in LOG.
 FAKE_PASS = r"""
@@ -254,7 +254,7 @@ def test_save_never_overwrites_another_password(fake_pass):
 
 
 def test_update(fake_pass):
-    fake_pass.put("web/nas", "old\nlogin: alice\n")
+    fake_pass.put("web/nas", "old\n")
     src = store(fake_pass)
     src.update("web/nas", "nas", "alice", "fixed", None)
     assert fake_pass.entries()["web/nas"] == "fixed\n"
@@ -263,6 +263,124 @@ def test_update(fake_pass):
     fake_pass.put("web/nas", "pw\nlogin: bob\n")
     with pytest.raises(Conflict, match="no longer matches"):
         src.update("web/nas", "nas", "alice", "x", None)
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("old\nlogin: alice\nurl: https://nas\notpauth://totp/x?secret=A\n",
+         "fixed\nlogin: alice\nurl: https://nas\notpauth://totp/x?secret=A\n"),
+        ("old\nlogin: alice\n\nno final newline",
+         "fixed\nlogin: alice\n\nno final newline"),
+        ("old\nurl: https://nas\n", "fixed\nurl: https://nas\n"),
+        ("old", "fixed\n"),
+    ],
+)  # fmt: skip
+def test_update_keeps_the_other_lines(fake_pass, old, new):
+    fake_pass.put("web/nas", old)
+    src = store(fake_pass, save_input="entry")
+    src.update("web/nas", "nas", "alice", "fixed", None)
+    assert fake_pass.entries()["web/nas"] == new
+
+
+@pytest.mark.parametrize(
+    "save_input, old",
+    [
+        ("password", "old\nlogin: alice\n"),
+        ("password", "old\nurl: https://nas\n"),
+        ("password-and-login", "old\nlogin: alice\nurl: https://nas\n"),
+        ("password-and-login", "old\nurl: https://nas\n"),
+    ],
+)
+def test_update_with_other_lines_needs_save_input_entry(
+    fake_pass, save_input, old
+):
+    # The command may take all it reads for the password.
+    fake_pass.put("web/nas", old)
+    src = store(fake_pass, save_input=save_input)
+    with pytest.raises(Conflict, match=r'save_input = "entry" in \[store'):
+        src.update("web/nas", "nas", "alice", "fixed", None)
+    assert fake_pass.entries()["web/nas"] == old
+    assert [a[0] for a in fake_pass.argvs()] == ["show"]
+
+
+def test_update_of_an_entry_as_sesscred_writes_it(fake_pass):
+    src = store(fake_pass, save_input="password-and-login")
+    src.save("nas", "alice", "old", None, {"entry": "web/nas"})
+    src.update("web/nas", "nas", "alice", "fixed", None)
+    assert fake_pass.entries()["web/nas"] == "fixed\nlogin: alice\n"
+    new = store(fake_pass, save_input="entry")
+    new.save("nas", "alice", "pw", None, {"entry": "web/new"})
+    assert fake_pass.entries()["web/new"] == "pw\nlogin: alice\n"
+
+
+def test_update_keeps_bytes_that_are_not_text(tmp_path):
+    entry = tmp_path / "entry"
+    entry.write_bytes(b"old\nnote: caf\xe9\n")
+    src = CommandStore(
+        {"get": ["cat", str(entry)], "save": ["tee", str(entry)],
+         "save_input": "entry",
+         "not_found": {"exit": (1,), "message": "No such file"}},
+        StoreContext(timeout=5, state_dir=None, runtime_dir=None),
+    )  # fmt: skip
+    src.update("x", "nas", None, "fixed", None)
+    assert entry.read_bytes() == b"fixed\nnote: caf\xe9\n"
+
+
+def test_update_refuses_what_it_cannot_write_back(fake_pass):
+    long = "old\n" + "x" * MAX_OUTPUT
+    fake_pass.put("web/nas", long)
+    with pytest.raises(Conflict, match="too long"):
+        store(fake_pass).update("web/nas", "nas", "alice", "x", None)
+    fake_pass.put("web/js", '{"password": "old", "notes": "keep"}')
+    with pytest.raises(Conflict, match="JSON"):
+        store(fake_pass, format="json").update("web/js", "nas", "alice", "x",
+                                               None)  # fmt: skip
+    fake_pass.put("web/empty", "\nnotes: keep\n")
+    with pytest.raises(Conflict, match="no password was found"):
+        store(fake_pass).update("web/empty", "nas", "alice", "x", None)
+    assert fake_pass.entries() == {
+        "web/nas": long,
+        "web/js": '{"password": "old", "notes": "keep"}',
+        "web/empty": "\nnotes: keep\n",
+    }
+
+
+@pytest.mark.parametrize(
+    "form, text",
+    [
+        ("lines", "\nlogin: alice\nnotes: keep me\n"),
+        ("json", '{"data": {"password": "real", "notes": "keep"}}'),
+        ("json", '{"password": 1234}'),
+    ],
+)
+def test_save_never_overwrites_an_entry_it_does_not_understand(
+    fake_pass, caplog, form, text
+):
+    fake_pass.put("web/nas", text)
+    src = store(fake_pass, format=form)
+    assert src.find("nas", "alice", "web/nas") is None
+    assert "exists, but no password was found" in caplog.text
+    with pytest.raises(Conflict, match="no password was found"):
+        src.save("nas", "alice", "new", None, {"entry": "web/nas"})
+    assert fake_pass.entries()["web/nas"] == text
+
+
+def test_a_password_of_spaces_is_a_password(fake_pass):
+    fake_pass.put("web/nas", "   \n")
+    src = store(fake_pass)
+    assert src.find("nas", None, "web/nas").password == "   "
+    with pytest.raises(Conflict, match="another password"):
+        src.save("nas", "alice", "new", None, {"entry": "web/nas"})
+
+
+@pytest.mark.parametrize("form, text", [("lines", "\n"), ("json", "[]\n")])
+def test_save_takes_an_empty_output_for_no_entry(fake_pass, form, text):
+    # Some tools say "nothing found" so, and there is nothing to lose.
+    fake_pass.put("web/nas", text)
+    store(fake_pass, format=form).save("nas", "alice", "new", None,
+                                       {"entry": "web/nas"})  # fmt: skip
+    assert fake_pass.entries()["web/nas"] == "new\n"
 
 
 # Through the engine ----------------------------------------------------------
@@ -361,7 +479,7 @@ def test_real_pass(real_pass):
     src = CommandStore({
         "get": ["pass", "show", "{lookup}"],
         "save": ["pass", "insert", "-m", "-f", "{lookup}"],
-        "format": "lines", "save_input": "password-and-login",
+        "format": "lines", "save_input": "entry",
         "not_found": {"exit": (1,), "message": "is not in the password store"},
         "timeout": 60,
     }, ctx)  # fmt: skip
@@ -370,5 +488,10 @@ def test_real_pass(real_pass):
     assert (real_pass / "web" / "nas.gpg").exists()
     found = src.find("nas", None, "web/nas")
     assert (found.user, found.password) == ("alice", "s3cret pw")
+    more = b"s3cret pw\nlogin: alice\nurl: https://nas.example.com\n"
+    assert src._run(["pass", "insert", "-m", "-f", "web/nas"], more)[0] == 0
     src.update("web/nas", "nas", "alice", "fixed", None)
     assert src.find("nas", "alice", "web/nas").password == "fixed"
+    assert src._run(["pass", "show", "web/nas"])[1] == more.replace(
+        b"s3cret pw", b"fixed"
+    )
