@@ -123,6 +123,8 @@ class Combo(Gtk.ComboBoxText):
     def __init__(self, entry=False):
         super().__init__(has_entry=entry)
         self.values = []
+        # The mouse wheel must not change a choice as it passes over it.
+        self.connect("scroll-event", lambda *_: True)
 
     def fill(self, pairs):
         self.remove_all()
@@ -152,11 +154,6 @@ class Combo(Gtk.ComboBoxText):
 
     def on_change(self, callback):
         self.connect("changed", lambda _: callback())
-
-
-def no_wheel(widget):
-    """The mouse wheel must not change a choice as it passes over it."""
-    widget.connect("scroll-event", lambda *_: True)
 
 
 class Checklist(Gtk.Box):
@@ -383,7 +380,6 @@ def choice(text, values, entry=False):
     combo = Combo(entry=entry)
     combo.fill([("", "(not set)")] + [(v, v) for v in values if v])
     combo.put(text)
-    no_wheel(combo)
     return combo
 
 

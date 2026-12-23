@@ -764,6 +764,11 @@ bottom. If ``rules.toml`` changed on disk meanwhile, nothing is saved:
 **Revert** reads it again, and you make your change anew. In a rule,
 ``[]`` for the arguments means none at all; an empty field means any.
 
+A form you changed is also applied by itself, without **Apply**, when you
+choose another row, change something else, press **Save…** or close the
+window. If it is not valid, the editor stays on that row and says why;
+**Revert** forgets it, with every other change not saved.
+
 - **Rules** lists the rules in order, as sentences: who (the program,
   what runs it, where it started), how (the tool and its command), which
   password, and the action. Rules from packages in ``rules.d`` are

@@ -697,3 +697,65 @@ def test_random_changes():
             assert set(loose) <= set(scan(f.text)[1]), (before, f.text)
     count = sum(map(len, refused.values()))
     assert count < done / 20, {k: (len(v), v[0]) for k, v in refused.items()}
+
+
+def test_two_programs_at_once_lose_no_change(tmp_path, monkeypatch):
+    """The second to write waits for the first, and then sees that the
+    file changed."""
+    import os
+    import threading
+
+    from sesscred.editor import files
+
+    path = tmp_path / "config.toml"
+    path.write_text("a = 1\n")
+    inside, go = threading.Event(), threading.Event()
+    replace, results = os.replace, []
+
+    def slow(src, dst):
+        if not inside.is_set():
+            inside.set()
+            go.wait(10)
+        replace(src, dst)
+
+    monkeypatch.setattr(files.os, "replace", slow)
+
+    def change(text):
+        try:
+            files.write(path, "a = 1\n", text)
+            results.append(text)
+        except Changed:
+            results.append("changed")
+
+    first = threading.Thread(target=change, args=("a = 2\n",))
+    second = threading.Thread(target=change, args=("a = 3\n",))
+    first.start()
+    assert inside.wait(10)
+    second.start()
+    second.join(0.3)
+    assert second.is_alive()  # it waits for the lock
+    go.set()
+    first.join(10)
+    second.join(10)
+    assert results == ["a = 2\n", "changed"]
+    assert path.read_text() == "a = 2\n"
+
+
+def test_a_lock_not_had_is_refused(tmp_path, monkeypatch):
+    from sesscred.editor import files
+    from sesscred.runtime import FileLock
+
+    path = tmp_path / "config.toml"
+    path.write_text("[defaults]\n")
+    f = MainFile(path.read_text())
+    f.set(("defaults",), "cache", "1h")
+    write = files.write
+    monkeypatch.setattr(
+        "sesscred.editor.mainfile.write", lambda *a: write(*a, timeout=0.05)
+    )
+    with FileLock(tmp_path / ".rules.lock", 1):
+        with pytest.raises(Refused, match="timed out"):
+            f.save(path)
+    assert path.read_text() == "[defaults]\n"
+    f.save(path)
+    assert "1h" in path.read_text()

@@ -1130,6 +1130,14 @@ names and forget. Without PyGObject or a display: exit 3.
   changes", off at each start.
 - `[look] font` (`"Family 12"`) sets GTK's font for the window; unset, the
   desktop's.
+- A rule's or a program's form that was changed and not applied is applied
+  by itself before another row is chosen, another change is made, Save, or
+  closing. If it is not valid, the editor stays on it and says why. Any
+  other refresh keeps what was typed; only Revert, or deleting that rule
+  or program, forgets it.
+- New never replaces: a name already used (for `[recognize]`, a shipped
+  one too) is refused.
+- Read again reads `config.toml` too and shows its pages anew.
 - The mouse wheel never changes a choice it passes over.
 - A confirmation lists what the change does in words, what it gives
   that was not given in red first, and the file's diff in an expander.
@@ -1576,7 +1584,11 @@ use, whichever it is (`rulefiles.py`; §7b.5, §7b.6).
   file's mode, 0600 for a new one). The change is made to the text by
   `editor/mainfile.RulesFile` (§8.9), keeping comments, and that text is
   written only if it parses to exactly the intended data; otherwise the
-  file is written anew without its comments.
+  file is written anew without its comments. If it had any, the old file
+  is kept as `rules.toml.bak` (`.bak2`... if that is another file), and
+  `rule approve` says so, and "Always…" before the rule is added.
+- `config.toml` is compared and replaced under the same lock
+  (`.rules.lock`, beside it).
 
 ## 11. Command-line interface
 

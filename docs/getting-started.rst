@@ -164,7 +164,8 @@ Bash completion
 writes sesscred's completion into bash-completion's per-user directory;
 new shells complete commands, options, cached and configured domains,
 users and cache names. ``--alias NAME`` also completes an alias such as
-``alias sg='sesscred get'``; ``--dry-run`` shows what would change.
+``alias sg='sesscred get'`` (a completion file of that name that is not
+sesscred's is never replaced); ``--dry-run`` shows what would change.
 Completion reads the configuration and the names of cached entries,
 never a password, and never contacts KeePassXC.
 

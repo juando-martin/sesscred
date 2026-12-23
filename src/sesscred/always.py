@@ -11,6 +11,7 @@ It is shown, with any warning, before it is added, and added only by a
 click on "Always allow" or "Always deny".
 """
 
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -20,6 +21,8 @@ from . import rulefiles
 from .errors import SesscredError
 from .rules import NONE, Request, decide, describe_rule, warnings
 from .values import display
+
+log = logging.getLogger("sesscred")
 
 
 class CannotPropose(SesscredError):
@@ -201,6 +204,15 @@ def propose(cfg, requester, domain, user, ruling):
     for w in warnings(rs.rules, rs.programs):
         if w.rule is added or w.by is added:
             lines.append(f"Warning: {display(str(w), 200)}")
+    if not rulefiles.keeps_comments(
+        raw, lambda text: _edit_text(text, {**rule, "action": "deny"},
+                                     program, position), trial,
+    ):  # fmt: skip
+        lines.append(
+            "Warning: the comments of rules.toml cannot be kept; the file "
+            "as it is now will be kept as "
+            + rulefiles.backup_path(base / rulefiles.RULES_FILE, raw).name
+        )
 
     def add(action):
         def edit(current):
@@ -208,14 +220,17 @@ def propose(cfg, requester, domain, user, ruling):
                            position)  # fmt: skip
 
         try:
-            rulefiles.change(base, edit, expected,
-                             edit_text=lambda text: _edit_text(
-                                 text, {**rule, "action": action}, program,
-                                 position))  # fmt: skip
+            new = rulefiles.change(base, edit, expected,
+                                   edit_text=lambda text: _edit_text(
+                                       text, {**rule, "action": action},
+                                       program, position))  # fmt: skip
         except rulefiles.Stale:
             raise SesscredError(
                 "rules.toml changed meanwhile; nothing was added"
             ) from None
+        lost = rulefiles.comments_lost(new)
+        if lost:
+            log.warning("%s", lost)
         return f"Rule added: always {action} ({text})"
 
     return Proposal(tuple(lines), add)

@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from ..errors import SesscredError
+from ..runtime import FileLock
 
 
 class Refused(SesscredError):
@@ -67,15 +68,26 @@ def inline(tomlkit, value):
     return value
 
 
-def write(path, old_text, new_text):
+def write(path, old_text, new_text, timeout=10):
     """Replace the configuration file, if it is still ``old_text``.
 
-    Keeps its mode; follows a symlink to the real file.
+    Keeps its mode; follows a symlink to the real file. The file is
+    compared and replaced under the lock of the rules file beside it, so
+    that two programs changing it at once cannot lose a change.
 
     Raises:
         Changed: The file changed meanwhile.
+        sesscred.errors.SessionError: The lock cannot be had.
         OSError: It cannot be written.
     """
+    base = Path(path).parent
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with FileLock(base / ".rules.lock", timeout, "configuration's lock"):
+        _replace(path, old_text, new_text)
+
+
+def _replace(path, old_text, new_text):
+    """:func:`write`, with the lock held."""
     path = Path(os.path.realpath(path))
     mode = 0o600
     try:

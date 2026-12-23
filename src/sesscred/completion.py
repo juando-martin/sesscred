@@ -19,6 +19,8 @@ from pathlib import Path
 
 _ALIAS = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*\Z")
 COMMAND = "sesscred"
+#: How the second line of an alias's file starts.
+_OURS = re.compile(r"# Completion for the \S+ alias of a sesscred command")
 
 
 # Installation -----------------------------------------------------------
@@ -98,11 +100,24 @@ def alias_script(name):
     )
 
 
+def _ours(path):
+    """True if there is no file at ``path``, or it is one that
+    :func:`alias_script` made (its second line says so)."""
+    try:
+        text = path.read_bytes().decode("utf-8", "replace")
+    except FileNotFoundError:
+        return not os.path.islink(path)
+    lines = text.split("\n")
+    return len(lines) > 1 and bool(_OURS.match(lines[1]))
+
+
 def install(*, aliases=(), dry_run=False, environ=None, out=print):
     """Write (or show what would change in) the completion files.
 
     Files already up to date are left alone. Nothing else is read or
-    written: no configuration, no cache.
+    written: no configuration, no cache. An alias's file that sesscred
+    did not write (your own completion for ``git``, say) is never
+    replaced: nothing is written then.
 
     Args:
         aliases: Alias names to complete as well.
@@ -114,7 +129,8 @@ def install(*, aliases=(), dry_run=False, environ=None, out=print):
         int: The exit status, 0.
 
     Raises:
-        ValueError: If an alias name is invalid.
+        ValueError: If an alias name is invalid, or its file is not
+            sesscred's.
         OSError: If a file cannot be written.
     """
     from .runtime import write_private
@@ -123,6 +139,11 @@ def install(*, aliases=(), dry_run=False, environ=None, out=print):
     files = {COMMAND: registration()}
     for name in aliases:
         files[name] = alias_script(name)
+        if not _ours(directory / name):
+            raise ValueError(
+                f"{directory / name} is not a file sesscred wrote, so it is "
+                "not replaced; choose another alias, or move that file away"
+            )
     for name, text in files.items():
         path = directory / name
         try:

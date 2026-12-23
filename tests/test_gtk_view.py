@@ -49,6 +49,7 @@ page.program.put("")
 page.args.set_text("[1,")
 page.apply()
 assert w.status.get_text().startswith("Not done: Arguments")
+page.args.set_text("")
 # Move, duplicate, delete, otherwise.
 page.select(1); page.move(-1)
 assert w.editor.table(0)["domain"] == "myhost[sudo]"
@@ -413,3 +414,184 @@ print("GTK OK")
 
 def test_removing_the_selected_row(write_config, isolated_env):
     run(REMOVE, write_config("", rules=TEXT))
+
+
+FORMS = r"""
+import os
+import sys
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk
+from sesscred.cache.memory import MemoryCache
+from sesscred.editor import gtk_common, gtk_view
+from sesscred.editor.model import Model
+
+raised, asked, errors = [], [], []
+sys.excepthook = lambda *a: (raised.append(a[1]), sys.__excepthook__(*a))
+gtk_common.confirm = lambda *a, **k: True
+gtk_common.ask = lambda parent, q: (asked.append(q), False)[1]
+gtk_common.error = lambda parent, title, text: errors.append(text)
+w = gtk_view.Window(Model(), None, lambda backend, name: MemoryCache())
+w.show_all()
+def spin():
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+def click(tree, row):
+    tree.set_cursor(Gtk.TreePath(row), None, False); spin()
+def notes():
+    return [w.editor.table(i).get("note") for i in range(2)]
+spin()
+rules, progs = w.rules, w.programs
+""" + "\n"
+
+WHEEL = FORMS + r"""
+rules.select(0)
+def wheel(combo):
+    event = Gdk.Event.new(Gdk.EventType.SCROLL)
+    event.window = combo.get_window() or w.get_window()
+    event.direction = Gdk.ScrollDirection.UP
+    before = combo.get()
+    combo.emit("scroll-event", event)
+    assert combo.get() == before, (before, combo.get())
+assert rules.program.get() == "nas" and rules.tool.get() == "sudo"
+for combo in (rules.program, rules.tool, w.stores.new_type):
+    wheel(combo)
+w.destroy()
+print("GTK OK")
+"""
+
+
+def test_the_wheel_changes_no_choice(write_config, isolated_env):
+    run(WHEEL, write_config("", rules=TEXT))
+
+
+KEPT = FORMS + r"""
+# Another row, by a click: the form is applied first.
+click(rules.tree, 0)
+assert not w.save_button.get_sensitive()
+rules.note.set_text("one")
+assert w.save_button.get_sensitive()
+click(rules.tree, 1)
+assert notes() == ["one", None] and rules.title.get_text() == "Rule 2"
+assert rules.selected() == 1 and rules.note.get_text() == ""
+# Not valid: it stays on that row, with what was typed, and says why.
+rules.args.set_text("[1,")
+click(rules.tree, 0)
+assert rules.selected() == 1 and rules.title.get_text() == "Rule 2"
+assert rules.args.get_text() == "[1,"
+assert w.status.get_text().startswith("Not done: Arguments")
+# So do Save, closing, another change and a new rule, from any page.
+assert not w.save() and rules.args.get_text() == "[1,"
+w.stack.set_visible_child(progs)
+assert w._closing() and not asked
+assert w.stack.get_visible_child() is rules
+assert w.status.get_text().startswith("Not done: Arguments")
+rules.new_rule()
+assert len(w.editor.data["rule"]) == 2 and rules.args.get_text() == "[1,"
+# Reading the configuration again keeps it too.
+w.requests.read_again()
+assert rules.args.get_text() == "[1," and rules.pending()
+# A search that hides its row does not drop it.
+rules.search.set_text("nas mount"); rules.refilter()
+assert rules.args.get_text() == "[1," and rules.pending()
+rules.search.set_text(""); rules.refilter()
+assert rules.selected() == 1
+# Deleting the rule deletes what was typed.
+rules.delete()
+assert len(w.editor.data["rule"]) == 1
+# Revert forgets it.
+rules.select(0)
+rules.note.set_text("typed")
+w.revert()
+assert notes() == [None, None] and not rules.pending()
+# Programs, applied by a change on the Rules page.
+progs.select("nas")
+progs.entries["label"].set_text("The NAS")
+rules.select(1)
+rules.note.set_text("two")
+rules.apply()
+assert w.editor.data["program"]["nas"]["label"] == "The NAS"
+assert notes() == [None, "two"] and rules.note.get_text() == "two"
+# A new one without a name stays; with one, choosing another adds it.
+progs.new()
+progs.entries["path"].set_text("/usr/bin/web")
+click(progs.tree, 0)
+assert progs.entries["path"].get_text() == "/usr/bin/web"
+assert "needs a name" in w.status.get_text()
+progs.entries["name"].set_text("web")
+click(progs.tree, 0)
+assert w.editor.data["program"]["web"] == {"path": "/usr/bin/web"}
+assert progs.entries["name"].get_text() == "nas"
+# Save writes what both forms say; closing applies, then asks.
+progs.entries["text"].set_text("mounts the NAS")
+rules.note.set_text("three")
+assert w.save()
+text = w.editor.path.read_text()
+assert "mounts the NAS" in text and "three" in text
+assert not w.save_button.get_sensitive()
+rules.note.set_text("four")
+assert w._closing() and len(asked) == 1 and notes()[1] == "four"
+assert not raised, raised
+w.destroy()
+print("GTK OK")
+"""
+
+
+def test_forms_not_applied_are_kept(write_config, isolated_env):
+    run(KEPT, write_config("", rules=TEXT))
+
+
+TAKEN = FORMS + r"""
+progs.new()
+progs.entries["name"].set_text("nas")
+progs.entries["path"].set_text("/usr/bin/other")
+progs.apply()
+assert "already a program nas" in w.status.get_text(), w.status.get_text()
+assert w.editor.data["program"]["nas"]["path"] == "/home/alice/bin/nas.sh"
+page = w.recognize
+w.stack.set_visible_child(page)
+for name in ("mine", "nice"):
+    page.new()
+    page.fields["name"].set_text(name)
+    page.fields["path"].set_text("/usr/bin/other")
+    page.update()
+    assert not page.save_button.get_sensitive()
+    assert f"already an entry {name}" in gtk_common.view_text(page.info)
+    gtk_common.ask = lambda *a: True
+w.destroy()
+print("GTK OK")
+"""
+
+
+def test_new_does_not_replace(write_config, isolated_env):
+    config = '[recognize.mine]\npath = "/usr/bin/mine"\nrole = "wrapper"\n'
+    run(TAKEN, write_config(config, rules=TEXT))
+
+
+AGAIN = FORMS + r"""
+p = w.passwords
+w.stack.set_visible_child(p)
+p.select(0)
+assert p.fields["domain"].get() == "one"
+path = w.model.path
+new = '[[credential]]\ndomain = "new"\ncache = "5m"\n'
+text = open(path).read()
+open(path, "w").write(new + text)
+w.stack.set_visible_child(w.requests)
+w.requests.read_again()
+w.stack.set_visible_child(p)
+# The form of the old block #1 is gone: it cannot be saved over the new.
+assert p.draft is None and not p.save()
+assert [r[1] for r in p.store_][1:] == ["new", "one"]
+assert open(path).read() == new + text
+w.destroy()
+print("GTK OK")
+"""
+
+
+def test_read_again_shows_the_configuration_as_it_is(
+    write_config, isolated_env
+):
+    config = '[[credential]]\ndomain = "one"\ncache = "1h"\n'
+    run(AGAIN, write_config(config, rules=TEXT))

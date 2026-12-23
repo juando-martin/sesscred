@@ -192,6 +192,9 @@ class RuleSet:
     approved: dict = field(default_factory=dict)
     #: The SHA-256 of the rules file as read, or None if it did not exist.
     digest: Optional[str] = None
+    #: After :func:`change`: the copy of the file as it was, if its
+    #: comments could not be kept; else None.
+    backup: Optional[Path] = None
 
     @property
     def own_rules(self):
@@ -532,10 +535,12 @@ def change(base, edit, expected=None, kinds=None, timeout=10,
             keeping its comments (:class:`sesscred.editor.mainfile.RulesFile`),
             or None. Its result is written only if it parses to exactly
             what ``edit`` gives; otherwise, or if it fails, the file is
-            written anew (:func:`dump`), without its comments.
+            written anew (:func:`dump`), without its comments. If it had
+            any, the old file is kept as ``rules.toml.bak`` first.
 
     Returns:
-        RuleSet: The rules as written.
+        RuleSet: The rules as written; its ``backup`` says where the old
+        file is, if its comments were lost.
 
     Raises:
         Stale: The file changed meanwhile.
@@ -565,12 +570,15 @@ def change(base, edit, expected=None, kinds=None, timeout=10,
         text = None
         if edit_text is not None:
             text = _edited(edit_text, data, new)
-        if text is None:
+        anew = text is None
+        if anew:
             text = dump(new).encode("utf-8")
         problems = []
         rules = load(base, problems, kinds, main_data=text)
         if problems:
             raise ConfigError(problems)
+        if anew:
+            rules.backup = _keep_comments(path, data)
         # A link (into a dotfiles repository, say) stays one: the file it
         # points to is replaced, keeping its mode.
         target = Path(os.path.realpath(path))
@@ -593,6 +601,70 @@ def change(base, edit, expected=None, kinds=None, timeout=10,
                 pass
             raise
         return rules
+
+
+def _has_comments(data):
+    from .editor.files import has_comments
+
+    return bool(data) and has_comments(data.decode("utf-8"))
+
+
+def keeps_comments(data, edit_text, new):
+    """True if :func:`change`, with this ``edit_text``, would lose no
+    comment.
+
+    Args:
+        data: The file's bytes, or None.
+        edit_text: As for :func:`change`.
+        new: The data the change gives.
+    """
+    return not _has_comments(data) or _edited(edit_text, data, new) is not None
+
+
+def _keep_comments(path, data):
+    """Copy the rules file, about to be written without its comments, to
+    ``rules.toml.bak`` (``.bak2``... if there is another file there).
+
+    Returns:
+        Path or None: The copy; None if there are no comments to lose.
+    """
+    from .runtime import write_private
+
+    if not _has_comments(data):
+        return None
+    copy = backup_path(path, data)
+    if not os.path.lexists(copy):
+        write_private(copy, data)
+    return copy
+
+
+def backup_path(path, data):
+    """Where the rules file's bytes are kept if its comments are lost:
+    the first of ``rules.toml.bak``, ``.bak2``... that does not exist, or
+    is a copy of them already (a link is not: it may lead to the file
+    about to be replaced)."""
+    n = 1
+    while True:
+        copy = path.with_name(f"{path.name}.bak{n if n > 1 else ''}")
+        if not os.path.lexists(copy):
+            return copy
+        try:
+            if not copy.is_symlink() and copy.read_bytes() == data:
+                return copy
+        except OSError:
+            pass
+        n += 1
+
+
+def comments_lost(rules):
+    """What to tell the user after :func:`change`: that the comments were
+    lost, and where the old file is; "" if they were not."""
+    if rules.backup is None:
+        return ""
+    return (
+        "The comments of rules.toml could not be kept; the file as it was "
+        f"is {display(str(rules.backup), 300)}"
+    )
 
 
 def _edited(edit_text, data, new):

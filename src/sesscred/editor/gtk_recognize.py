@@ -208,12 +208,10 @@ class RecognizePage(ConfigPage):
         role = Combo()
         role.fill(list(RG.ROLE_WORDS.items()))
         role.put(draft.fields["role"])
-        common.no_wheel(role)
         rows.add("role", "It is", role, "")
         origin = Combo()
         origin.fill([(o, o) for o in R.ORIGINS[:-1]])
         origin.put(draft.fields["origin"])
-        common.no_wheel(origin)
         rows.add("origin", "Where", origin, "for where requests start")
         rows.wide(label("For a program run by another (an interpreter):"))
         for key, title, hint in (
@@ -238,7 +236,6 @@ class RecognizePage(ConfigPage):
         combo = Combo()
         combo.fill(YES_NO)
         combo.put(draft.fields[key])
-        common.no_wheel(combo)
         return combo
 
     def store(self):

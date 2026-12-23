@@ -252,3 +252,21 @@ def test_requester_show_completes_domains_and_users():
     found = {a.dest: getattr(a, "completer", None) for a in show._actions}
     assert found["domain"].__name__ == "domain_completer"
     assert found["user"].__name__ == "user_completer"
+
+
+def test_an_alias_file_of_yours_is_not_replaced(home):
+    directory = completion_dir(home)
+    directory.mkdir(parents=True)
+    mine = directory / "git"
+    for text in ("# My own.\ncomplete -W 'a b' git\n", "", "\n\xff\n"):
+        mine.write_bytes(text.encode("latin-1"))
+        for dry_run in (True, False):
+            with pytest.raises(ValueError, match="not a file sesscred"):
+                install(aliases=["sg", "git"], dry_run=dry_run, environ=home,
+                        out=lambda line: None)  # fmt: skip
+        assert mine.read_bytes() == text.encode("latin-1")
+    assert os.listdir(directory) == ["git"]  # nothing written
+    # One of sesscred's, older, is updated.
+    mine.write_text(alias_script("git") + "# older\n")
+    install(aliases=["git"], environ=home, out=lambda line: None)
+    assert mine.read_text() == alias_script("git")

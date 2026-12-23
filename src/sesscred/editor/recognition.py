@@ -222,6 +222,11 @@ class EntryDraft:
             raise Refused(
                 "a name of letters, digits, '.', '_' or '-' is needed"
             )
+        if self.new and (self.shipped or self.name in _yours(self.model)):
+            raise Refused(
+                f"there is already an entry {self.name}: select it in the "
+                "list to change it, or choose another name"
+            )
         out = {}
         paths = _items(f["path"])
         if f["regex"].strip():

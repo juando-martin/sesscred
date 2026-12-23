@@ -64,6 +64,29 @@ Fixes for rules that decided wrongly:
   password again, and its rules and `[[credential]]` blocks need the new
   name.
 
+Fixes for the editor, and for files that sesscred writes:
+
+- What you type in the form of a rule or a program is no longer lost if
+  you choose another row, change something else, press **Save…** or close
+  the window without pressing **Apply**: it is applied first. If it is not
+  valid, the editor stays on that row and says why. Nothing is written
+  before you confirm **Save…**.
+- **New** with the name of a program or of a `[recognize]` entry that
+  already exists is refused. Before, it replaced the program, or was mixed
+  into the entry.
+- After **Read again**, a `[[credential]]` block that was open can no
+  longer be saved over another one, if `config.toml` had changed.
+- The mouse wheel no longer changes the program of a rule, or the type of
+  a new store, as it passes over them.
+- Two programs that change `config.toml` at once (the editor, and
+  **Remember it for this domain** in a dialog) no longer lose one of the
+  changes.
+- When the comments of `rules.toml` cannot be kept, as when approving a
+  changed package file without `tomlkit`, the old file is kept as
+  `rules.toml.bak`, and sesscred says so.
+- `sesscred completion install --alias NAME` no longer replaces a
+  completion file of that name that is not sesscred's.
+
 ## 0.12.1
 
 - Editor: deleting a rule or a program no longer raises an `IndexError`

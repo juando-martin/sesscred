@@ -231,3 +231,45 @@ def test_comments_are_kept(tmp_path):
     assert "# Ask for the NAS.\n[[rule]]\ndomain" in after
     assert after.index("nas.sh") < after.index("# Ask for the NAS.")
     assert again(tmp_path, req).decision is ALLOW
+
+
+def test_comments_that_cannot_be_kept(tmp_path, monkeypatch, caplog):
+    """The dialog says so before the rule is added, and the old file is
+    kept, beside any other rules.toml.bak."""
+    text = '# Mine.\nrule = [{ domain = "x", action = "ask" }]\n'
+    cfg = setup(tmp_path, text)
+    req = requester(NAS)
+    (tmp_path / "rules.toml.bak").write_text("another\n")
+    p = propose(cfg, req, "nas", "alice", asked(cfg, req))
+    assert any(
+        "comments of rules.toml cannot" in line
+        and line.endswith("kept as rules.toml.bak2")
+        for line in p.lines
+    )
+    p.add("allow")
+    new = (tmp_path / "rules.toml").read_text()
+    assert "# Mine." not in new and "nas.sh" in new
+    assert (tmp_path / "rules.toml.bak").read_text() == "another\n"
+    assert (tmp_path / "rules.toml.bak2").read_text() == text
+    assert "rules.toml.bak2" in caplog.text
+
+
+def test_comments_that_can_be_kept(tmp_path):
+    cfg = setup(tmp_path, "# Mine.\n" + RULES)
+    req = requester(NAS)
+    p = propose(cfg, req, "nas", "alice", asked(cfg, req))
+    assert not any("comments" in line for line in p.lines)
+    p.add("allow")
+    assert "# Mine." in (tmp_path / "rules.toml").read_text()
+    assert not (tmp_path / "rules.toml.bak").exists()
+
+
+def test_a_link_is_not_the_backup(tmp_path):
+    """A rules.toml.bak that leads to rules.toml would lose the comments
+    with it."""
+    text = '# Mine.\nrule = [{ domain = "x", action = "ask" }]\n'
+    cfg = setup(tmp_path, text)
+    (tmp_path / "rules.toml.bak").symlink_to("rules.toml")
+    req = requester(NAS)
+    propose(cfg, req, "nas", "alice", asked(cfg, req)).add("allow")
+    assert (tmp_path / "rules.toml.bak2").read_text() == text

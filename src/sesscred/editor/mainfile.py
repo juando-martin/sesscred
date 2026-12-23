@@ -741,7 +741,9 @@ class MainFile:
             return
         try:
             write(path, self.old, self.text)
-        except (OSError, UnicodeDecodeError) as e:
+        except Refused:
+            raise
+        except (SesscredError, OSError, UnicodeDecodeError) as e:
             raise Refused(f"cannot write {path}: {e}") from None
         self.old = self.text
 

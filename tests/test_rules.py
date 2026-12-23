@@ -511,3 +511,30 @@ def test_change_follows_a_link_and_makes_the_folder(tmp_path):
     rulefiles.change(fresh, add, None)
     assert oct(fresh.stat().st_mode & 0o777) == "0o700"
     assert oct((fresh / "rules.toml").stat().st_mode & 0o777) == "0o600"
+
+
+def test_approving_without_tomlkit_keeps_the_old_file(
+    tmp_path, monkeypatch, capsys
+):
+    """Without tomlkit the comments of rules.toml are lost: the command
+    says so, and the file as it was stays as rules.toml.bak."""
+    import sys
+
+    from sesscred.cli import main
+
+    os.chmod(tmp_path, 0o700)
+    # Approved before, and changed since.
+    text = f'# Mine.\n[approved]\n"50-backup.toml" = "{"0" * 64}"\n'
+    put(tmp_path / "config.toml", "")
+    put(tmp_path / "rules.toml", text)
+    (tmp_path / "rules.d").mkdir(mode=0o700)
+    put(tmp_path / "rules.d" / "50-backup.toml", PACKAGE)
+    monkeypatch.setitem(sys.modules, "tomlkit", None)
+    config = str(tmp_path / "config.toml")
+    args = ["-c", config, "rule", "approve", "50-backup.toml", "--yes"]
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "comments of rules.toml could not be kept" in out
+    assert "rules.toml.bak" in out
+    assert (tmp_path / "rules.toml.bak").read_text() == text
+    assert "# Mine." not in (tmp_path / "rules.toml").read_text()

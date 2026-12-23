@@ -811,8 +811,13 @@ def _approve(cfg, name, yes):
         if answer not in ("y", "yes"):
             print("Not approved.")
             return EXIT_NONE
-    rulefiles.approve(rs.path.parent, pkg.path.name, pkg.digest, rs.digest)
+    new = rulefiles.approve(
+        rs.path.parent, pkg.path.name, pkg.digest, rs.digest
+    )
     print("Approved.")
+    lost = rulefiles.comments_lost(new)
+    if lost:
+        print(lost + ".")
     return EXIT_OK
 
 

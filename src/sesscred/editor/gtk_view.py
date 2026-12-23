@@ -123,6 +123,8 @@ class Window(Gtk.Window):
         self.recognize = RecognizePage(self)
         #: The pages that change rules.toml, and those of config.toml.
         self.rule_pages = (self.rules, self.requests, self.programs)
+        #: The rules pages with a form, in the order they are applied.
+        self.forms = (self.programs, self.rules)
         self.config_pages = (self.passwords, self.stores, self.dialogs,
                              self.cached, self.recognize)  # fmt: skip
         for page, name_, title in (
@@ -172,12 +174,30 @@ class Window(Gtk.Window):
         """Show the rules as they are now on every rules page."""
         for page in self.rule_pages:
             page.refresh()
-        dirty = self.editor.dirty()
-        self.save_button.set_sensitive(dirty)
-        self.revert_button.set_sensitive(dirty)
-        if not note:
-            note = "Changes to the rules not saved." if dirty else ""
+        self.states()
+        if not note and self.editor.dirty():
+            note = "Changes to the rules not saved."
         self.status.set_text(note)
+
+    def states(self):
+        """Save and Revert can be used if the rules were changed, or a
+        form was and is not applied yet."""
+        on = self.editor.dirty() or any(p.pending() for p in self.forms)
+        self.save_button.set_sensitive(on)
+        self.revert_button.set_sensitive(on)
+
+    def flush(self, but=None):
+        """Apply the forms changed and not applied, except page ``but``'s.
+        If one is not valid, show its page and why; False then."""
+        for page in self.forms:
+            if page is but or page.flush():
+                continue
+            if self.stack.get_visible_child() is not page:
+                said = self.status.get_text()
+                self.stack.set_visible_child(page)
+                self.status.set_text(said)
+            return False
+        return True
 
     def _bar(self):
         """Show the buttons of the page shown: Save for the rules, the
@@ -246,8 +266,18 @@ class Window(Gtk.Window):
                 + '): tick "Allow dangerous changes" first'
             )
 
-    def change(self, make, note=""):
-        """Make a change through the editor; say why if it is refused."""
+    def change(self, make, note="", form=None, others=True):
+        """Make a change through the editor; say why if it is refused.
+
+        Args:
+            make: The change.
+            note: What to say once done.
+            form: The page whose form the change is about: it is not
+                applied first, as the others are.
+            others: False not to apply any form first.
+        """
+        if others and not self.flush(but=form):
+            return None
         try:
             result = make()
         except Refused as e:
@@ -262,11 +292,18 @@ class Window(Gtk.Window):
         except Refused as e:
             self.status.set_text(f"Not read: {display(str(e), 500)}")
             return
+        for page in self.forms:
+            page.settle()
         self.refresh("Changes forgotten; the rules read again.")
 
     def save(self):
         """Show what the changes to the rules do, and write them if
         confirmed."""
+        if not self.flush():
+            return False
+        if not self.editor.dirty():
+            self.refresh("Nothing to save.")
+            return False
         lines, gives = self.editor.changes()
         warn = (
             ("Some requests would get a password without asking.",)
@@ -294,6 +331,8 @@ class Window(Gtk.Window):
     def _closing(self, *_):
         if self.editor is None:
             return False
+        if not self.flush():
+            return True
         page = self.shown
         if page in self.config_pages and not page.may_discard():
             return True
@@ -310,7 +349,12 @@ WHERE, WHO, HOW, WHAT, ACTION, KIND, INDEX, ROW = range(8)
 
 
 class RulesPage(Gtk.Box):
-    """The rules in order, a form for the one selected."""
+    """The rules in order, a form for the one selected.
+
+    A form changed and not applied (:meth:`pending`) is never dropped
+    without a word: choosing another row, another change, Save and
+    closing apply it first (:meth:`flush`), and ``refresh`` keeps it.
+    """
 
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=PAD)
@@ -318,6 +362,10 @@ class RulesPage(Gtk.Box):
         self.set_border_width(PAD)
         self.rows = []
         self.refreshing = False
+        #: The position in ``rows`` of the row whose form is shown, or None.
+        self.shown = None
+        #: The form as it was shown.
+        self.loaded = None
         top = Gtk.Box(spacing=PAD)
         self.search = Gtk.SearchEntry(placeholder_text="Search…")
         self.search.connect("search-changed", lambda _: self.refilter())
@@ -348,7 +396,7 @@ class RulesPage(Gtk.Box):
             column.set_expand(expand)
             column.set_resizable(True)
             self.tree.append_column(column)
-        self.tree.get_selection().connect("changed", lambda _: self.load())
+        self.tree.get_selection().connect("changed", lambda _: self.chosen())
         self.pack_start(scrolled(self.tree, 140), True, True, 0)
         self.pack_start(self._form(), False, False, 0)
 
@@ -415,6 +463,10 @@ class RulesPage(Gtk.Box):
         self.fields = [self.program, self.args, self.under, self.only,
                        self.tool, self.command, self.domain, self.user,
                        self.note, *self.origins.values()]  # fmt: skip
+        for widget in (*self.fields, *self.actions.values()):
+            signal = ("toggled" if isinstance(widget, Gtk.ToggleButton)
+                      else "changed")  # fmt: skip
+            widget.connect(signal, lambda _: self._typed())
         box.pack_start(grid, False, False, 0)
         bottom = Gtk.Box(spacing=PAD)
         self.decides = label()
@@ -429,6 +481,7 @@ class RulesPage(Gtk.Box):
 
     def refresh(self):
         selected = self.selected()
+        kept = (self.shown, self.form()) if self.pending() else None
         editor = self.main.editor
         # Clearing moves GTK's cursor to rows of the old list, selecting
         # them: the form ignores that, and the old rows go before the new
@@ -469,7 +522,12 @@ class RulesPage(Gtk.Box):
             self.store.append(parent, values)
         self.tree.expand_all()
         self.refreshing = False
-        self.select_row(selected)
+        self._mark(selected)
+        if kept is None:
+            self.load(self.selected())
+        else:
+            self.load(kept[0])
+            self._put(kept[1])
 
     def _visible(self, model, it, _data):
         text = self.search.get_text().strip().lower()
@@ -483,8 +541,15 @@ class RulesPage(Gtk.Box):
         return text in hay
 
     def refilter(self):
+        """Show the rows searched for. A form not applied stays, though
+        its row may not be shown."""
+        self.refreshing = True
         self.filtered.refilter()
         self.tree.expand_all()
+        self.refreshing = False
+        self._mark(self.shown)
+        if not self.pending():
+            self.load(self.selected())
 
     def selected(self):
         """The selected row (:class:`~sesscred.editor.rules_edit.Row`
@@ -494,10 +559,8 @@ class RulesPage(Gtk.Box):
             return None
         return model[it][ROW]
 
-    def select_row(self, position):
-        if position is None or position >= len(self.rows):
-            self.load()
-            return
+    def _mark(self, position):
+        """Select a row of the list; the form stays as it is."""
 
         def each(model, path, it):
             if model[it][ROW] == position:
@@ -506,8 +569,30 @@ class RulesPage(Gtk.Box):
                 return True
             return False
 
-        self.filtered.foreach(each)
-        self.load()
+        self.refreshing = True
+        self.tree.get_selection().unselect_all()
+        if position is not None:
+            self.filtered.foreach(each)
+        self.refreshing = False
+
+    def select_row(self, position):
+        """Select a row and show its form."""
+        self._mark(position)
+        self.chosen()
+
+    def chosen(self):
+        """A row was selected: show its form, once the one shown is
+        applied; if it cannot be, stay on it."""
+        if self.refreshing:
+            return
+        position = self.selected()
+        if position == self.shown:
+            return
+        if self.pending():
+            if not self.flush():
+                self._mark(self.shown)
+            return  # applying it showed the row selected
+        self.load(position)
 
     def select(self, index):
         """Select rule ``index`` of ``rules.toml``."""
@@ -517,13 +602,14 @@ class RulesPage(Gtk.Box):
                 return
 
     def current(self):
-        position = self.selected()
-        return None if position is None else self.rows[position]
+        """The row whose form is shown, or None."""
+        if self.shown is None or self.shown >= len(self.rows):
+            return None
+        return self.rows[self.shown]
 
-    def load(self):
-        """Fill the form from the selected row."""
-        if self.refreshing:
-            return
+    def load(self, position):
+        """Fill the form from a row."""
+        self.shown = position
         row = self.current()
         own = row is not None and row.kind == "rule"
         for widget in self.fields:
@@ -542,6 +628,7 @@ class RulesPage(Gtk.Box):
         if row is None:
             self.title.set_text("Select a rule")
             self.decides.set_text("")
+            self.settle()
             return
         if row.kind == "otherwise":
             self.title.set_text("When no rule fits")
@@ -557,6 +644,12 @@ class RulesPage(Gtk.Box):
         else:
             self.title.set_text(row.where.capitalize())
             form = form_of(self.main.editor.table(row.index))
+        self._put(form)
+        self.decides.set_text(self._decides(row))
+        self.settle()
+
+    def _put(self, form):
+        """Show a form in the fields."""
         self.program.put(form.program)
         self.args.set_text(form.args)
         self.under.put(form.under)
@@ -569,7 +662,22 @@ class RulesPage(Gtk.Box):
         for origin, check in self.origins.items():
             check.set_active(origin in form.origins)
         self.actions.get(form.action, self.actions["ask"]).set_active(True)
-        self.decides.set_text(self._decides(row))
+
+    def pending(self):
+        """True if the form was changed and not applied."""
+        row = self.current()
+        return (row is not None and row.kind in ("rule", "otherwise")
+                and self.form() != self.loaded)  # fmt: skip
+
+    def settle(self):
+        """Take the form as it is for the one shown: nothing to apply."""
+        self.loaded = self.form()
+        self._typed()
+
+    def _typed(self):
+        """The form may have changed."""
+        if not self.refreshing and self.main.editor is not None:
+            self.main.states()
 
     def _decides(self, row):
         """How many recorded requests the rule decides now."""
@@ -599,19 +707,31 @@ class RulesPage(Gtk.Box):
     # Changing ---------------------------------------------------------------
 
     def apply(self):
-        """Make the selected rule what the form says."""
+        """Make the rule shown what the form says."""
+        shown = self.shown
+        if self._apply():
+            self.select_row(shown)
+
+    def flush(self):
+        """Apply the form if it was changed; False if it is not valid."""
+        return not self.pending() or bool(self._apply(others=False))
+
+    def _apply(self, others=True):
         row = self.current()
         if row is None:
-            return
+            return None
         editor = self.main.editor
         form = self.form()
-        if row.kind == "otherwise":
-            self.main.change(lambda: editor.set_otherwise(form.action))
-            return
-        index = row.index
-        self.main.change(lambda: editor.update(
-            index, table_of(form, editor.table(index))))  # fmt: skip
-        self.select(index)
+
+        def make():
+            if row.kind == "otherwise":
+                editor.set_otherwise(form.action)
+            else:
+                old = editor.table(row.index)
+                editor.update(row.index, table_of(form, old))
+            self.settle()
+
+        return self.main.change(make, form=self, others=others)
 
     def new_rule(self):
         editor = self.main.editor
@@ -638,8 +758,14 @@ class RulesPage(Gtk.Box):
 
     def delete(self):
         row = self.current()
-        if row is not None and row.kind == "rule":
-            self.main.change(lambda: self.main.editor.remove(row.index))
+        if row is None or row.kind != "rule":
+            return
+
+        def make():
+            self.main.editor.remove(row.index)
+            self.settle()  # what was typed goes with it
+
+        self.main.change(make, form=self)
 
     def test(self):
         TestDialog(self.main).run_and_close()
@@ -881,7 +1007,7 @@ class RequestsPage(Gtk.Box):
         """Propose the narrowest rule for the request; add it with the
         action chosen."""
         seen = self.current()
-        if seen is None:
+        if seen is None or not self.main.flush():
             return None
         editor = self.main.editor
         try:
@@ -898,8 +1024,10 @@ class RequestsPage(Gtk.Box):
         return action
 
     def read_again(self):
-        self.main.model.reload()
-        self.main.refresh()
+        """Read the records again, and config.toml with them: its pages
+        must show what the model has, or saving a block could replace
+        another one."""
+        self.main.reload_config()
 
 
 def choose_action(window, table, program, index):
@@ -932,7 +1060,9 @@ def choose_action(window, table, program, index):
 
 
 class ProgramsPage(Gtk.Box):
-    """The programs rules name: name, label, path, how dialogs show it."""
+    """The programs rules name: name, label, path, how dialogs show it.
+
+    A form changed and not applied is kept as on :class:`RulesPage`."""
 
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=PAD)
@@ -948,7 +1078,7 @@ class ProgramsPage(Gtk.Box):
             column.set_resizable(True)
             column.set_expand(i == 2)
             self.tree.append_column(column)
-        self.tree.get_selection().connect("changed", lambda _: self.load())
+        self.tree.get_selection().connect("changed", lambda _: self.chosen())
         self.pack_start(scrolled(self.tree, 260), True, True, 0)
         grid = Gtk.Grid(column_spacing=PAD, row_spacing=PAD)
         self.entries = {"name": Gtk.Entry()}
@@ -984,9 +1114,16 @@ class ProgramsPage(Gtk.Box):
         self.pack_start(buttons, False, False, 0)
         self.programs = []
         self.refreshing = False
+        #: The name of the program whose form is shown; None for a new one.
+        self.shown = None
+        #: The form as it was shown.
+        self.loaded = self.form()
+        for entry in self.entries.values():
+            entry.connect("changed", lambda _: self._typed())
 
     def refresh(self):
         selected = self.current_name()
+        kept = (self.shown, self.form()) if self.pending() else None
         self.refreshing = True  # as on the Rules page
         self.store.clear()
         self.programs = self.main.editor.programs()
@@ -1001,25 +1138,72 @@ class ProgramsPage(Gtk.Box):
                 ]
             )
         self.refreshing = False
-        self.select(selected)
+        self._mark(selected)
+        if kept is None:
+            self.load(self.current_name())
+        else:
+            self.load(kept[0])
+            self._put(kept[1])
 
     def current_name(self):
+        """The name of the program selected, or None."""
         model, it = self.tree.get_selection().get_selected()
         if it is None or model.get_path(it)[0] >= len(self.programs):
             return None
         return self.programs[model.get_path(it)[0]][0]
 
-    def select(self, name):
+    def _mark(self, name):
+        """Select a row of the list; the form stays as it is."""
+        self.refreshing = True
+        self.tree.get_selection().unselect_all()
         for i, (n, _, _) in enumerate(self.programs):
             if n == name:
                 self.tree.get_selection().select_path(Gtk.TreePath(i))
-                return
-        self.load()
+        self.refreshing = False
 
-    def load(self):
+    def select(self, name):
+        """Select a program and show its form."""
+        self._mark(name)
+        self.chosen()
+
+    def chosen(self):
+        """A row was selected: as :meth:`RulesPage.chosen`."""
         if self.refreshing:
             return
         name = self.current_name()
+        if name == self.shown:
+            return
+        if self.pending():
+            if not self.flush():
+                self._mark(self.shown)
+            return  # applying it showed the row selected
+        self.load(name)
+
+    def form(self):
+        """The form as it is: the text of each entry."""
+        return {key: e.get_text() for key, e in self.entries.items()}
+
+    def _put(self, form):
+        for key, text in form.items():
+            self.entries[key].set_text(text)
+
+    def pending(self):
+        """True if the form was changed and not applied."""
+        return self.form() != self.loaded
+
+    def settle(self):
+        """Take the form as it is for the one shown: nothing to apply."""
+        self.loaded = self.form()
+        self._typed()
+
+    def _typed(self):
+        """The form may have changed."""
+        if not self.refreshing and self.main.editor is not None:
+            self.main.states()
+
+    def load(self, name):
+        """Fill the form from a program, or empty it (None: a new one)."""
+        self.shown = name
         table = dict(self.programs_by_name().get(name, {}))
         self.entries["name"].set_text(name or "")
         self.entries["name"].set_sensitive(name is None)
@@ -1033,20 +1217,40 @@ class ProgramsPage(Gtk.Box):
             f"Identity given by a recogniser: {display(str(ident), 200)}"
             if ident else ""
         )  # fmt: skip
+        self.settle()
 
     def programs_by_name(self):
         return {n: t for n, t, _ in self.programs}
 
     def new(self):
-        self.tree.get_selection().unselect_all()
-        self.load()
+        """An empty form, once the one shown is applied."""
+        if not self.flush():
+            return
+        self._mark(None)
+        self.load(None)
         self.entries["name"].grab_focus()
 
     def apply(self):
+        """Make the program shown what the form says, or add it."""
+        name = self.entries["name"].get_text().strip()
+        if self._apply():
+            self.select(name)
+
+    def flush(self):
+        """Apply the form if it was changed; False if it is not valid."""
+        return not self.pending() or bool(self._apply(others=False))
+
+    def _apply(self, others=True):
         name = self.entries["name"].get_text().strip()
         if not name:
             self.main.status.set_text("Not done: a program needs a name")
-            return
+            return None
+        if self.shown is None and name in self.programs_by_name():
+            self.main.status.set_text(
+                f"Not done: there is already a program {display(name, 60)}; "
+                "select it in the list to change it"
+            )
+            return None
         old = self.programs_by_name().get(name, {})
         table = {k: v for k, v in old.items() if k not in PROGRAM_KEYS}
         if "name" in old:
@@ -1062,17 +1266,26 @@ class ProgramsPage(Gtk.Box):
                     table[key] = _value(text, "Arguments")
                 except Refused as e:
                     self.main.status.set_text(f"Not done: {e}")
-                    return
+                    return None
             else:
                 table[key] = text
-        editor = self.main.editor
-        if self.main.change(lambda: editor.set_program(name, table)):
-            self.select(name)
+
+        def make():
+            self.main.editor.set_program(name, table)
+            self.settle()
+
+        return self.main.change(make, form=self, others=others)
 
     def delete(self):
-        name = self.current_name()
-        if name is not None:
-            self.main.change(lambda: self.main.editor.remove_program(name))
+        name = self.shown
+        if name is None:
+            return
+
+        def make():
+            self.main.editor.remove_program(name)
+            self.settle()  # what was typed goes with it
+
+        self.main.change(make, form=self)
 
 
 def _shown(value):
