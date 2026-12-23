@@ -5,7 +5,7 @@
 sesscred walks from the process that asked for a credential up to PID 1,
 works out what each process *is* (a script, a program, or a bare shell)
 and keeps the meaningful ones: the *requester chain*, which prompts show
-and requester definitions match.
+and rules are matched against (:mod:`sesscred.recognize`).
 
 Everything here is advisory: a process can forge its command line, so
 the result is used for display and for the safety-check policy, never

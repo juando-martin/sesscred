@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 0.12.2
 
 Fixes for wrong or lost passwords:
 

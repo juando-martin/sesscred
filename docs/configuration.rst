@@ -57,9 +57,13 @@ Rules: ``rules.toml``
 
 Who gets which credential is decided by the rules, in ``rules.toml``
 beside the configuration file (``~/.config/sesscred/rules.toml``). It
-has its own file because dialogs and the editor write it; comments in it
-are not kept, so use ``note``. ``sesscred rule example`` prints a
-commented one. Without the file, every request asks.
+has its own file because dialogs and the editor write it. They keep your
+comments, for which ``tomlkit`` is needed (``sesscred[edit]``). When they
+cannot be kept, the file as it was stays beside it as
+``rules.toml.bak`` (``.bak2`` and so on if there is one already), and
+sesscred says so. A ``note`` in a rule is always kept, and dialogs show
+it. ``sesscred rule example`` prints a commented file. Without
+``rules.toml``, every request asks.
 
 The rules are one list, tried in order: **the first rule that fits a
 request decides**, and when none does, ``otherwise`` does (``"ask"``
@@ -166,10 +170,12 @@ conditions it needs. What a rule leaves out fits anything.
 ``user``
    The user. A rule with ``user`` cannot decide while the user is not
    known yet (the dialog asks for it): it is decided once you type it.
+   ``{ exact = "" }`` is no user at all, as for a password alone.
 ``note``
    A note, shown with the rule.
 ``id``
-   A short name the editor and the dialogs use; sesscred adds one.
+   A name of its own, optional: sesscred adds one to each rule when it
+   has to write the file anew.
 
 Patterns have one wildcard, ``*``; ``{ exact = "..." }`` is a value with
 no wildcard. ``args`` and ``command`` as a string are matched against
@@ -750,7 +756,7 @@ The editor
 left: three for ``rules.toml``, five for ``config.toml``.
 
 The rules pages keep their changes until **Save…** at the bottom,
-which lists what the changes do in words: the rules added, removed,
+which lists what they do in words: the rules added, removed,
 moved and changed, and which recent requests would now be decided
 otherwise. A warning in red says when a password may now be given
 without asking: a recent request would get one, or an allow rule was
@@ -758,7 +764,7 @@ added or changed, or, while something allows (an allow rule, *anything
 else*, or an approved package's rule), a rule that asks or denies was
 removed, changed or moved below an allow rule, or a program a rule
 names was changed. **Show the file change** there shows exactly what will be
-written. Comments in ``rules.toml`` are kept, and a change that would
+written. Comments are kept (:ref:`rules`), and a change that would
 make the rules invalid is refused, saying why, in the line at the
 bottom. If ``rules.toml`` changed on disk meanwhile, nothing is saved:
 **Revert** reads it again, and you make your change anew. In a rule,
@@ -779,7 +785,8 @@ window. If it is not valid, the editor stays on that row and says why;
   with the changes not saved, for a recorded request (optionally with
   another password or user), as ``sesscred rule explain``.
 - **Requests** lists the recent requests (as ``sesscred requester
-  recent``) and what the rules decide for each now. **Show its rule**
+  recent``) and what the rules decide for each now. **Read again** reads
+  them again, and ``config.toml`` with them. **Show its rule**
   selects the rule that decides it; **Make a rule…** proposes the
   narrowest rule for it, as *Always…* does, placed above the rule that
   decides it now, and adds it with the action you choose. Below the
@@ -793,7 +800,8 @@ window. If it is not valid, the editor stays on that row and says why;
   or earlier show only their programs.
 - **Programs** lists the ``[program.NAME]`` tables: name, label, path,
   arguments and what dialogs say it does, and how many rules name each.
-  A program that rules name cannot be deleted.
+  A program that rules name cannot be deleted, and **New** does not take
+  a name already used: select that program to change it.
 
 The ``config.toml`` pages make one change at a time: change a form, read
 below it what the change means, and **Save…** writes it at once, after
@@ -811,9 +819,9 @@ now (in red: caching for longer, saving what you type, dialogs offering
   ``[defaults]``. Store names are checklists (ordered ones have Up and
   Down); in a block that does not set them, the default's names are
   shown ticked and greyed: **Change…** sets them in the block, to edit,
-  and **Use the default** unsets them again, a user is Any / This / No user, and a known lookup such as
-  KeePassXC is separate URL, title and login fields; unknown plug-in
-  values can still be entered as TOML. The uncommon **input** and
+  and **Use the default** unsets them again. A user is Any / This / No
+  user. A known lookup, such as KeePassXC's, has separate URL, title and
+  login fields; those of unknown plug-ins are typed as TOML. The uncommon **input** and
   **allow_session** settings are under **Advanced**, open by itself when
   the file sets one. **Try a domain** shows which block, and what
   policy, a request would get, as ``sesscred config explain``.
@@ -827,7 +835,7 @@ now (in red: caching for longer, saving what you type, dialogs offering
 - **Recognize** lists your ``[recognize.NAME]`` entries, then the
   shipped ones in grey, in the order they are tried. Select one to see
   or change it; saving a shipped one writes your copy, which replaces
-  it. **New** starts an entry, **Turn off…** writes ``off = true`` for
+  it. **New** starts an entry, with a name not in the list, **Turn off…** writes ``off = true`` for
   a shipped one, and **Remove…** takes yours out (a shipped entry of
   that name is used again). Below the form, the recorded requests the
   change would treat differently: their programs, and their decision

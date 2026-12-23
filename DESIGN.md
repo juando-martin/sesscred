@@ -1038,7 +1038,7 @@ in words who asks, from the facts, in English: *the script
 - A script is named by its path (home as `~`), a program by its name,
   with "(unverified)" when its executable could not be read.
 - The context is the origin: "run from a terminal", "run from the
-  desktop", "run from cron", "run from a service", "run over ssh".
+  desktop", "run by cron", "run from a service", "run from an ssh login".
 - Nothing left in a terminal (a shell, `bash -c`) is "a command typed in
   a terminal": sesscred cannot tell more.
 
@@ -1222,7 +1222,7 @@ and `[defaults]`. `editor/credentials.py` decides, without a toolkit;
   shapes have separate fields (such as KeePassXC URL, title and login);
   unknown plug-in lookups remain text or raw TOML.
 - Shown live: why it cannot be saved, what it gives that was not given,
-  the permission of each recorded request before and after, the change.
+  the change.
 - *What it gives* compares the policy before and after for sample
   requests: each block's domains, `*` read as `x`, with its user and with
   none; the recorded requests; one other domain. A policy gives more when
@@ -1242,13 +1242,14 @@ and `[defaults]`. `editor/credentials.py` decides, without a toolkit;
 - *Try a domain* shows the block and policy that would apply
   (`config explain`).
 - Help (`editor/help.py`, both pages): each field and button has a text,
-  shown in a tooltip when the pointer rests on it and in a line at the
-  bottom of the window while pointed at or focused (for the keyboard). The
+  shown in a tooltip when the pointer rests on it. The
   settings' texts are their descriptions in `config.py`, as `config
   example` prints them, with a few words on how to type them.
 - One unsaved change at a time: leaving a page with one asks first.
-  Changing page reads the files again; the page is shown anew only if
-  they changed.
+  Leaving it that way, Discard, Reload, Read again and every save read the
+  files again and show the pages anew. Otherwise changing page reads
+  nothing: a file changed outside is noticed when saving, and not
+  written over.
 
 ### 8.11 The settings and Cached pages
 
@@ -1256,15 +1257,14 @@ and `[defaults]`. `editor/credentials.py` decides, without a toolkit;
 schemas: `[defaults]` (on the Passwords page), `[prompt]` and `[look]`
 (Dialogs), `[session]` (Cached), and `[store.NAME]` (Stores) for each
 store, including the installed types with no table yet.
-`[recognize.NAME]` tables are shown in the change summary but edited by
-hand.
+`[recognize.NAME]` tables have their own page (§8.8).
 
 - The forms are made from the schemas (`Setting`): a check function says
   how its value is typed (`kind`: bool, text, int, choice with its
   options, list, cache), else the value is typed as TOML. A new setting,
   or a store plug-in's, appears by itself, with its description as help.
-- Finite choices and name lists use drop-downs or checklists; integer
-  settings use spinboxes.
+- Finite choices and name lists use drop-downs or checklists; numbers are
+  typed.
 - Empty is not set; beside each field is what applies then.
 - Sections have one-line explanations and human titles; defaults are
   said in words. Uncommon settings use the same Advanced fold.
@@ -1293,6 +1293,28 @@ beside it would be an error). A store that exists without a table (an installed 
 (or `-n NAME`), by domain and user, from `Cache.keys()`, which reads key
 descriptions only: the window never holds a password. Forget the
 selected entries, or all, after asking.
+
+### 8.12 Showing a change
+
+Every page shows a change the same way (`editor/summary.py`), in the
+pane under its form as it is typed, and in the dialog that asks before
+writing, whose default is no:
+
+1. What it gives that was not given (§8.10), in red, in words: "nas for
+   alice: cached until logout (was: not cached)".
+2. **What changes**, one line per setting, block or table: the file
+   before and after are parsed and compared, so comments and layout do
+   not count. Tables are named by what they are for (Defaults, Dialogs,
+   Cache, Recognize "x", Store "y"); blocks by number, domains and user;
+   added, removed and moved blocks are found by content ("Block #1 (b):
+   moved from #2"), a block whose settings changed by its domains. Values
+   longer than 200 characters are cut.
+3. **The change to the file**, the exact diff with the file named once,
+   one click away (*Show the file change*) in the dialog: what is
+   written, for whoever audits it.
+
+The words are a reading of the change, not the change: the exact text is
+always one click away before writing.
 
 ## 9. Wrong passwords: retry
 
@@ -1404,28 +1426,6 @@ before handing it out (that could lock the account).
 
 ## 10. Configuration
 
-
-### 8.12 Showing a change
-
-Every page shows a change the same way (`editor/summary.py`), in the
-pane under its form as it is typed, and in the dialog that asks before
-writing, whose default is no:
-
-1. What it gives that was not given (§8.10), in red, in words: "nas for
-   alice: cached until logout (was: not cached)".
-2. **What changes**, one line per setting, block or table: the file
-   before and after are parsed and compared, so comments and layout do
-   not count. Tables are named by what they are for (Defaults, Dialogs,
-   Cache, Recognize "x", Store "y"); blocks by number, domains and user;
-   added, removed and moved blocks are found by content ("Block #1 (b):
-   moved from #2"), a block whose settings changed by its domains. Values
-   longer than 200 characters are cut.
-3. **The change to the file**, the exact diff with the file named once,
-   one click away (*Show the file change*) in the dialog: what is
-   written, for whoever audits it.
-
-The words are a reading of the change, not the change: the exact text is
-always one click away before writing.
 ### 10.1 Goals
 
 The configuration must be easy to read and to write by hand, and later
@@ -1459,7 +1459,7 @@ backend = "keyring"   # the only backend in v0.1
 name = "default"      # cache name; -n NAME overrides it
 
 [prompt]
-ui = ["zenity", "kdialog", "yad", "tty"]   # first usable one is used
+ui = ["gtk", "zenity", "kdialog", "yad", "tty"]   # first usable one
 timeout = 120                               # seconds; then "cancel"
 
 [defaults]              # applies to every domain...
@@ -1506,7 +1506,7 @@ Top-level keys and tables:
 | --- | --- | --- |
 | `version` | integer | Optional; `1` or `2`. |
 | `[session]` | table | `backend` (string, default `"keyring"`), `name` (string, default `"default"`, `[A-Za-z0-9._-]{1,64}`). |
-| `[prompt]` | table | `ui` (list, default as above), `timeout` (seconds, default 120, 5–3600). |
+| `[prompt]` | table | `ui` (list, default as above), `timeout` (seconds, default 120, 5–3600), `details` (§7.2), `remember_requests` and `keep_requests` (§8.7). |
 | `[defaults]` | table | Any policy setting of §7. |
 | `[[credential]]` | array of tables | `domain` (pattern or list of patterns, required), `user` (string), any policy setting of §7, and one lookup key per store (`keepassxc = …`). |
 | `[recognize.NAME]` | table | `path` (or `regex`), `versions`, `role` and the role's keys (§8.3). |
@@ -1552,11 +1552,10 @@ Commands:
 - `sesscred config path` — print the file in use.
 - `sesscred config example` — print a commented example file.
 
-A later version adds commands to create and edit the file; the
-configuration module keeps a single declarative schema (key, type,
-default, help text) so that checking, `explain`, `example` and the
-future editor share it, and edits go through `tomlkit` to keep the
-user's comments and layout.
+The configuration module keeps a single declarative schema (key, type,
+default, help text), shared by checking, `explain`, `example` and the
+editor (§8.11), whose changes keep the user's comments and layout
+(§8.9). Commands to change the file may come later (§16).
 
 ### 10.6 Rules files
 
@@ -1615,7 +1614,7 @@ Commands:
 | `save DOMAIN [USER] [--to STORE]` | Save the cached credential in a store after its save form, or commit its pending save (§7a). Exit 0 saved, 1 not cached or cancelled, 3 the store failed. |
 | `run [--] COMMAND [ARG...]` | Run COMMAND with a private cache for it and its descendants (§4). |
 | `askpass PROMPT` | Same as `sesscred-askpass PROMPT` (§13). |
-| `requester [show DOMAIN [USER]\|recent\|mark\|clear\|edit]` | Show how sesscred sees the calling processes (§8.4); the recorded requests (§8.7). |
+| `requester [show DOMAIN [USER]\|recent\|mark\|clear\|edit]` | Show how sesscred sees the calling processes (§8.1 to §8.3); the recorded requests (§8.7). |
 | `rule explain DOMAIN [USER]\|approve FILE\|example` | Walk the rules for a request made from here; approve a package file; print a commented rules file (§7, §10.6). |
 | `edit` | The editor (§8.8). |
 | `config check\|explain\|path\|example` | §10.5. |
@@ -1693,8 +1692,9 @@ problem yields no suggestions and no output.
 - Extra `docs`: `sphinx ≥ 8, < 10` (§15.1).
 - Extra `edit`: `tomlkit ≥ 0.12`, for the editor's changes to the main
   file (§8.9).
-- Dialogs use whichever of `zenity`, `kdialog`, `yad` is installed;
-  the terminal dialog needs nothing.
+- Dialogs are sesscred's own with PyGObject and GTK 3 (from the system,
+  not an extra), which the editor needs too; else whichever of `zenity`,
+  `kdialog`, `yad` is installed. The terminal dialog needs nothing.
 - License GPL-3.0-or-later. Author "Juan D. Martin".
 
 ### 12.2 Package layout
@@ -1712,12 +1712,15 @@ src/sesscred/
   recognize.toml   the shipped [recognize.NAME] entries (§8.3)
   editor/          the editor: model.py, files.py, gtk_*.py (GTK3)
   process.py       /proc reading and the process chain
+  pointing.py      remembering a stored entry pointed to (§7.1b)
+  refusals.py      refused passwords and retry signals (§9)
   requester.py     the requester: facts, fingerprint, description
   wording.py       short text of dialogs, commands of sudo, ssh...
   runtime.py       private runtime directory, locks, askpass state
   cache/__init__.py  backend interface, Entry, open_cache()
   cache/keyring.py   kernel keyring backend
   cache/memory.py    in-process backend for tests
+  sources.py       the old name of stores (before 0.6), for plug-ins
   stores/__init__.py  Store, Reader, Writer, Found, plug-in registry
   stores/keepassxc.py  KeePassXC store
   stores/kpxc.py       KeePassXC browser-protocol client
@@ -1729,9 +1732,13 @@ src/sesscred/
   editor/credentials.py  the Passwords page's blocks (§8.10)
   editor/general.py     settings from the schemas (§8.11)
   editor/cached.py      the Cached page's entries (§8.11)
+  editor/recognition.py  the Recognize page, a request's processes (§8.8)
+  editor/summary.py     what a change does, in words (§8.12)
+  editor/labels.py      human names of the settings
   editor/texts.py       text shown, made safe and short
   editor/gtk_view.py    the window and the rules pages (GTK3)
   editor/gtk_config.py  the config.toml pages (GTK3)
+  editor/gtk_recognize.py  the Recognize page (GTK3)
   editor/gtk_common.py  shared widgets and dialogs
   editor/help.py        tooltip texts
   pykeyring.py          python-keyring backend (§12.11)
@@ -2259,7 +2266,7 @@ the requester description and the terminal.
   is escaped for the tool: Pango markup and backslashes for `zenity` and
   `yad`, HTML inside `<qt>…</qt>` for `kdialog`. A multi-line message
   (an ssh host-key question, say) keeps its line breaks: up to 20 lines
-  of up to 300 characters each, then `…`.
+  of up to 600 characters each, then `…`.
 - The dialog tools run without `ZENITY_*`, `DIALOG_*` and `YAD_OPTIONS`
   in their environment, since those can change exit codes, timeouts and
   buttons (an unanswered question could otherwise read as "Yes").
@@ -2492,7 +2499,7 @@ and a refusal mark; the shared mark file contains no password.
   Basic authentication): the cached password, a wrong one followed by a
   retry, and a pending save written by git's `store` into the private
   gnome-keyring.
-- Manual checklist (kept in `PROGRESS.md`): GUI dialogs, real
+- Manual checklist (the manual's *Contributing* page): GUI dialogs, real
   KeePassXC association, unlock and lookup, `sudo -A` with a wrong
   password first, `ssh` password and passphrase prompts, password typers.
 - Style: `black` (line length 79) and `pycodestyle`, as in

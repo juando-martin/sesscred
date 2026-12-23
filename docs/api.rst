@@ -19,7 +19,8 @@ provisional are announced in the release notes before release.
    * - ``sesscred-askpass``: prompts recognised and domains produced
        (``HOST[sudo]``, ``host[ssh]``, ``/path/key[ssh]``)
      - Provisional
-   * - Configuration file format, version 1
+   * - Configuration file formats: ``config.toml``, ``rules.toml`` and
+       ``rules.d``
      - Provisional
    * - Library functions, :class:`~sesscred.Credential`,
        :class:`~sesscred.EntryInfo` and the exceptions on this page

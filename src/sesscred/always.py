@@ -2,9 +2,9 @@
 # Copyright (C) 2026 Juan D. Martin
 """Rules made from a confirmation: "Always…" (DESIGN §7.1a, §7b.10).
 
-Until sesscred has its own dialog, "Always…" proposes the narrowest
-rule for the request: its outermost program with exactly its arguments,
-the tool with exactly its command, the origin, the domain and the user.
+"Always…" proposes the narrowest rule for the request: its outermost
+program with exactly its arguments, the tool with exactly its command,
+the origin, the domain and the user.
 The rule goes just above the rule that decided the request, or at the
 end of ``rules.toml`` when that rule is in a package file or none did.
 It is shown, with any warning, before it is added, and added only by a

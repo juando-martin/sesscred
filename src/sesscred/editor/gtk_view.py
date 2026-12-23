@@ -5,8 +5,10 @@ page at a time.
 
 The Rules, Requests and Programs pages show and change ``rules.toml``
 through :class:`~sesscred.editor.rules_edit.RulesEditor`; their changes
-are kept until **Save…**. The Passwords, Stores, Dialogs and Cached
-pages (:mod:`sesscred.editor.gtk_config`) change ``config.toml``, one
+are kept until **Save…**, and a form changed and not applied is applied
+before anything that would drop it. The Passwords, Stores, Dialogs,
+Cached (:mod:`sesscred.editor.gtk_config`) and Recognize
+(:mod:`sesscred.editor.gtk_recognize`) pages change ``config.toml``, one
 change at a time. Text is always set as plain text, never as markup:
 rules, programs and command lines may hold anything.
 """

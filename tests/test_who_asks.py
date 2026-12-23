@@ -369,10 +369,10 @@ def test_a_real_exec_is_seen():
     try:
         deadline = time.monotonic() + 10
         before = read_process(p.pid)
-        while "read" not in str(before.argv):
+        # Settled: a reading in the middle of its first exec mixes both.
+        while "read" not in str(before.argv) or not unchanged(before):
             assert time.monotonic() < deadline
             before = read_process(p.pid)
-        assert unchanged(before)
         p.stdin.write(b"\n")
         p.stdin.flush()
         while unchanged(before):

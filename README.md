@@ -19,8 +19,9 @@ $ sudo -A systemctl restart nginx     # with SUDO_ASKPASS=sesscred-askpass
 - **Once per session.** The cache is the kernel session keyring: it is
   shared by everything you start from your login and disappears when
   you log out. Passwords are never written to disk.
-- **Password manager first.** KeePassXC is asked before you are (more
-  stores can be added as plug-ins).
+- **Password manager first.** KeePassXC, the desktop keyring or a tool
+  such as `pass` is asked before you are (more stores can be added as
+  plug-ins).
 - **You decide who gets what.** A credential can require your approval
   before it is released, also from the cache; the dialog shows which
   program is asking. Rules allow, ask or deny by program, arguments,
@@ -199,7 +200,9 @@ stores a cached credential at any time.
 **Password-manager tools.** A `[store.NAME]` with `type = "command"`
 runs a tool such as `pass`, `rbw` or `op` (`get = ["pass", "show",
 "{lookup}"]`, optionally a `save` command), without a shell and with
-passwords only on its standard input and output.
+passwords only on its standard input and output. For `pass`, set
+`save_input = "entry"` too, so that correcting a password keeps the
+entry's other lines.
 
 **git and Python programs.** `git config --global credential.helper
 sesscred` makes git ask sesscred (and tell it when a password worked or
