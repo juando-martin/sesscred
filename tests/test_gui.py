@@ -335,7 +335,25 @@ def fake_tools(tmp_path, monkeypatch):
 
 
 def test_dialog_window_is_activated(fake_tools):
-    _, log = fake_tools
+    bin_dir, log = fake_tools
+    # The dialog stays open until its window is activated, as a real one
+    # does: once it ends, the search for its window is stopped.
+    zenity = bin_dir / "zenity"
+    zenity.write_text(
+        zenity.read_text()
+        .replace(
+            "time.sleep(0.3)",
+            "end = time.monotonic() + 20\n"
+            "def activated():\n"
+            "    try:\n"
+            f"        return 'windowactivate' in open({str(log)!r}).read()\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "while not activated() and time.monotonic() < end:\n"
+            "    time.sleep(0.02)\n",
+        )
+        .replace("\n; print", "\nprint")
+    )
     status, out = gui.ZenityPrompter().run(["--info"], REQ)
     assert (status, out) == (0, "answer\n")
     calls = log.read_text().splitlines()
