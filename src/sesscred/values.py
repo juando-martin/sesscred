@@ -307,6 +307,24 @@ def display(text, limit=200):
     return out
 
 
+def whole(text):
+    """Make untrusted text safe to show without hiding any of it: nothing
+    is cut, and what :func:`display` replaces is written as ``\\uXXXX``.
+
+    Args:
+        text: The text.
+
+    Returns:
+        str: The safe text.
+    """
+    return "".join(
+        ch if unicodedata.category(ch) not in _UNSAFE
+        else f"\\u{ord(ch):04x}" if ord(ch) < 0x10000
+        else f"\\U{ord(ch):08x}"
+        for ch in text
+    )  # fmt: skip
+
+
 def cut(text, limit=100):
     """Make untrusted text safe to show, and cut it saying how much is
     missing.

@@ -59,6 +59,12 @@ class Subject:
     #: What is typed, ``"password"`` or ``"passphrase"`` (decided from
     #: the whole domain, which :attr:`domain` may have cut).
     secret: str = "password"
+    #: The question of the program that asks, when the user's
+    #: configuration says which password it means; else None.
+    question: Optional[str] = None
+    #: What the user must know before answering, such as a file not
+    #: approved that makes this be asked; else None.
+    notice: Optional[str] = None
 
 
 @dataclass(frozen=True)

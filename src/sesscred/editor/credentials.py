@@ -13,8 +13,8 @@ import tomllib
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..config import POLICY, explain
-from ..values import Pattern, display, format_duration
+from ..config import POLICY, explain, how_to_approve, not_approved
+from ..values import Pattern, display, format_duration, whole
 from .files import Refused
 from .mainfile import BLOCKS, MainFile, toml_value
 
@@ -232,15 +232,77 @@ def _covers(patterns, pattern):
     return False
 
 
+def _title(b):
+    title = ", ".join(display(p.text, 60) for p in b.domains)
+    if b.user is not None:
+        title += f"  ({display(b.user, 40) or 'no user'})"
+    return title
+
+
 def blocks(cfg):
-    """The blocks (:class:`Block`) of a valid configuration."""
+    """The blocks (:class:`Block`) of a valid configuration that can be
+    changed here: the configuration file's, which come first."""
     gone = hidden(cfg)
-    out = []
+    return [
+        Block(i, _title(b), i in gone)
+        for i, b in enumerate(cfg.blocks)
+        if b.file is None
+    ]
+
+
+@dataclass(frozen=True)
+class Shown:
+    """A block of ``credentials.d``, or a question, which the editor
+    shows but does not change."""
+
+    #: As listed.
+    title: str
+    #: Its name and file.
+    name: str
+    #: Its settings and what to know about it, for display.
+    lines: tuple
+    #: True if it has no effect as it is.
+    grey: bool = False
+
+
+def shown(cfg):
+    """What the configuration has that is not changed here
+    (:class:`Shown`): the blocks of ``credentials.d``, then every
+    question."""
+    gone, out = hidden(cfg), []
     for i, b in enumerate(cfg.blocks):
-        title = ", ".join(display(p.text, 60) for p in b.domains)
-        if b.user is not None:
-            title += f"  ({display(b.user, 40) or 'no user'})"
-        out.append(Block(i, title, i in gone))
+        if b.file is None:
+            continue
+        lines = _table_lines(b.raw)
+        if not b.approved:
+            lines.append(not_approved(b.file))
+        title = _title(b) + ("" if b.approved else "  (not approved)")
+        out.append(Shown(title, f"Block #{b.index} of "
+                         f"{display(b.file, 120)}", tuple(lines),
+                         i in gone))  # fmt: skip
+    for q in cfg.questions:
+        where = f" of {display(q.file, 120)}" if q.file else ""
+        lines = _table_lines(q.raw)
+        if not q.approved:
+            lines.append(
+                f"{display(q.file, 120)} is not approved, so this question "
+                f"gets a plain window. {how_to_approve(q.file)}"
+            )
+        out.append(Shown(f"Question: {display(q.regex.pattern, 80)}",
+                         f"Question #{q.index}{where}", tuple(lines),
+                         not q.approved))  # fmt: skip
+    return out
+
+
+def _table_lines(table):
+    """A table's keys and values, whole, for display."""
+    out = []
+    for key, value in table.items():
+        try:
+            value = toml_value(value)
+        except (TypeError, ValueError):  # a plug-in's setting
+            value = repr(value)
+        out.append(f"{whole(key)} = {whole(value)}")
     return out
 
 

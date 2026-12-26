@@ -242,6 +242,96 @@ main one does: leaving it out could lose a ``deny``. Files starting with
 A configuration file given with ``-c`` or ``$SESSCRED_CONFIG`` uses the
 ``rules.toml`` and ``rules.d`` beside it.
 
+Questions of other programs: ``[[question]]``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``sesscred-askpass`` knows the questions of ``sudo`` and ``ssh``. Any
+other program that asks through an askpass helper gets a plain window: no
+store is asked, and nothing is kept. A ``[[question]]`` in
+``config.toml`` says which password its question means::
+
+   [[question]]
+   text = '''backup: passphrase of (?P<path>/.+), to .+:'''
+   domain = "{path}[backup]"
+
+   [[credential]]
+   domain = "*[backup]"
+   stores = ["keepassxc"]
+   keepassxc = { url = "https://backup.example.com", title = "Backup" }
+   cache = false
+
+``text``
+   A regular expression (Python's) that the whole question must match,
+   without the spaces around it. ``(?P<path>/.+)`` is a group named
+   ``path``. Write it between ``'''``, so that ``\`` needs no doubling.
+``domain``
+   The domain of the password; ``{path}`` is what the group captured. It
+   must end with a word of your own in brackets, other than ``[sudo]``,
+   ``[ssh]`` and ``[http]``, so that no question leads to a password meant
+   for something else.
+``user``
+   The user, a text or ``{group}``. By default, your login name.
+
+The questions of ``sudo`` and ``ssh`` come first; then the first
+``[[question]]`` that matches decides. See what a question becomes, without
+asking or handing out anything, with::
+
+   sesscred config question 'backup: passphrase of /srv/data, to nas:'
+
+A question only says *which* password is meant. Any program can print the
+same words, so the rules, the cache and the stores apply as always, and
+the dialogs show the question itself.
+
+The plain window is used, and says why, if a group captured nothing, a
+``*``, a line break or a character that cannot be seen; if the question is
+longer than 4096 characters; or if comparing it takes more than 2 seconds.
+
+**Saving.** With ``save``, you are offered to save what you type. sesscred
+cannot tell whether these programs accepted it, so the form says so and
+suggests saving at once. If you choose *when it works* instead, it is
+saved when another process gets it from the cache, or when you run
+``sesscred save DOMAIN USER``. With ``cache = false`` it can only be saved
+at once.
+
+**A wrong password.** The same question from the same process within 10
+minutes means that the last answer was wrong, and you are asked. A program
+that ends instead is a new process next time, and gets the same password
+again. Correct it in its store, then forget the cached one, if any::
+
+   sesscred forget '/srv/data[backup]' alice
+
+Further credentials: ``credentials.d``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``~/.config/sesscred/credentials.d/*.toml`` hold more ``[[credential]]``
+and ``[[question]]`` tables, and nothing else: one file per package, or
+per program. Those of ``config.toml`` are tried first, then each file's in
+order of name. The files must be yours and not writable by group or
+others, and a problem in one stops sesscred.
+
+A file counts once you approve it, whether you or a package wrote it::
+
+   sesscred config approve 50-backup.toml
+
+which shows its tables first; without a name it goes through every file
+that waits. Approval is kept in ``rules.toml`` with the file's checksum: a
+changed file must be approved again. ``sesscred config check`` lists the
+files and those that wait.
+
+**Any edit counts**, your own too, even of a comment: approve the file
+again after it, or what depends on it stops. Until then its questions get
+the plain window, and a password that one of its ``[[credential]]`` tables
+is for can only be typed: it is not looked up, kept or saved. A script with
+nobody there to type gets no password. The dialogs say which file is not
+approved and how to approve it; without a dialog, the warnings do. The
+editor shows it above its pages. Tables in ``config.toml`` never need
+approval. Ignoring the file would be
+worse: ``[defaults]`` could look the password up, or offer to save it,
+where the file says not to. So a file that waits with ``domain = "*"``
+stops the stores for every domain that ``config.toml`` has no table for.
+
+The editor shows these tables, but does not change them.
+
 Recognizing programs: ``[recognize.NAME]``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

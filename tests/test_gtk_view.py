@@ -595,3 +595,55 @@ def test_read_again_shows_the_configuration_as_it_is(
 ):
     config = '[[credential]]\ndomain = "one"\ncache = "1h"\n'
     run(AGAIN, write_config(config, rules=TEXT))
+
+
+SHOWN = FORMS + r"""
+p = w.passwords
+w.stack.set_visible_child(p)
+before = open(w.model.path).read()
+rows = [(r[1], r[3]) for r in p.store_]
+assert rows == [
+    ("Defaults for every password", False), ("one", False),
+    ("*[backup]  (not approved)", False),
+    ("Question: backup: passphrase of (?P<path>/.+):", True),
+], rows
+def look(index):
+    p.select(index); spin()
+    texts = [c.get_text() for c in p.area.get_children()]
+    if os.environ.get("SHOT"):
+        win = w.get_window()
+        pb = Gdk.pixbuf_get_from_window(
+            win, 0, 0, win.get_width(), win.get_height())
+        pb.savev(os.path.join(os.environ["SHOT"], f"shown{-index}.png"),
+                 "png", [], [])
+    return p.title.get_text(), "\n".join(texts)
+said = w.waiting.get_text()
+assert w.waiting.get_visible() and "config approve 50-backup.toml" in said
+title, text = look(-2)
+assert title == "Block #1 of credentials.d/50-backup.toml"
+assert "cache = false" in text and "is not approved" in text, text
+assert not any(p.buttons[b].get_sensitive() for b in ("remove", "up", "down"))
+assert not p.save() and not p.remove() and not p.move(-1)
+title, text = look(-3)
+assert title.startswith("Question #1 of") and "plain window" in text
+# The last block that can be changed does not move below them.
+p.select(0); spin()
+assert not p.buttons["down"].get_sensitive() and p.draft is not None
+assert open(w.model.path).read() == before and not raised and not errors
+w.destroy()
+print("GTK OK")
+"""
+
+
+def test_credentials_d_is_shown(write_config, isolated_env):
+    path = write_config('[[credential]]\ndomain = "one"\n', rules=TEXT)
+    directory = path.parent / "credentials.d"
+    directory.mkdir(mode=0o700)
+    file = directory / "50-backup.toml"
+    file.write_text(
+        "[[question]]\ntext = 'backup: passphrase of (?P<path>/.+):'\n"
+        'domain = "{path}[backup]"\n'
+        '[[credential]]\ndomain = "*[backup]"\ncache = false\n'
+    )
+    file.chmod(0o600)
+    run(SHOWN, path)

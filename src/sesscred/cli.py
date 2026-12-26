@@ -335,6 +335,27 @@ def build_parser():
         "resulting policy, with the origin of each value.",
     )  # fmt: skip
     _domain_user(c)
+    c = csub.add_parser(
+        "question", parents=[common],
+        help="show which password a question means",
+        description="Show what sesscred-askpass makes of a question: the "
+        "[[question]] that matches, the password it means and the policy "
+        "for it. Nothing is asked, looked up or handed out. Exits 1 if "
+        "it cannot tell the password.",
+    )  # fmt: skip
+    c.add_argument("text", metavar="TEXT",
+                   help="the question, as the program asks it")  # fmt: skip
+    c = csub.add_parser(
+        "approve", parents=[common],
+        help="show and approve files of credentials.d",
+        description="Show the credentials and questions of a file of "
+        "credentials.d, then approve it: until then they can only be "
+        "typed. Without FILE, every file that is not approved, one by one.",
+    )  # fmt: skip
+    c.add_argument("file", metavar="FILE", nargs="?",
+                   help="its name, e.g. 50-backup.toml")  # fmt: skip
+    c.add_argument("-y", "--yes", action="store_true",
+                   help="approve FILE without asking")  # fmt: skip
     csub.add_parser("path", parents=[common], help="show the file in use")
     csub.add_parser("example", parents=[common],
                     help="print a commented example")  # fmt: skip
@@ -822,7 +843,7 @@ def _approve(cfg, name, yes):
 
 
 def cmd_config(args):
-    """``config check|explain|path|example``.
+    """``config check|explain|question|approve|path|example``.
 
     ``check`` exits 0 when there is no file at the default location
     (defaults apply) and 2 on any problem.
@@ -830,6 +851,7 @@ def cmd_config(args):
     from .config import (
         EXAMPLE,
         config_path,
+        describe_credential_files,
         describe_rule_files,
         describe_stores,
         explain,
@@ -865,19 +887,139 @@ def cmd_config(args):
         cfg = load(target)
         if cfg.path is None:
             print(f"No file at {path}: built-in defaults apply.")
-            for line in describe_rule_files(cfg):
+            for line in describe_credential_files(cfg) + describe_rule_files(
+                cfg
+            ):
                 print(line)
             return EXIT_OK
         print(f"{path}: OK")
-        for line in describe_stores(cfg) + describe_rule_files(cfg):
+        for line in (
+            describe_stores(cfg)
+            + describe_credential_files(cfg)
+            + describe_rule_files(cfg)
+        ):
             print(line)
         return EXIT_OK
     cfg = load(getattr(args, "config", None))
+    if args.action == "approve":
+        return _approve_credentials(cfg, args.file, args.yes)
+    if args.action == "question":
+        return _question(cfg, args.text)
     from .values import check_domain, check_user
 
     for line in explain(cfg, check_domain(args.domain), check_user(args.user)):
         print(line)
     return EXIT_OK
+
+
+def _question(cfg, prompt):
+    """``config question TEXT``: what the askpass helper makes of it."""
+    import shlex
+
+    from .askpass import SSH_KEY, classify, configured
+    from .config import explain
+    from .questions import NoAnswer
+    from .values import display
+
+    kind = classify(prompt, None, {})
+    if kind.action == "confirm":
+        print("Known question of ssh: yes or no; no password is meant.")
+        return EXIT_OK
+    if kind.action == "password":
+        print("Known question of sudo or ssh.")
+        if SSH_KEY.fullmatch(prompt.strip()) and kind.domain[0] != "/":
+            print("The key's path is relative, and the folder of the program "
+                  "that asks is not known here. Write the question with the "
+                  "whole path of the key.")  # fmt: skip
+            return EXIT_NONE
+    else:
+        try:
+            kind = configured(prompt, cfg.questions)
+        except NoAnswer as e:
+            print(f"No stored password is used: {e}")
+            print("It is asked in a plain window, and nothing is kept.")
+            return EXIT_NONE
+        if kind.action == "text":
+            print("No question matches: it is asked in a plain window, and "
+                  "nothing is looked up or kept.")  # fmt: skip
+            return EXIT_NONE
+        print(f"Matching question: {kind.question.describe()}")
+    for line in explain(cfg, kind.domain, kind.user):
+        print(line)
+    what = f"{shlex.quote(kind.domain)} {shlex.quote(kind.user)}"
+    print("If the password given is wrong: correct it in its store, then run")
+    print(f"  sesscred forget {display(what, 600)}")
+    return EXIT_OK
+
+
+def _show_tables(f):
+    """Print the blocks and questions of a file of ``credentials.d``,
+    whole: approving it approves all of them."""
+    from .config import FILE_KEYS
+    from .rulefiles import toml_value
+    from .values import display, whole
+
+    print(f"{display(f.name, 300)} (SHA-256 {f.digest}):")
+    for key in FILE_KEYS:
+        for table in f.data.get(key, []):
+            print(f"  [[{key}]]")
+            for name, value in table.items():
+                try:
+                    value = toml_value(value)
+                except TypeError:  # a plug-in's setting, say a float
+                    value = repr(value)
+                print(f"    {whole(name)} = {whole(value)}")
+
+
+def _approve_credentials(cfg, name, yes):
+    """``config approve [FILE]``: show files of ``credentials.d``, then
+    approve them, each after asking."""
+    from . import rulefiles
+    from .config import CREDENTIALS_DIR
+    from .values import display
+
+    rs = cfg.rules
+    directory = rs.path.parent / CREDENTIALS_DIR
+    if name is None:
+        if yes:
+            raise UsageError("--yes needs the name of the file")
+        files = cfg.waiting_files()
+        if not files:
+            print("No file is waiting for approval.")
+            return EXIT_OK
+    else:
+        wanted = f"{CREDENTIALS_DIR}/{os.path.basename(name)}"
+        files = [f for f in cfg.credential_files if f.name == wanted]
+        if not files:
+            names = ", ".join(
+                display(f.name.partition("/")[2], 80)
+                for f in cfg.credential_files
+            )
+            raise UsageError(
+                f"no such file in {directory}"
+                + (f"; there are: {names}" if names else "")
+            )
+    expected, status = rs.digest, EXIT_OK
+    for f in files:
+        _show_tables(f)
+        if f.approved:
+            print("Already approved.")
+            continue
+        if not yes:
+            if not sys.stdin.isatty():
+                raise UsageError("approve needs a terminal, or FILE and --yes")
+            answer = input("Approve this file? [y/N] ").strip().lower()
+            if answer not in ("y", "yes"):
+                print("Not approved.")
+                status = EXIT_NONE
+                continue
+        new = rulefiles.approve(rs.path.parent, f.name, f.digest, expected)
+        expected = new.digest
+        print("Approved.")
+        lost = rulefiles.comments_lost(new)
+        if lost:
+            print(lost + ".")
+    return status
 
 
 def cmd_completion(args):

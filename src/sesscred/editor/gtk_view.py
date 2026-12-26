@@ -20,6 +20,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Pango  # noqa: E402
 
+from ..config import describe_waiting  # noqa: E402
 from ..recognize import ORIGINS  # noqa: E402
 from ..recent import UNANSWERED  # noqa: E402
 from ..values import display  # noqa: E402
@@ -105,6 +106,12 @@ class Window(Gtk.Window):
             StoresPage,
         )
 
+        #: The files not approved, always in sight while there are any.
+        self.waiting = label(wrap=True)
+        self.waiting.set_margin_start(PAD)
+        self.waiting.set_margin_end(PAD)
+        self.waiting.set_no_show_all(True)
+        outer.pack_start(self.waiting, False, False, 0)
         body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         outer.pack_start(body, True, True, 0)
         self.stack = Gtk.Stack()
@@ -174,12 +181,21 @@ class Window(Gtk.Window):
 
     def refresh(self, note=""):
         """Show the rules as they are now on every rules page."""
+        self.show_waiting()
         for page in self.rule_pages:
             page.refresh()
         self.states()
         if not note and self.editor.dirty():
             note = "Changes to the rules not saved."
         self.status.set_text(note)
+
+    def show_waiting(self):
+        """Say which files are not approved, and what that changes."""
+        lines = []
+        if self.model.cfg is not None:
+            lines = describe_waiting(self.model.cfg)
+        self.waiting.set_text("\n".join(lines))
+        self.waiting.set_visible(bool(lines))
 
     def states(self):
         """Save and Revert can be used if the rules were changed, or a

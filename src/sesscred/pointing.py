@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .errors import SesscredError
+from .values import display
 
 #: The block keys that are not settings or lookups.
 _PLACE = ("domain", "user")
@@ -47,17 +48,27 @@ class Remembering:
     #: The other requests it changes, in words ("requests for nas that
     #: name no user"); empty if none.
     affects: tuple = field(default=())
+    #: The files of ``credentials.d`` when it was planned
+    #: (:class:`~sesscred.config.CredentialFile`), and their approval.
+    files: tuple = ()
 
     def save(self):
         """Write it, if the file is still what was read.
 
         Raises:
             sesscred.errors.SesscredError: It changed, or cannot be
-                written.
+                written; or a file of ``credentials.d`` was added, removed,
+                changed, or approved since: the block comes before theirs,
+                and could now override one that the user has not seen.
         """
         from .editor.files import Changed, Refused
 
         try:
+            now = self.edit.config(self.path).credential_files
+            changed = {f.name for f in {*now} ^ {*self.files}}
+            if changed:
+                names = display(", ".join(sorted(changed)), 300)
+                raise Changed(f"{names} changed meanwhile")
             self.edit.save(self.path)
         except (Changed, Refused) as e:
             raise SesscredError(str(e)) from None
@@ -95,19 +106,30 @@ def plan(config, res, user, store, lookup) -> Optional[Remembering]:
         # the dialog was open.
         requested = res.user if res.user_origin == "request" else None
         asked = list(before.resolve(res.domain, requested).policy.stores)
-        own = None
-        if b is not None:
-            own = dict(edit.data.get("credential", [])[b.index - 1])
+        own, place = None, None
+        if b is not None and b.file is not None:
+            # Of credentials.d, which is not changed here: a copy at the
+            # end of the main file, whose blocks come first. Only of an
+            # approved file, and as it is now.
+            source = next(
+                f for f in before.credential_files if f.name == b.file
+            )
+            if source not in config.credential_files or not source.approved:
+                return None
+            own = dict(b.raw)
+        elif b is not None:
+            place = b.index - 1
+            own = dict(edit.data.get("credential", [])[place])
         if (
-            own is not None
+            place is not None
             and own.get("domain") in (res.domain, [res.domain])
             and own.get("user") == user
         ):
-            edit.set(("credential", b.index - 1), store, lookup)
+            edit.set(("credential", place), store, lookup)
             table = dict(own, **{store: lookup})
             if store not in asked:
                 stores = [*asked, store]
-                edit.set(("credential", b.index - 1), "stores", stores)
+                edit.set(("credential", place), "stores", stores)
                 table["stores"] = stores
         else:
             table = {"domain": res.domain}
@@ -119,13 +141,13 @@ def plan(config, res, user, store, lookup) -> Optional[Remembering]:
             table[store] = lookup
             if store not in asked:
                 table["stores"] = [*asked, store]
-            edit.add_block(table, None if b is None else b.index - 1)
+            edit.add_block(table, place)
         after = edit.config(path)  # still valid
     except (Refused, OSError, UnicodeDecodeError, LookupError, TypeError):
         return None
     affects = _affects(before, after, res.domain, user, requested)
     return Remembering(path, toml_table(("credential", 0), table), edit,
-                       affects)  # fmt: skip
+                       affects, before.credential_files)  # fmt: skip
 
 
 def _same_block(cfg, block, res):
@@ -135,8 +157,8 @@ def _same_block(cfg, block, res):
     now = cfg.resolve(res.domain, requested).block
     if block is None or now is None:
         return block is None and now is None
-    return (now.index, now.domains, now.user) == (
-        block.index, block.domains, block.user,
+    return (now.file, now.index, now.domains, now.user) == (
+        block.file, block.index, block.domains, block.user,
     )  # fmt: skip
 
 

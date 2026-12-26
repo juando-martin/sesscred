@@ -471,6 +471,10 @@ class PasswordsPage(ConfigPage):
 
     #: The list's row of ``[defaults]``.
     DEFAULTS = -1
+    #: The first row of those only shown
+    #: (:func:`sesscred.editor.credentials.shown`); the next ones count
+    #: down.
+    SHOWN = -2
 
     def __init__(self, main):
         super().__init__(main)
@@ -534,6 +538,7 @@ class PasswordsPage(ConfigPage):
     # The list ---------------------------------------------------------------
 
     def refresh(self):
+        self.main.show_waiting()
         self.loading = True
         self.store_.clear()
         cfg = self.model.cfg
@@ -544,6 +549,8 @@ class PasswordsPage(ConfigPage):
                 title = b.title + ("  (never used)" if b.hidden else "")
                 self.store_.append([str(b.index + 1), title, b.index,
                                     b.hidden])  # fmt: skip
+            for i, s in enumerate(C.shown(cfg)):
+                self.store_.append(["", s.title, self.SHOWN - i, s.grey])
         self.loading = False
         self.shown = None
         self.title.set_text("")
@@ -566,7 +573,8 @@ class PasswordsPage(ConfigPage):
         return None if it is None else model[it][2]
 
     def count(self):
-        return len(self.store_) - 1
+        """How many blocks can be changed."""
+        return sum(row[2] >= 0 for row in self.store_)
 
     def buttons_state(self):
         chosen = self.chosen()
@@ -614,6 +622,14 @@ class PasswordsPage(ConfigPage):
                 self, draft, lambda s: s.where == ("defaults",)
             )
             self.put(draft, form.widget, "Defaults for every password")
+            return
+        if index is not None and index <= self.SHOWN:
+            item = C.shown(self.model.cfg)[self.SHOWN - index]
+            self.clear("\n".join([
+                *item.lines, "", "It is only shown here: change it in its "
+                "file with a text editor.",
+            ]))  # fmt: skip
+            self.title.set_text(item.name)
             return
         draft = C.BlockDraft.of(self.model, index)
         widget = self.block_form(draft)

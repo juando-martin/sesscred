@@ -138,7 +138,8 @@ BLOCKS = {
     "request takes its settings from the first block whose domain, and "
     "user if it has one, match; else from [defaults]. Grey: an earlier "
     "block takes every request this one could have, so it is never "
-    "used. Select one to change it.",
+    "used. Select one to change it. After them, those of credentials.d "
+    "and the [[question]] tables, which are only shown here.",
     "add": "Write a new block. It is added last, so earlier blocks that "
     "match the same domains still come first: move it up if needed.",
     "remove": "Remove the selected block, after showing what changes.",

@@ -346,7 +346,7 @@ def short(requester, wants, ruling=None):
     return _lines(*_parts(requester, ruling), wants)
 
 
-def subject(requester, user, domain, ruling=None):
+def subject(requester, user, domain, ruling=None, question=None):
     """Return who asks, and for what, as a
     :class:`~sesscred.ui.base.Subject`.
 
@@ -355,6 +355,8 @@ def subject(requester, user, domain, ruling=None):
         user: The user; None when the dialog asks for one.
         domain: The domain.
         ruling: The :class:`~sesscred.rules.Ruling`, if known.
+        question: The prompt that a ``[[question]]`` recognised, or
+            None.
     """
     from .ui.base import Subject
 
@@ -368,6 +370,7 @@ def subject(requester, user, domain, ruling=None):
         own_text=own,
         started_by=started_by,
         secret=secret_word(domain),
+        question=None if question is None else cut(question, 300),
     )
 
 
@@ -390,10 +393,15 @@ def wants(subject):
 def lines(subject):
     """Return the lines of a short dialog for a
     :class:`~sesscred.ui.base.Subject`, as :func:`short` does."""
-    return _lines(
+    out = _lines(
         subject.who, subject.marks, subject.doing, subject.own_text,
         subject.started_by, wants(subject),
     )  # fmt: skip
+    if subject.question is not None:
+        out.append(f"Its question: “{subject.question}”")
+    if subject.notice is not None:
+        out.append(subject.notice)
+    return out
 
 
 def _lines(who, marks, doing, own, started_by, wants):

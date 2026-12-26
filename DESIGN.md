@@ -1379,9 +1379,12 @@ answer that cannot be recorded still counts. If the cache meanwhile
 holds another password (another program retried), that one is given:
 it was not the one refused.
 
-`handed.json` holds one record per domain, user and asker identity:
+`handed.json` holds one record per domain, user, asker identity and
+`[[question]]` (§13.4), for 10 minutes, though only the first 60 seconds
+make sesscred ask:
 time, origin, item label and reference, a keyed digest, and whether the
-user said it was right. It never contains a password. Old records and
+user said it was right (that very password: another one handed out later
+is not). It never contains a password. Old records and
 dead processes are purged; a record marked right remains only while its
 process lives. The file has a short lock of its own, held only to read
 and write it, so a cache hit never waits behind another query's dialog.
@@ -1512,6 +1515,7 @@ Top-level keys and tables:
 | `[prompt]` | table | `ui` (list, default as above), `timeout` (seconds, default 120, 5–3600), `details` (§7.2), `remember_requests` and `keep_requests` (§8.7). |
 | `[defaults]` | table | Any policy setting of §7. |
 | `[[credential]]` | array of tables | `domain` (pattern or list of patterns, required), `user` (string), any policy setting of §7, and one lookup key per store (`keepassxc = …`). |
+| `[[question]]` | array of tables | `text`, `domain` (required) and `user`: which password an askpass prompt means (§13.4). |
 | `[recognize.NAME]` | table | `path` (or `regex`), `versions`, `role` and the role's keys (§8.3). |
 | `[store.NAME]` | table | Settings of that store (§12.8 for KeePassXC). |
 
@@ -1552,6 +1556,13 @@ Commands:
 - `sesscred config explain DOMAIN [USER]` — show which block matches,
   the resulting policy with the origin of each value
   (block / defaults / built-in), and the store lookups.
+- `sesscred config question TEXT` — show which `[[question]]` matches a
+  prompt, and `config explain` for the domain and user it means. Asks,
+  looks up and hands out nothing; exits 1 if it cannot tell the
+  password (also for a relative ssh key path, which only the helper can
+  complete).
+- `sesscred config approve [FILE]` — show and approve files of
+  `credentials.d` (§10.7).
 - `sesscred config path` — print the file in use.
 - `sesscred config example` — print a commented example file.
 
@@ -1592,6 +1603,44 @@ use, whichever it is (`rulefiles.py`; §7b.5, §7b.6).
 - `config.toml` is compared and replaced under the same lock
   (`.rules.lock`, beside it).
 
+### 10.7 `credentials.d`
+
+`credentials.d/*.toml`, beside the configuration file in use, hold only
+`[[credential]]` and `[[question]]` tables. They are read in file-name
+order after the main file's, with the checks of `rules.d` (§10.6): a
+problem in one stops sesscred.
+
+- Approval is by content, in `rules.toml`'s `[approved]` under
+  `credentials.d/NAME`, for every file: the user's own cannot be told from
+  a package's (same owner, same directory). `sesscred config approve
+  [FILE]` shows a file and records it.
+- A file not approved is not ignored, since `[defaults]` would then look
+  up, or offer to save, what the file keeps out of a store. Its blocks
+  still match, and give nothing but typing: no store, cache, save, "Use a
+  stored entry", nor the block's user (`Resolution.waiting`). Its questions
+  still match, and give the plain dialog.
+- The user must know whenever a file not approved changes what happens:
+  the typing dialog, the plain dialog and a confirmation asked only because
+  a `rules.d` file is not approved name the file and the command that
+  approves it, not behind Details (`Subject.notice`); so do the warnings, for
+  requests without a dialog, and the editor, above its pages.
+- "Use a stored entry" (§7.1b) never changes these files, which would need
+  a new approval: it copies the block to the end of the main file, whose
+  blocks come first. Nothing is remembered if any of these files was added,
+  changed, removed or approved since the dialog showed the block: it could
+  override one that the user has not seen.
+- A pending save (§7a) is written by the configuration as its files are at
+  that moment, read again, not as the command read them when it started. It
+  keeps the user that was requested, and what tells the place the form was
+  for (a digest of the store's type and settings and of the lookup). While
+  the block's file is not approved, or the configuration cannot be read, the
+  save waits; if the block names another store, entry or store settings, it
+  is dropped with a warning. This holds for the main file's blocks too. A
+  pending save made by 0.12 has neither, so only the approval is checked; it
+  ends with the login session.
+- `config approve` shows every value whole, and characters that cannot be
+  seen as `\uXXXX`: the approval is of the whole file. The editor shows their tables, read-only.
+
 ## 11. Command-line interface
 
 ```
@@ -1620,7 +1669,7 @@ Commands:
 | `requester [show DOMAIN [USER]\|recent\|mark\|clear\|edit]` | Show how sesscred sees the calling processes (§8.1 to §8.3); the recorded requests (§8.7). |
 | `rule explain DOMAIN [USER]\|approve FILE\|example` | Walk the rules for a request made from here; approve a package file; print a commented rules file (§7, §10.6). |
 | `edit` | The editor (§8.8). |
-| `config check\|explain\|path\|example` | §10.5. |
+| `config check\|explain\|question\|approve\|path\|example` | §10.5, §10.7, §13.4. |
 | `completion install [--alias NAME]... [--dry-run]` | Install Bash completion (§11.2). |
 
 `get` output formats (`--format`):
@@ -1711,6 +1760,7 @@ src/sesscred/
   rules.py         rules, programs, the walk, warnings (§7)
   rulefiles.py     rules.toml and rules.d: reading, approving, writing
   always.py        rules made from a confirmation (§7.1a)
+  questions.py     [[question]]: which password a prompt means (§13.4)
   recognize.py     tool, programs and origin of a chain (§8.3)
   recognize.toml   the shipped [recognize.NAME] entries (§8.3)
   editor/          the editor: model.py, files.py, gtk_*.py (GTK3)
@@ -2395,6 +2445,7 @@ by hand; sudo and ssh always read a pipe) secrets are printed as
 | `Enter passphrase for key 'PATH':`, `Enter passphrase for PATH:` or ssh-add's `Bad passphrase, try again for PATH:` (a retry) | `PATH[ssh]` (relative paths made absolute with the parent's working directory) | the invoking user |
 | `SSH_ASKPASS_PROMPT=confirm` (host keys, agent confirmation) | — | yes/no dialog; prints `yes` or `no` |
 | `SSH_ASKPASS_PROMPT=none` (touch your security key) | — | information dialog until ssh closes it |
+| a `[[question]]` of the configuration (§13.4) | as it says | as it says, else the invoking user |
 | anything else | — | text dialog with the prompt; the answer is not cached |
 
 The sudo case does not depend on the prompt's language. A further
@@ -2416,12 +2467,50 @@ fits "mount-nas.sh ran sudo".
 `sudo` and `ssh` run the helper again when the password was wrong. The
 helper records, in `askpass-PID-STARTTIME.json` in the runtime
 directory, the (domain, user, prompt) it gave a password for to that
-parent process, once the password is printed: a refused or cancelled
-query is not recorded, since ssh then asks again without the password
+parent process, just before the password is printed, since the program
+may ask again as soon as it reads it (the record is taken back if it
+cannot be printed). A refused or cancelled query is not recorded, since ssh then asks again without the password
 being wrong. A second request for a recorded pair from the same parent
 is a retry (§9). Every answer is recorded, also to the same prompt:
-their number is the attempt that §7a.3 needs. Files of processes that no longer exist are removed
+their number is the attempt that §7a.3 needs. The files are changed under
+a lock (`askpass.lock`), as two helpers may answer one process at once. Files of processes that no longer exist are removed
 on each run.
+
+### 13.4 Configured questions
+
+A `[[question]]` (`questions.py`) says which password a prompt means:
+`text`, a regular expression, and the templates `domain` and `user`.
+
+- It is tried only for a prompt that §13.1 does not know, never for one of
+  sudo (its further PAM questions stay uncached). `re.fullmatch` on the
+  stripped prompt; the first that matches decides.
+- It decides which password is meant, nothing else: any program can print
+  a prompt. Rules, cache, stores and `input` apply, and dialogs show the
+  prompt (`Subject.question`).
+- `domain` ends in a literal `[WORD]`, not `sudo`, `ssh` or `http`: what a
+  prompt says cannot name a password of sudo, ssh or git, or one of a bare
+  host. Brackets inside a captured value are harmless, since the literal
+  ending comes last. A captured value that is empty, or has `*`, a control
+  or format character, or a lone surrogate, is refused, and so is a domain
+  that `check_domain` would strip: the prompt then gets the plain dialog,
+  with the reason.
+- Time: a prompt over 4096 characters is not compared, and the expressions
+  run in a forked child killed after 2 seconds (`re` cannot be interrupted
+  from a thread). The child is started only if there are questions to try.
+- Retry: the same text from the same process within 10 minutes. Not the
+  domain and user alone, as for sudo and ssh: two questions may mean one
+  password, and a long-lived program may need it again later. For the
+  same reason a hand-out record (§9) is one per question: a retry refuses
+  the password that this question got, not one given to another since.
+  Two helpers that ask the same at once for one process are no retry: the
+  second starts before the first has recorded an answer, waits for the
+  session lock, and gets the cached answer (or its own dialog, with
+  `cache = false`). One that starts after that record is a retry, whether
+  or not the program has read the first answer yet: they look the same.
+- Pending saves (§7a): the program ending proves nothing, since it ends
+  after a wrong password too. So the evidence is a reuse by another
+  process, as for `sesscred get`, and the form suggests saving at once
+  and says that nothing proved the password (`Asker.unproved`).
 
 ## 13a. git credential helper
 

@@ -10,6 +10,8 @@ out what is asked (:func:`classify`):
 - ssh's ``user@host's password:`` → ``host[ssh]``;
 - the key passphrase prompts of ssh and ssh-add → ``/path/to/key[ssh]``;
 - yes/no questions (host keys, agent confirmation) → a yes/no dialog;
+- a question of the user's ``[[question]]`` tables → the domain they say
+  (:mod:`sesscred.questions`);
 - anything else (including sudo's further PAM questions, such as a
   one-time code) → a plain text dialog, never cached.
 
@@ -32,6 +34,7 @@ import pwd
 import re
 import socket
 import sys
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -56,6 +59,13 @@ SSH_KEY = re.compile(
 #: Prompts for a user name, whose answer is shown while typed (git asks
 #: ``Username for 'https://host':`` through SSH_ASKPASS).
 USERNAME = re.compile(r"(user\s*name|login)\b", re.IGNORECASE)
+#: Seconds in which the same question of a ``[[question]]``, asked again
+#: by the same process, means that the last answer was wrong. sudo and
+#: ssh have no such limit: they ask again for no other reason.
+ASKED_AGAIN = 600
+#: Seconds to wait for the lock of the state files (held only to read and
+#: write a small file).
+STATE_WAIT = 5
 #: Shown instead of a secret when standard output is a terminal.
 MASK = "********"
 #: Pattern of ssh's yes/no questions, for versions without SSH_ASKPASS_PROMPT.
@@ -75,6 +85,8 @@ class Kind:
     #: True if the prompt itself says the previous answer was wrong
     #: (ssh-add's "Bad passphrase, try again").
     retry: bool = False
+    #: The :class:`~sesscred.questions.Question` that said so, or None.
+    question: Optional[object] = None
 
 
 def login_name():
@@ -179,6 +191,44 @@ def classify(prompt, parent, env):
     return Kind("text")
 
 
+def configured(prompt, questions):
+    """Decide what a prompt asks for by the ``[[question]]`` tables, for
+    one that :func:`classify` does not know.
+
+    Args:
+        prompt: The prompt text.
+        questions: The :class:`~sesscred.questions.Question` objects,
+            in order. With none, no child process is started.
+
+    Returns:
+        Kind: A password, or ``Kind("text")`` if none matches.
+
+    Raises:
+        sesscred.questions.NoAnswer: They cannot say which password is
+            meant, or the one that matches is in a file not approved: the
+            user must know why it does not work, so it is not passed over.
+    """
+    from .config import how_to_approve
+    from .questions import NoAnswer, fill, match
+
+    found = match(questions, prompt.strip())
+    if found is None:
+        return Kind("text")
+    question, groups = found
+    if not question.approved:
+        raise NoAnswer(
+            f"{question.describe()} matches, but that file is not approved. "
+            + how_to_approve(question.file)
+        )
+    try:
+        domain, user = fill(question, groups)
+    except NoAnswer as e:
+        raise NoAnswer(f"{question.describe()} matches, but {e}") from None
+    if user is None:
+        user = login_name()
+    return Kind("password", domain, user, question=question)
+
+
 # Retry detection --------------------------------------------------------
 
 
@@ -204,7 +254,7 @@ def cleanup(runtime, alive):
             continue
 
 
-def answered(runtime, parent):
+def answered(runtime, parent, within=None):
     """Return what the helper already answered for ``parent``.
 
     sudo and ssh run the helper again, from the same process, after a
@@ -215,6 +265,7 @@ def answered(runtime, parent):
     Args:
         runtime: The runtime directory.
         parent: The parent :class:`~sesscred.process.Process`.
+        within: Only what was answered in the last so many seconds.
 
     Returns:
         list: ``(domain, user, prompt)`` tuples, oldest first; empty if
@@ -232,12 +283,21 @@ def answered(runtime, parent):
         return []
     if not isinstance(records, list):
         return []
+    return [tuple(r[:3]) for r in _records(records, within)]
+
+
+def _records(records, within=None):
+    """The valid ones of the records read from a state file: domain,
+    user, prompt and the time (none in files of 0.12)."""
+    now = time.time()
     return [
-        tuple(r)
+        r
         for r in records
         if isinstance(r, list)
-        and len(r) == 3
-        and all(isinstance(x, str) for x in r)
+        and len(r) in (3, 4)
+        and all(isinstance(x, str) for x in r[:3])
+        and all(isinstance(x, (int, float)) for x in r[3:])
+        and (within is None or (len(r) == 4 and now - r[3] <= within))
     ]
 
 
@@ -256,15 +316,45 @@ def remember(runtime, parent, domain, user, prompt):
         user: The user asked for.
         prompt: The prompt text, stripped.
 
+    Returns:
+        list: The record, for :func:`unremember`.
+
     Raises:
-        sesscred.errors.SessionError: The state file is not private.
+        sesscred.errors.SessionError: The state file is not private, or
+            its lock cannot be had.
         OSError: The state file cannot be written.
     """
-    from .runtime import write_private
+    record = [domain, user, prompt, time.time()]
+    _change(runtime, parent, lambda records: [*records, record])
+    return record
 
-    records = [list(r) for r in answered(runtime, parent)]
-    records.append([domain, user, prompt])
-    write_private(_state_path(runtime, parent), json.dumps(records).encode())
+
+def unremember(runtime, parent, record):
+    """Take back a record of :func:`remember`: the password could not be
+    printed. Raises as it does."""
+
+    def without(records):
+        if record in records:
+            records.remove(record)
+        return records
+
+    _change(runtime, parent, without)
+
+
+def _change(runtime, parent, change):
+    """Change the records of a parent process, under a lock: two helpers
+    may answer it at the same time."""
+    from .runtime import FileLock, read_private, write_private
+
+    path = _state_path(runtime, parent)
+    with FileLock(runtime / "askpass.lock", STATE_WAIT, "askpass lock"):
+        try:
+            raw = read_private(path)
+            records = json.loads(raw) if raw else []
+        except (ValueError, OSError):
+            records = []
+        records = _records(records) if isinstance(records, list) else []
+        write_private(path, json.dumps(change(records)).encode())
 
 
 def is_sudo_password(prompt, earlier):
@@ -310,8 +400,9 @@ def run(prompt, *, config=None, name=None):
     from .engine import TITLE, Asker, Engine
     from .errors import SesscredError
     from .process import is_alive, process_chain
-    from .ui import Notice, Text, YesNo
+    from .questions import NoAnswer
     from .runtime import runtime_dir
+    from .ui import Notice, Text, YesNo
     from .values import has_line_break
 
     try:
@@ -320,6 +411,13 @@ def run(prompt, *, config=None, name=None):
         parent = raw[0] if raw else None
         kind = classify(prompt, parent, os.environ)
         text = prompt.strip()
+        notes = ()
+        if kind.action == "text" and not is_sudo(parent):
+            try:
+                kind = configured(prompt, cfg.questions)
+            except NoAnswer as e:
+                notes = (f"No stored password is used: {e}",)
+                log.warning("%s", notes[0])
         # sudo and ssh read the answer through a pipe: a terminal means
         # the helper was run by hand, which is never a retry.
         by_hand = sys.stdout.isatty()
@@ -338,13 +436,19 @@ def run(prompt, *, config=None, name=None):
             attempt = 1 + sum(
                 (d, u) == (kind.domain, kind.user) for d, u, _ in earlier
             )
-            asker = Asker(parent.pid, parent.start, True, attempt)
+            if kind.question is None:
+                asker = Asker(parent.pid, parent.start, True, attempt)
+            else:
+                # Its program may end after a wrong password as after a
+                # right one: that proves nothing.
+                asker = Asker(parent.pid, parent.start, unproved=True)
         engine = Engine(
             cfg,
             name=name,
             start_pid=os.getppid(),
             asker=asker,
             record_handouts=asker is not None,
+            question=text if kind.question is not None else None,
         )
         log.debug("askpass: %s %s", kind.action, kind.domain or "")
 
@@ -355,7 +459,7 @@ def run(prompt, *, config=None, name=None):
             ask = dict(
                 title=TITLE,
                 timeout=cfg.timeout,
-                details=engine._details(),
+                details=engine._details(notes=notes),
                 message=text or "Input requested",
             )
             if kind.action == "confirm":
@@ -375,9 +479,16 @@ def run(prompt, *, config=None, name=None):
             sys.stdout.write(shown + "\n")
             return 0
 
-        retry = kind.retry or any(
-            (d, u) == (kind.domain, kind.user) for d, u, _ in earlier
-        )
+        if kind.question is None:
+            retry = kind.retry or any(
+                (d, u) == (kind.domain, kind.user) for d, u, _ in earlier
+            )
+        else:
+            # Two questions may well mean one password.
+            retry = runtime is not None and (
+                (kind.domain, kind.user, text)
+                in answered(runtime, parent, ASKED_AGAIN)
+            )
         if retry:
             log.debug("askpass: the previous answer was wrong: retry")
         result = engine.get(kind.domain, kind.user, retry=retry)
@@ -390,13 +501,22 @@ def run(prompt, *, config=None, name=None):
             log.error("the password for %s has a line break: not given",
                       kind.domain)  # fmt: skip
             return 1
-        sys.stdout.write((MASK if by_hand else password) + "\n")
-        sys.stdout.flush()
+        # Recorded first: the program may ask again as soon as it reads
+        # the answer.
+        record = None
         if runtime is not None:
             try:
-                remember(runtime, parent, kind.domain, kind.user, text)
-            except OSError as e:
-                log.warning("cannot record the answer: %s", e.strerror)
+                record = remember(runtime, parent, kind.domain, kind.user,
+                                  text)  # fmt: skip
+            except (SesscredError, OSError) as e:
+                log.warning("cannot record the answer: %s", e)
+        try:
+            sys.stdout.write((MASK if by_hand else password) + "\n")
+            sys.stdout.flush()
+        except BaseException:  # terminated, too
+            if record is not None:
+                unremember(runtime, parent, record)
+            raise
         return 0
     except (SesscredError, OSError) as e:
         log.error("%s", e)

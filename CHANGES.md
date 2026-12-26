@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+Questions of other programs:
+
+- `[[question]]` in `config.toml` tells `sesscred-askpass` which password a
+  program's question means: a regular expression that the whole question
+  must match, and the domain (and user) made from its named groups. The
+  password then comes from the cache or the stores, under the same rules
+  as any other, and the dialogs show the question. Before, only the
+  questions of `sudo` and `ssh` were known.
+- `sesscred config question TEXT` shows what a question becomes, without
+  asking or handing out anything.
+- `credentials.d/*.toml`, beside `config.toml`, holds further
+  `[[credential]]` and `[[question]]` tables, one file per package, say.
+  Each file counts once you approve it with `sesscred config approve`, and
+  again after any change, your own too. Until then its credentials can only
+  be typed, and its questions get a plain window; the dialogs, the warnings
+  and the editor say which file and how to approve it.
+- A confirmation asked only because a file of `rules.d` is not approved now
+  says so in the dialog itself, with the command that approves it.
+
+Wrong passwords:
+
+- `sesscred-askpass` records an answer before it prints it: a program that
+  asks again at once is seen as a retry.
+- A save "when it works" follows the configuration as it is when it is
+  written: a store that the credential does not name any more gets nothing.
+
 Dialogs:
 
 - When `DISPLAY` or `WAYLAND_DISPLAY` names a display that is gone (an old

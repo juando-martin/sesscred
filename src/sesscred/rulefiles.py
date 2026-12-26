@@ -5,6 +5,8 @@
 - ``rules.toml``, beside the configuration file: the user's programs and
   rules, ``otherwise``, and the package files approved. Written by the
   dialogs, the editor and ``sesscred rule approve``, always whole.
+- ``credentials.d/*.toml`` is read by :mod:`sesscred.config` with the same
+  checks and approval.
 - ``rules.d/*.toml``, beside it: one file per package, holding only its
   ``[program.NAME]`` and ``[[rule]]`` tables, read in order of name.
 
@@ -130,7 +132,7 @@ def _read_file(name, dir_fd, path):
     return data
 
 
-def _parse(data):
+def parse_toml(data):
     """Parse a file's bytes as TOML.
 
     Raises:
@@ -188,7 +190,8 @@ class RuleSet:
     rules: tuple = ()
     #: The package files (:class:`PackageFile`), in order.
     packages: tuple = ()
-    #: Package file name to the SHA-256 approved.
+    #: File name (``credentials.d/NAME`` for one of that directory) to
+    #: the SHA-256 approved.
     approved: dict = field(default_factory=dict)
     #: The SHA-256 of the rules file as read, or None if it did not exist.
     digest: Optional[str] = None
@@ -275,8 +278,16 @@ def _check_tables(data, file, problems, kinds):
     return programs, rules
 
 
-def _read_dir(directory, problems):
-    """Read the package files: [(path, bytes)], in order of name."""
+def read_dir(directory, problems):
+    """Read the ``*.toml`` files of ``rules.d`` or ``credentials.d``.
+
+    Args:
+        directory: Its path; it need not exist.
+        problems: List of messages, extended.
+
+    Returns:
+        list: ``(path, bytes)`` of each file, in order of name.
+    """
     out = []
     where = display(str(directory), 300)
     try:
@@ -381,7 +392,7 @@ def load(base, problems, kinds=None, main_data=None):
     if data:
         before = []
         try:
-            parsed = _parse(data)
+            parsed = parse_toml(data)
         except ValueError as e:
             problems.append(f"{where}: {e}")
             parsed = {}
@@ -392,10 +403,10 @@ def load(base, problems, kinds=None, main_data=None):
         out.programs[None] = programs
         rules.extend(own)
     packages = []
-    for path, raw in _read_dir(out.directory, problems):
+    for path, raw in read_dir(out.directory, problems):
         found = []
         try:
-            parsed = _parse(raw)
+            parsed = parse_toml(raw)
         except ValueError as e:
             problems.append(f"{display(str(path), 300)}: {e}")
             continue
@@ -430,7 +441,7 @@ def from_text(text, kinds=None):
     problems = []
     out = RuleSet()
     try:
-        parsed = _parse(text.encode("utf-8"))
+        parsed = parse_toml(text.encode("utf-8"))
     except ValueError as e:
         raise ConfigError([str(e)]) from None
     otherwise, approved, programs, rules = _check_main(parsed, problems, kinds)
@@ -563,7 +574,7 @@ def change(base, edit, expected=None, kinds=None, timeout=10,
             raise Stale(
                 f"{path} changed since it was read; nothing was written"
             )
-        current = _parse(data) if data else {}
+        current = parse_toml(data) if data else {}
         new = edit(current)
         if new is None:
             new = current
@@ -682,11 +693,12 @@ def _edited(edit_text, data, new):
 
 
 def approve(base, name, sha, expected=False, kinds=None):
-    """Approve a package file: record the SHA-256 of the bytes shown.
+    """Approve a file: record the SHA-256 of the bytes shown.
 
     Args:
         base: The directory of the rules file.
-        name: The package file's name.
+        name: The name of a file of ``rules.d``, or
+            ``credentials.d/NAME``.
         sha: Its SHA-256, as shown to the user.
         expected: As for :func:`change`.
 

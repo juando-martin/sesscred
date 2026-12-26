@@ -114,5 +114,8 @@ Stores and dialogs
 Askpass helper
 --------------
 
+.. automodule:: sesscred.questions
+   :members:
+
 .. automodule:: sesscred.askpass
    :members:

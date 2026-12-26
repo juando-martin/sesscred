@@ -25,11 +25,13 @@ import contextlib
 import dataclasses
 import enum
 import functools
+import hashlib
 import hmac
 import json
 import time
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -58,7 +60,7 @@ from .requester import Requester
 from .rules import Decision, Request, decide
 from .runtime import FileLock, runtime_dir, store_state_dir
 from . import hardening, refusals
-from .config import ANY_WRITER
+from .config import ANY_WRITER, load, not_approved, rule_not_approved
 from .prompt import CHOICE, EXTRA, NO, YES, Field
 from .stores import Conflict, Found, Match, StoreContext, capabilities
 from .values import check_domain, check_user, cut, display, secret_word
@@ -159,6 +161,12 @@ _TYPED = ("prompt", None, None, None)
 
 #: The save form's choice of when to write (DESIGN §7a).
 WHEN_WORKS, WHEN_NOW = "when it works", "now"
+#: How many seconds a hand-out is remembered, the same as a question asked
+#: again counts as a retry (:data:`sesscred.askpass.ASKED_AGAIN`).
+HANDED_FOR = 600
+#: Seconds in which the same request again makes sesscred ask whether the
+#: password was wrong.
+GUESS_FOR = 60
 #: Seconds a requester that asks again on a wrong password (sudo, ssh)
 #: must keep running, without asking again, for its password to count
 #: as accepted.
@@ -181,6 +189,9 @@ class Asker:
         attempt: Which of its attempts this is (1 for the first).
         interactive: It is an interactive shell: the user typed the
             command, so the save form suggests saving at once.
+        unproved: Nothing it does shows whether the password was right
+            (a ``[[question]]``): the save form suggests saving at once,
+            and says so.
     """
 
     pid: int
@@ -188,11 +199,27 @@ class Asker:
     retries: bool = False
     attempt: int = 1
     interactive: bool = False
+    unproved: bool = False
 
 
 #: Most times the password dialog and the "Use a stored entry" dialogs
 #: are shown again in one query (going back and forth).
 POINT_ROUNDS = 5
+
+
+def _place(cfg, name, lookup):
+    """What tells where the store ``name`` would save: a digest of its
+    type, its settings and the lookup."""
+    where = [cfg.store_type(name), cfg.store_settings(name), lookup]
+    text = json.dumps(where, sort_keys=True, default=lambda o: str(type(o)))
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _handed_key(record):
+    """What a hand-out record is about: a later one with the same key
+    replaces it."""
+    return (record["domain"], record["user"], record["pid"],
+            record["start"], record.get("question", ""))  # fmt: skip
 
 
 def _for(user, match):
@@ -343,6 +370,8 @@ class Engine:
         record_handouts: Only record what is handed out, so that a retry
             can tell the password its caller had from one cached since
             (the askpass helper).
+        question: The prompt a ``[[question]]`` recognised, shown in the
+            dialogs, or None.
 
     An engine is not thread-safe; use one per query or per thread.
     """
@@ -362,6 +391,7 @@ class Engine:
         asker=None,
         guess_retries=False,
         record_handouts=False,
+        question=None,
     ):
         self.config = config
         self.name = name or config.name
@@ -379,6 +409,7 @@ class Engine:
         # error (it was waited for anyway; said if it did not come).
         self._start_ended = {}
         self._asker = asker
+        self.question = question
         self.guess_retries = guess_retries
         self.record_handouts = record_handouts or guess_retries
         self._handout_entry = None
@@ -556,6 +587,10 @@ class Engine:
         lines = self.requester.describe(whole, title)
         return Details(processes=tuple(lines), **kw)
 
+    def _subject(self, user, domain, ruling):
+        """Who asks and for what, with the question asked, if known."""
+        return subject(self.requester, user, domain, ruling, self.question)
+
     def _confirm(self, domain, user, origin, ruling, session=False):
         """Ask whether to release a credential (DESIGN §7.2).
 
@@ -569,8 +604,11 @@ class Engine:
             :data:`~sesscred.prompt.NO`, also when no dialog can be
             shown.
         """
+        notice = rule_not_approved(ruling.rule)
         if self.ui is None:
             log.warning("confirmation required but no dialog can be shown")
+            if notice:
+                log.warning("%s", notice)
             return NO
         can_save = (
             self.config.remember_requests != "none"
@@ -600,7 +638,9 @@ class Engine:
         answer = self.ask(Confirm(
             title=TITLE,
             timeout=self.config.timeout,
-            subject=subject(self.requester, user or "", domain, ruling),
+            subject=dataclasses.replace(
+                self._subject(user or "", domain, ruling), notice=notice
+            ),
             details=self._details(
                 True,
                 origin=origin,
@@ -779,6 +819,13 @@ class Engine:
         ruling = self._decide(policy, domain, user)
         if ruling.decision is Decision.DENY and not ruling.provisional:
             return self._denied(ruling)
+        if res.waiting:
+            note = not_approved(res.waiting)
+            log.warning("%s", note)
+            with self.lock():
+                return self._ask_user(
+                    res, user, interactive, note=note, retry=retry
+                )
 
         cache = self.cache
         guessed = None
@@ -1358,7 +1405,7 @@ class Engine:
             res.policy
         )
         notes = (note,) if note else ()
-        pointable = self._pointable(res)
+        pointable = () if res.waiting else self._pointable(res)
 
         def remember(how):
             # The user as requested: what was typed could be a slip.
@@ -1368,7 +1415,7 @@ class Engine:
             answer = self.ask(Type(
                 title=TITLE,
                 timeout=self.config.timeout,
-                subject=subject(self.requester, user, res.domain, before),
+                subject=self._subject(user, res.domain, before),
                 details=self._details(notes=notes),
                 user=user,
                 sessions=offer,
@@ -1457,7 +1504,7 @@ class Engine:
         message = (f"Use a {word} already in a store, for {who} on "
                    f"{display(res.domain, 120)}.")  # fmt: skip
         store, text, problem = pointable[0][0], "", None
-        subj = subject(self.requester, user, res.domain, before)
+        subj = self._subject(user, res.domain, before)
         for _ in range(POINT_ROUNDS):
             got = self.ask(Lookup(
                 title=TITLE, timeout=self.config.timeout, subject=subj,
@@ -1667,27 +1714,22 @@ class Engine:
                 "ref": entry.ref,
                 "mark": mark,
                 "right": False,
+                "question": self._question_mark(),
             }
+            key = _handed_key(record)
             with self._handed_lock():
                 records = self._read_handed(now)
                 prior = next(
                     (
                         r
                         for r in records
-                        if r["domain"] == entry.domain
-                        and r["user"] == entry.user
-                        and r["pid"] == asker.pid
-                        and r["start"] == asker.start
+                        if _handed_key(r) == key
                         and r["right"]
+                        and r["mark"] == mark  # not said of another one
                     ),
                     None,
                 )
-                records = [
-                    r
-                    for r in records
-                    if (r["domain"], r["user"], r["pid"], r["start"])
-                    != (entry.domain, entry.user, asker.pid, asker.start)
-                ]
+                records = [r for r in records if _handed_key(r) != key]
                 if prior is not None:
                     record["right"] = True
                 records.append(record)
@@ -1703,6 +1745,14 @@ class Engine:
                 self._handed_path().unlink(missing_ok=True)
             except (SesscredError, OSError):
                 pass
+
+    def _question_mark(self):
+        """What tells the ``[[question]]`` answered from another one for
+        the same password: a digest of its text, "" without one."""
+        if self.question is None:
+            return ""
+        text = self.question.encode("utf-8", "surrogatepass")
+        return hashlib.sha256(text).hexdigest()
 
     def _given(self, domain, user):
         """The last hand-out recorded for this caller (for ``user``, if
@@ -1723,6 +1773,7 @@ class Engine:
             for r in records
             if r["domain"] == domain
             and (r["pid"], r["start"]) == (asker.pid, asker.start)
+            and r.get("question", "") == self._question_mark()
             and (user is None or r["user"] == user)
         ]
         return max(mine, key=lambda r: r["at"], default=None)
@@ -1760,12 +1811,13 @@ class Engine:
                 or not isinstance(item.get("mark"), str)
                 or len(item["mark"]) != 64
                 or type(item.get("right")) is not bool
+                or not isinstance(item.get("question", ""), str)
             ):
                 continue
             if not is_alive(item["pid"], item["start"]):
                 continue
             age = now - item["at"]
-            if age < 0 or age > 60:
+            if age < 0 or age > HANDED_FOR:
                 if not item["right"]:
                     continue
             records.append(item)
@@ -1798,6 +1850,7 @@ class Engine:
             and r["pid"] == asker.pid
             and r["start"] == asker.start
             and not r["right"]
+            and now - r["at"] <= GUESS_FOR
             and (r["user"] == resolved_user or resolved_user is None)
         ]
         if resolved_user is None and len(matching) != 1:
@@ -1855,11 +1908,11 @@ class Engine:
 
     def _answered(self, candidate, wrong):
         """Record the answer about a hand-out in :file:`handed.json`."""
-        key = ("domain", "user", "pid", "start")
+        key = _handed_key(candidate)
         with self._handed_lock():
             current = self._read_handed(time.time())
             for record in current:
-                if all(record[k] == candidate[k] for k in key):
+                if _handed_key(record) == key:
                     record["right"] = not wrong
                     break
             else:
@@ -2049,19 +2102,24 @@ class Engine:
             # Typed at a shell prompt, nothing else will show that it
             # worked: suggest saving at once.
             asker = self.asker
-            first = (WHEN_NOW if asker is not None and asker.interactive
+            first = (WHEN_NOW if asker is not None
+                     and (asker.interactive or asker.unproved)
                      else WHEN_WORKS)  # fmt: skip
             fields.append(Field("when", "Save", first, kind=CHOICE,
                                 choices=(WHEN_WORKS, WHEN_NOW)))  # fmt: skip
         what = ("cached" if cached else "just given to sesscred" if given
                 else "you just typed")  # fmt: skip
+        unproved = ""
+        if not works and not cached and self.asker and self.asker.unproved:
+            unproved = ("\nIt may be wrong: the program that asked does not "
+                        "tell sesscred whether it worked.")  # fmt: skip
         values = self.ask(Form(
             title=TITLE,
             timeout=self.config.timeout,
             details=self._details(),
             message=f"Save the password {what} for "
             f"{display(user, 60) or '(no user)'} on "
-            f"{display(res.domain, 120)} in {display(name, 60)}?",
+            f"{display(res.domain, 120)} in {display(name, 60)}?{unproved}",
             fields=tuple(fields),
             accept="Save",
             reject="Don't save",
@@ -2072,7 +2130,7 @@ class Engine:
         when = values.pop("when", WHEN_NOW)
         if deferrable and when != WHEN_NOW:
             log.debug("%s: will be saved once the password works", name)
-            return ("prompt", None, None, self._pending(name, values))
+            return ("prompt", None, None, self._pending(name, values, res))
         saved = self._write(
             name,
             "saved",
@@ -2169,6 +2227,8 @@ class Engine:
         ruling = self._decide(res.policy, domain, res.user)
         if ruling.decision is Decision.DENY and not ruling.provisional:
             return self._denied(ruling)
+        if res.waiting:
+            return Result(Status.FAILED, message=not_approved(res.waiting))
         targets = (
             [to] if to else self._targets(res.policy.save or [ANY_WRITER])
         )
@@ -2180,7 +2240,7 @@ class Engine:
             if ruling.decision is Decision.DENY:
                 return self._denied(ruling)
             if hit.pending and (not to or to == hit.pending.get("to")):
-                source = self._commit(hit)
+                source = self._commit(hit, explicit=bool(to))
                 if source is None:
                     return Result(
                         Status.FAILED, message="the pending save failed"
@@ -2219,11 +2279,15 @@ class Engine:
 
     # Pending saves (DESIGN §7a) -------------------------------------------
 
-    def _pending(self, name, values):
-        """A pending save of the current query's credential to ``name``."""
+    def _pending(self, name, values, res):
+        """A pending save of the current query's credential to ``name``.
+        ``res`` is the request's resolution: the block it came from says,
+        when the save is written, whether it still may be."""
         asker = self.asker
         return {
+            "asked": res.user if res.user_origin == "request" else None,
             "to": name,
+            "place": _place(self.config, name, res.lookups.get(name)),
             "values": dict(values),
             "kind": "exit" if asker and asker.retries else "reuse",
             "pid": asker.pid if asker else 0,
@@ -2323,18 +2387,64 @@ class Engine:
             return
         self._commit(current)
 
-    def _commit(self, entry):
+    def _commit(self, entry, explicit=False):
         """Write a pending save (the user approved it in the save form);
         record the outcome in the cache. Call under the lock.
 
+        The configuration may have changed since the form, also while
+        this query showed a dialog, so it is read again. While the file
+        of the block is not approved, or the configuration cannot be
+        read, the save waits. A store that the block does not name any
+        more, or for which it names another entry, gets nothing: the user
+        agreed to the place that the form was for.
+
+        Args:
+            explicit: The user named the store now (``save --to``): it
+                need not be one of the policy's.
+
         Returns:
-            str or None: The store written to, or None if it failed.
+            str or None: The store written to, or None if none was.
         """
         pending = entry.pending
         name = pending.get("to")
         values = pending.get("values")
         values = values if isinstance(values, dict) else {}
-        res = self.config.resolve(entry.domain, entry.user)
+        cfg = self._config_now()
+        if cfg is None:
+            return None
+        # As the request was: with the user typed, another block may match.
+        res = cfg.resolve(entry.domain, pending.get("asked", entry.user))
+        if res.waiting:
+            log.warning("the password for %s is not saved in %s yet: %s",
+                        display(entry.domain, 120), display(name, 60),
+                        not_approved(res.waiting))  # fmt: skip
+            return None
+        if (
+            "asked" in pending  # not in those made by 0.12
+            and not explicit
+            and name not in cfg.writers(res.policy.save)
+        ):
+            log.warning("not saved in %s: the configuration does not allow "
+                        "it any more", display(name, 60))  # fmt: skip
+            self._restore(entry, entry.source, entry.entry, entry.ref)
+            return None
+        lookup = res.lookups.get(name)
+        if "place" in pending and pending["place"] != _place(
+            cfg, name, lookup
+        ):
+            log.warning(
+                "the password for %s is not saved in %s: the configuration "
+                "now names another entry or other settings of the store. To "
+                "save it there: sesscred save %s",
+                display(entry.domain, 120), display(name, 60),
+                display(shlex.quote(entry.domain), 120),
+            )  # fmt: skip
+            self._restore(entry, entry.source, entry.entry, entry.ref)
+            return None
+        if _place(self.config, name, lookup) != _place(cfg, name, lookup):
+            log.debug("pending save: the store's settings changed during "
+                      "this query: left for the next one")  # fmt: skip
+            return None
         writer = self._writer(name) if isinstance(name, str) else None
         saved = None
         if writer is not None:
@@ -2342,7 +2452,7 @@ class Engine:
                 name,
                 "saved",
                 lambda: writer.save(entry.domain, entry.user, entry.password,
-                                    res.lookups.get(name), values),
+                                    lookup, values),
             )  # fmt: skip
         if saved is None:
             self._restore(entry, entry.source, entry.entry, entry.ref)
@@ -2350,6 +2460,18 @@ class Engine:
         log.debug("%s: saved %s", name, saved.entry or "the item")
         self._restore(entry, name, saved.entry, saved.ref)
         return name
+
+    def _config_now(self):
+        """The configuration as its files are now; the one in use if it
+        was not read from files; None, with a warning, if it cannot be
+        read."""
+        if self.config.rules.path is None:
+            return self.config
+        try:
+            return load(self.config.path)
+        except SesscredError as e:
+            log.warning("nothing is saved yet: %s", e)
+            return None
 
     def _restore(self, hit, source, entry, ref, pending=None):
         """Record in the cache where a cached credential is now stored

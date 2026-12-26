@@ -5,9 +5,11 @@
 The file format is described in DESIGN §10 and in the user manual. In
 short: optional ``[session]``, ``[prompt]`` and ``[defaults]`` tables,
 an ordered list of ``[[credential]]`` blocks (the first one matching a
-request wins), ``[recognize.NAME]`` entries (what a process is) and
-``[store.NAME]`` settings. Who gets which credential is in the rules
-files beside it (:mod:`sesscred.rulefiles`).
+request wins), ``[[question]]`` tables (which password an askpass prompt
+means), ``[recognize.NAME]`` entries (what a process is) and
+``[store.NAME]`` settings. Files of ``credentials.d``, beside it, add
+blocks and questions once the user approves them. Who gets which
+credential is in the rules files beside it (:mod:`sesscred.rulefiles`).
 
 The schemas below (:data:`POLICY`, :data:`SESSION`, :data:`PROMPT`) are
 the single description of every setting: checking, ``sesscred config
@@ -20,8 +22,9 @@ store plug-ins (to check their settings); it has no other side effects.
 
 import os
 import re
+import shlex
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +32,7 @@ from . import recognize as R
 from . import rulefiles
 from . import schema as S
 from .errors import ConfigError, UsageError
+from .questions import check_question
 from .schema import Setting, check_table, suggestion
 from .values import Pattern, check_user, display, format_duration
 
@@ -176,10 +180,17 @@ TOP = {
     "prompt": "Dialog settings.",
     "defaults": "Policy for every domain without its own setting.",
     "credential": "Per-domain blocks; the first match is used.",
+    "question": "Which password a prompt of a program means (askpass).",
     "recognize": "What a process is: interpreters, wrappers, tools, origins.",
     "store": "Settings of each password store.",
     "look": "Appearance of the graphical interface.",
 }
+
+#: The directory of further blocks and questions, beside the
+#: configuration file.
+CREDENTIALS_DIR = "credentials.d"
+#: What its files may hold.
+FILE_KEYS = ("credential", "question")
 
 #: Settings of before 0.11, now in the rules file; a file using them
 #: must be converted.
@@ -236,6 +247,14 @@ class Block:
     settings: dict
     #: Store name to the checked value of ``NAME = ...`` in the block.
     lookups: dict
+    #: The file of ``credentials.d`` it is in (``credentials.d/NAME``),
+    #: or None for the configuration file.
+    file: Optional[str] = None
+    #: Whether that file is approved, or it is the configuration file.
+    #: If not, what the block matches can only be typed.
+    approved: bool = True
+    #: The table as written.
+    raw: dict = field(default_factory=dict, compare=False)
 
     def matches(self, domain, user):
         """Return True if this block applies to a request.
@@ -255,10 +274,26 @@ class Block:
         domains = ", ".join(f'"{p.text}"' for p in self.domains)
         if len(self.domains) > 1:
             domains = f"[{domains}]"
-        text = f"[[credential]] #{self.index} (domain = {domains}"
+        where = f" of {display(self.file, 120)}" if self.file else ""
+        text = f"[[credential]] #{self.index}{where} (domain = {domains}"
         if self.user is not None:
             text += f', user = "{self.user}"'
         return text + ")"
+
+
+@dataclass(frozen=True)
+class CredentialFile:
+    """One file of ``credentials.d``."""
+
+    #: ``credentials.d/NAME``: its name in messages and in the rules
+    #: file's ``[approved]``.
+    name: str
+    #: Its SHA-256.
+    digest: str
+    #: True if the rules file approves exactly these bytes.
+    approved: bool
+    #: Its tables as written, ``{"credential": [...], ...}``.
+    data: dict = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -312,6 +347,16 @@ class Resolution:
     #: Store name to lookup value, from the block only.
     lookups: dict
 
+    @property
+    def waiting(self):
+        """The file of the matching block if it is not approved, else
+        None. The credential can then only be typed: leaving the block
+        out would let ``[defaults]`` look it up, or offer to save it,
+        where the block says not to."""
+        if self.block is None or self.block.approved:
+            return None
+        return self.block.file
+
 
 @dataclass
 class Config:
@@ -346,8 +391,15 @@ class Config:
     font: Optional[str] = None
     #: Policy settings present in ``[defaults]``.
     defaults: dict = field(default_factory=dict)
-    #: The ``[[credential]]`` blocks (:class:`Block`), in file order.
+    #: The ``[[credential]]`` blocks (:class:`Block`), in the order they
+    #: are tried: the configuration file's, then each file's of
+    #: ``credentials.d``.
     blocks: tuple = ()
+    #: The ``[[question]]`` tables
+    #: (:class:`~sesscred.questions.Question`), in the same order.
+    questions: tuple = ()
+    #: The files of ``credentials.d`` (:class:`CredentialFile`).
+    credential_files: tuple = ()
     #: Store instance name to its checked ``[store.NAME]`` settings.
     store_tables: dict = field(default_factory=dict)
     #: Store instance name to its type name, for every ``[store.NAME]``
@@ -364,7 +416,9 @@ class Config:
 
         Takes the first block matching the domain and user; each policy
         setting comes from that block, else ``[defaults]``, else the
-        built-in default. Lists are replaced, not merged.
+        built-in default. Lists are replaced, not merged. A block of a
+        file that is not approved gives nothing but the right to be
+        asked (:attr:`Resolution.waiting`).
 
         Args:
             domain: The requested domain (already checked).
@@ -374,11 +428,28 @@ class Config:
             Resolution: The block, policy, effective user and lookups.
         """
         block = next((b for b in self.blocks if b.matches(domain, user)), None)
+        if block is not None and not block.approved:
+            return Resolution(
+                domain=domain,
+                user=user,
+                user_origin="none" if user is None else "request",
+                block=block,
+                policy=Policy(
+                    stores=(),
+                    cache=False,
+                    input=self.defaults.get("input", True),
+                    allow_session=False,
+                    origins=dict.fromkeys(POLICY, "file not approved"),
+                ),
+                lookups={},
+            )
         values, origins = {}, {}
         for key, setting in POLICY.items():
             if block is not None and key in block.settings:
                 values[key] = block.settings[key]
-                origins[key] = f"block #{block.index}"
+                origins[key] = f"block #{block.index}" + (
+                    f" of {display(block.file, 120)}" if block.file else ""
+                )
             elif key in self.defaults:
                 values[key] = self.defaults[key]
                 origins[key] = "[defaults]"
@@ -505,6 +576,11 @@ class Config:
     def otherwise(self):
         """What decides when no rule fits."""
         return self.rules.otherwise
+
+    def waiting_files(self):
+        """The files of ``credentials.d`` not approved (new or
+        changed)."""
+        return tuple(f for f in self.credential_files if not f.approved)
 
     @property
     def rules_dir(self):
@@ -693,6 +769,28 @@ def build(data, path=None):
     return _build(data, path)
 
 
+def _read_files(base, problems):
+    """Read ``credentials.d``: a list of :class:`CredentialFile`, none
+    approved yet. A file with a problem stops sesscred: without it, its
+    credentials would be looked up as ``[defaults]`` says."""
+    out = []
+    for path, raw in rulefiles.read_dir(base / CREDENTIALS_DIR, problems):
+        name = f"{CREDENTIALS_DIR}/{path.name}"
+        try:
+            data = rulefiles.parse_toml(raw)
+        except ValueError as e:
+            problems.append(f"{display(str(path), 300)}: {e}")
+            continue
+        for key in data:
+            if key not in FILE_KEYS:
+                problems.append(
+                    f'{display(name, 120)}: "{display(key, 60)}" does not '
+                    "belong here: only [[credential]] and [[question]] do"
+                )
+        out.append(CredentialFile(name, rulefiles.digest(raw), False, data))
+    return out
+
+
 def _build(data, path=None, rule_files=False, rules_data=None):
     """:func:`build`, optionally with the rules files."""
     from .stores import (
@@ -871,22 +969,26 @@ def _build(data, path=None, rule_files=False, rules_data=None):
     def store_class(name):
         return stores[cfg.store_types.get(name, name)].cls
 
-    blocks = data.get("credential", [])
-    if isinstance(blocks, dict):
-        problems.append(
-            "credential: write [[credential]] (double brackets): it is a "
-            "list of blocks"
-        )
-        blocks = []
-    elif not isinstance(blocks, list):
-        problems.append("credential: must be [[credential]] blocks")
-        blocks = []
-    built = []
-    for index, table in enumerate(blocks, 1):
-        where = f"[[credential]] #{index}"
-        if not isinstance(table, dict):
-            problems.append(f"{where}: must be a table")
-            continue
+    def tables_of(data, key, what, before):
+        """The ``[[key]]`` tables of a file, as (index, place, table)."""
+        found = data.get(key, [])
+        if isinstance(found, dict):
+            problems.append(
+                f"{before}{key}: write [[{key}]] (double brackets): it is a "
+                f"list of {what}"
+            )
+            return
+        if not isinstance(found, list):
+            problems.append(f"{before}{key}: must be [[{key}]] {what}")
+            return
+        for index, table in enumerate(found, 1):
+            where = f"{before}[[{key}]] #{index}"
+            if isinstance(table, dict):
+                yield index, where, table
+            else:
+                problems.append(f"{where}: must be a table")
+
+    def check_block(index, where, table, file):
         policy_part = {k: v for k, v in table.items() if k in POLICY}
         settings = check_table(policy_part, POLICY, where, problems, False)
         domains = ()
@@ -923,13 +1025,30 @@ def _build(data, path=None, rule_files=False, rules_data=None):
                 problems.append(
                     f'{where}: unknown key "{key}"' + suggestion(key, choices)
                 )
-        built.append(Block(index, domains, user, settings, lookups))
-    cfg.blocks = tuple(built)
+        return Block(index, domains, user, settings, lookups, file,
+                     raw=table)  # fmt: skip
+
+    base = (path if path is not None else default_path()).parent
+    files = _read_files(base, problems) if rule_files else []
+    places = [("[defaults]", cfg.defaults)]
+    built, questions = [], []
+    for name, tables in [
+        (None, data), *((f.name, f.data) for f in files)
+    ]:  # fmt: skip
+        before = f"{display(name, 120)}: " if name else ""
+        for index, where, table in tables_of(
+            tables, "credential", "blocks", before
+        ):
+            built.append(check_block(index, where, table, name))
+            places.append((where, built[-1].settings))
+        for index, where, table in tables_of(
+            tables, "question", "tables", before
+        ):
+            found = check_question(table, index, where, problems, name)
+            if found is not None:
+                questions.append(found)
 
     # Cross-references.
-    places = [("[defaults]", cfg.defaults)] + [
-        (f"[[credential]] #{b.index}", b.settings) for b in cfg.blocks
-    ]
     for where, settings in places:
         for name in settings.get("stores", ()):
             if check_store_name(name, f"{where}.stores") and (
@@ -952,8 +1071,20 @@ def _build(data, path=None, rule_files=False, rules_data=None):
                 )
 
     if rule_files:
-        base = (path if path is not None else default_path()).parent
         cfg.rules = rulefiles.load(base, problems, main_data=rules_data)
+    approved = {
+        f.name for f in files if cfg.rules.approved.get(f.name) == f.digest
+    }
+    cfg.credential_files = tuple(
+        replace(f, approved=f.name in approved) for f in files
+    )
+    cfg.blocks, cfg.questions = (
+        tuple(
+            replace(x, approved=x.file is None or x.file in approved)
+            for x in found
+        )
+        for found in (built, questions)
+    )
 
     if problems:
         raise ConfigError(problems, path)
@@ -982,6 +1113,56 @@ def _show(value):
             + " }"
         )
     return f'"{value}"'
+
+
+def how_to_approve(name):
+    """How to approve a file, ``credentials.d/NAME`` or ``rules.d/NAME``,
+    in words."""
+    directory, _, file = name.partition("/")
+    what = "config" if directory == CREDENTIALS_DIR else "rule"
+    return (
+        "To see and approve the file: "
+        f"sesscred {what} approve {display(shlex.quote(file), 120)}"
+    )
+
+
+def not_approved(name):
+    """What to tell the user about a request for a credential of a file
+    of ``credentials.d`` that is not approved."""
+    return (
+        f"{display(name, 120)} is not approved, so this can only be typed: "
+        f"it is not looked up, kept or saved. {how_to_approve(name)}"
+    )
+
+
+def rule_not_approved(rule):
+    """What to tell the user when a rule that would allow asks, since its
+    file of ``rules.d`` is not approved; None for any other rule."""
+    if rule is None or rule.approved or rule.action != "allow":
+        return None
+    name = f"{rulefiles.DIRECTORY}/{rule.file.name}"
+    return (
+        f"{display(name, 120)} is not approved, so its rule asks instead of "
+        f"allowing. {how_to_approve(name)}"
+    )
+
+
+def describe_waiting(cfg):
+    """What does not work as written because a file is not approved: a
+    line for each file, empty if all are."""
+    out = [
+        f"{display(f.name, 120)} is not approved: its credentials can only "
+        "be typed, and its questions get a plain window. "
+        + how_to_approve(f.name)
+        for f in cfg.waiting_files()
+    ]
+    for p in cfg.rules.unapproved():
+        name = f"{rulefiles.DIRECTORY}/{p.path.name}"
+        out.append(
+            f"{display(name, 120)} is not approved: its allow rules ask. "
+            + how_to_approve(name)
+        )
+    return out
 
 
 def explain(cfg, domain, user=None):
@@ -1014,6 +1195,8 @@ def explain(cfg, domain, user=None):
         lines.append("Matching block: none")
     else:
         lines.append(f"Matching block: {res.block.describe()}")
+    if res.waiting:
+        lines.append(f"  {not_approved(res.waiting)}")
     lines.append("Policy:")
     width = max(len(k) for k in POLICY)
     for key in POLICY:
@@ -1112,6 +1295,29 @@ def describe_rule_files(cfg):
     return lines
 
 
+def describe_credential_files(cfg):
+    """Describe the questions and the files of ``credentials.d``, for
+    ``config check`` (a list of lines)."""
+    own = sum(q.file is None for q in cfg.questions)
+    lines = [f"Questions: {own}"] if own else []
+    if cfg.credential_files:
+        lines.append(f"{CREDENTIALS_DIR}:")
+    for f in cfg.credential_files:
+        numbers = [(len(f.data.get(key, [])), key) for key in FILE_KEYS]
+        counts = ", ".join(
+            f"{n} {key}{'' if n == 1 else 's'}" for n, key in numbers
+        )
+        state = "approved" if f.approved else (
+            "NOT APPROVED: its credentials can only be typed, its "
+            "questions get a plain window"
+        )  # fmt: skip
+        name = f.name.partition("/")[2]
+        lines.append(f"  {display(name, 100)}: {counts}, {state}")
+    if cfg.waiting_files():
+        lines.append("  See and approve them with: sesscred config approve")
+    return lines
+
+
 #: The commented example printed by ``sesscred config example``.
 EXAMPLE = """\
 # sesscred configuration: ~/.config/sesscred/config.toml
@@ -1137,6 +1343,18 @@ keepassxc = { url = "https://myhost.example", title = "My laptop" }
 domain = ["example.com", "*.example.com"]
 keepassxc = "https://example.com"
 cache = "8h"               # keep for at most 8 hours
+
+# Which password another program's question means (sesscred-askpass),
+# for a program that can ask through an askpass helper.
+# Try it with: sesscred config question 'backup: passphrase of /srv/data:'
+
+[[question]]
+text = '''backup: passphrase of (?P<path>/.+):'''
+domain = "{path}[backup]"  # its own word in brackets at the end
+
+[[credential]]
+domain = "*[backup]"
+cache = false
 
 # What a process is, when sesscred cannot tell: an interpreter that
 # runs the program named in its arguments, a wrapper to look through,

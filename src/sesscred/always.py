@@ -169,7 +169,7 @@ def propose(cfg, requester, domain, user, ruling):
     expected = None if raw is None else rulefiles.digest(raw)
     if expected != cfg.rules.digest:
         raise CannotPropose("rules.toml changed since this request was asked")
-    data = rulefiles._parse(raw) if raw else {}
+    data = rulefiles.parse_toml(raw) if raw else {}
     rule, program = narrowest(requester.facts, domain, user, data)
     deciding = ruling.rule
     own = len(data.get("rule", []))
