@@ -10,6 +10,7 @@ configuration file, no session, no store.
 
 from docutils import nodes
 from docutils.parsers.rst import Directive, directives
+from sphinx import addnodes
 
 
 def _default(value):
@@ -52,6 +53,20 @@ def _table(rows, header):
     return table
 
 
+def _definitions(rows):
+    """The same rows as a list, for the man page: a table does not fit
+    a terminal."""
+    result = nodes.definition_list()
+    for key, default, text in rows:
+        note = default if default == "required" else f"default: {default}"
+        term = nodes.term("", "", nodes.literal(key, key))
+        term += nodes.Text(f" ({note})")
+        result += nodes.definition_list_item(
+            "", term, nodes.definition("", nodes.paragraph(text=text))
+        )
+    return result
+
+
 def _schemas():
     """Return the documented schemas by directive argument."""
     from sesscred import config
@@ -66,17 +81,19 @@ def _schemas():
         "keepassxc": KeePassXCStore.SETTINGS,
         "secretservice": SecretServiceStore.SETTINGS,
         "command": CommandStore.SETTINGS,
+        "look": config.LOOK,
     }
 
 
 class ConfigReference(Directive):
-    """``.. sesscred-config:: SCHEMA``: a key/default/meaning table."""
+    """``.. sesscred-config:: SCHEMA``: a key/default/meaning table, or
+    a list in the man page."""
 
     required_arguments = 1
     option_spec = {"class": directives.class_option}
 
     def run(self):
-        """Render one schema as a table."""
+        """Render one schema."""
         name = self.arguments[0]
         schemas = _schemas()
         if name not in schemas:
@@ -89,7 +106,11 @@ class ConfigReference(Directive):
                 "required" if setting.required else _default(setting.default)
             )
             rows.append([key, default, setting.help])
-        return [_table(rows, ["Key", "Default", "Meaning"])]
+        table = _table(rows, ["Key", "Default", "Meaning"])
+        return [
+            addnodes.only("", table, expr="not man"),
+            addnodes.only("", _definitions(rows), expr="man"),
+        ]
 
 
 class ConfigExample(Directive):

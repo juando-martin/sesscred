@@ -22,4 +22,6 @@ contacts KeePassXC.
    internals
    modules
    cli
+   sesscred-askpass
+   git-credential-sesscred
    contributing

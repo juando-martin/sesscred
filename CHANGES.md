@@ -21,6 +21,12 @@ Questions of other programs:
 - A confirmation asked only because a file of `rules.d` is not approved now
   says so in the dialog itself, with the command that approves it.
 
+Man pages:
+
+- `sesscred(1)`, `sesscred-askpass(1)`, `git-credential-sesscred(1)` and
+  `sesscred(5)`, the configuration. They are made from the manual, which now
+  has a chapter for each helper.
+
 Helpers:
 
 - `sesscred-askpass --help` and `--version` (`-h`, `-V`) print the usage

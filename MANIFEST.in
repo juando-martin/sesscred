@@ -1,6 +1,7 @@
 include DESIGN.md README.md CHANGES.md LICENSE setup.cfg
 recursive-include docs *.rst *.py *.css
 recursive-include tools *.py
+recursive-include man *.1 *.5
 prune docs/_build
 recursive-include tests *.py
 global-exclude __pycache__ *.py[cod]

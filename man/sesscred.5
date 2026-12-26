@@ -1,0 +1,1374 @@
+.\" Man page generated from reStructuredText
+.\" by the Docutils 0.23.1 manpage writer.
+.
+.
+.nr rst2man-indent-level 0
+.
+.de1 rstReportMargin
+\\$1 \\n[an-margin]
+level \\n[rst2man-indent-level]
+level margin: \\n[rst2man-indent\\n[rst2man-indent-level]]
+-
+\\n[rst2man-indent0]
+\\n[rst2man-indent1]
+\\n[rst2man-indent2]
+..
+.de1 INDENT
+.\" .rstReportMargin pre:
+. RS \\$1
+. nr rst2man-indent\\n[rst2man-indent-level] \\n[an-margin]
+. nr rst2man-indent-level +1
+.\" .rstReportMargin post:
+..
+.de UNINDENT
+. RE
+.\" indent \\n[an-margin]
+.\" old: \\n[rst2man-indent\\n[rst2man-indent-level]]
+.nr rst2man-indent-level -1
+.\" new: \\n[rst2man-indent\\n[rst2man-indent-level]]
+.in \\n[rst2man-indent\\n[rst2man-indent-level]]u
+..
+.TH "SESSCRED" "5" "" "sesscred 0.12.2" "sesscred"
+.SH NAME
+sesscred \- configuration files of sesscred
+.nh
+.ds AD l
+.ad l
+.SH DESCRIPTION
+.sp
+The configuration is one optional TOML file:
+\fB~/.config/sesscred/config.toml\fP (more precisely
+\fB$XDG_CONFIG_HOME/sesscred/config.toml\fP), or the file named by
+\fB$SESSCRED_CONFIG\fP, or by \fB\-c FILE\fP\&. Without it, sesscred asks you
+and caches every credential until logout.
+.sp
+The file must be owned by you and not writable by group or others,
+since it decides who gets which credential. It never needs to contain
+secrets. Every key is checked: an unknown key, a wrong type or a name
+that is not defined is an error, reported with a suggestion, and
+sesscred refuses to run until it is fixed. \fBsesscred config check\fP
+reports every problem at once.
+.sp
+The settings below are generated from the same schema the checker uses.
+.SH HOW A REQUEST IS RESOLVED
+.INDENT 0.0
+.IP 1. 3
+The first \fB[[credential]]\fP block whose \fBdomain\fP matches the
+requested domain, and whose \fBuser\fP (if it has one) equals the
+requested user (if one was given), is used. When the caller names no
+user and the block has one, the block\(aqs user is used.
+.IP 2. 3
+Each policy setting comes from that block if it sets it, else from
+\fB[defaults]\fP, else from the default below. Lists are replaced, not
+merged.
+.IP 3. 3
+Store lookups (\fBkeepassxc = ...\fP) come only from the block.
+.UNINDENT
+.sp
+\fBsesscred config explain DOMAIN [USER]\fP shows the result, with the
+origin of every value.
+.sp
+Patterns use one wildcard, \fB*\fP, which matches any run of characters.
+Everything else is literal, including \fB[\fP, \fB]\fP and \fB?\fP, so
+\fBmyhost[sudo]\fP means exactly that. Durations are a number of seconds
+or a number with a unit: \fB\(dq90s\(dq\fP, \fB\(dq30m\(dq\fP, \fB\(dq8h\(dq\fP, \fB\(dq2d\(dq\fP\&.
+.SH Policy: [defaults] and [[credential]]
+.INDENT 0.0
+.TP
+.B \fBstores\fP (default: [])
+Password stores to ask, in order, before asking the user.
+.TP
+.B \fBcache\fP (default: true)
+Keep the credential for the session (true), never (false), or at most this long (\(dq8h\(dq).
+.TP
+.B \fBinput\fP (default: true)
+Whether the user may be asked to type this credential.
+.TP
+.B \fBallow_session\fP (default: true)
+Offer \(dqAllow for this session\(dq in confirmations: the same requester then gets this credential without asking until it leaves the cache.
+.TP
+.B \fBsave\fP (default: [])
+Stores that may save what the user types (or corrects after a wrong password), always after asking; \(dq*\(dq means every store that can. With several, the form asks which.
+.UNINDENT
+.sp
+A \fB[[credential]]\fP block also has \fBdomain\fP (a pattern or a list of
+patterns, required), an optional \fBuser\fP, and one lookup per store,
+such as \fBkeepassxc = ...\fP\&.
+.sp
+Who gets the credential is not set here but by the rules
+(Rules: rules.toml). A refusal ends the query: sesscred never falls back to
+another store or to the password dialog. All of this applies to cached
+credentials too.
+.SH Rules: rules.toml
+.sp
+Who gets which credential is decided by the rules, in \fBrules.toml\fP
+beside the configuration file (\fB~/.config/sesscred/rules.toml\fP). It
+has its own file because dialogs and the editor write it. They keep your
+comments, for which \fBtomlkit\fP is needed (\fBsesscred[edit]\fP). When they
+cannot be kept, the file as it was stays beside it as
+\fBrules.toml.bak\fP (\fB\&.bak2\fP and so on if there is one already), and
+sesscred says so. A \fBnote\fP in a rule is always kept, and dialogs show
+it. \fBsesscred rule example\fP prints a commented file. Without
+\fBrules.toml\fP, every request asks.
+.sp
+The rules are one list, tried in order: \fBthe first rule that fits a
+request decides\fP, and when none does, \fBotherwise\fP does (\fB\(dqask\(dq\fP
+unless you change it):
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+version = 2
+otherwise = \(dqask\(dq          # allow, ask or deny
+
+[program.nas]
+label = \(dqNAS mount script\(dq     # shown in dialogs
+path = \(dq~/bin/nas.sh\(dq
+
+[[rule]]                   # nas.sh may sudo mount /mnt/..., from cron
+program = \(dqnas\(dq
+tool = \(dqsudo\(dq
+command = \(dqmount /mnt/*\(dq
+from = \(dqcron\(dq
+domain = \(dqmyhost[sudo]\(dq
+action = \(dqallow\(dq
+
+[[rule]]                   # anything else nas.sh does with sudo: ask
+program = \(dqnas\(dq
+domain = \(dqmyhost[sudo]\(dq
+action = \(dqask\(dq
+note = \(dqcheck the mount point\(dq
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+To \fIask\fP needs an explicit \(dqyes\(dq. \(dqNo\(dq, closing the dialog, a timeout, or
+having no way to show a dialog all refuse. When you type the credential,
+the dialog where you type it is the question.
+.SS What a request is
+.sp
+sesscred reads the processes that led to the request and makes of them:
+.INDENT 0.0
+.TP
+.B the tool
+\fBsudo\fP, \fBsu\fP, \fBdoas\fP, \fBpkexec\fP, \fBssh\fP or \fBgit\fP, when it
+is the process that asked, with its \fIcommand\fP (for sudo, what it
+will run; for ssh, where it connects);
+.TP
+.B the program
+the nearest program or script past the tool, with its arguments;
+the others further out are looked at by \fBunder\fP;
+.TP
+.B the origin
+where the chain starts: \fBterminal\fP, \fBdesktop\fP, \fBcron\fP,
+\fBservice\fP (systemd), \fBssh\fP (a remote login), or \fBunknown\fP\&.
+.UNINDENT
+.sp
+Shells without a script, subshells and wrappers (\fBenv\fP, \fBnice\fP,
+\fBtimeout\fP, \fBnohup\fP, \fBsetsid\fP, \fBflock\fP, \fBxargs\fP and the like)
+are looked through. An interpreter running a script is that script.
+\fBsesscred requester\fP, run from anywhere, shows what sesscred makes of
+it.
+.sp
+A script started by a relative path (\fB\&./run.sh\fP) is looked for where it
+was started, also if it changed directory since. When sesscred cannot be
+sure where that was, its name is \fInot verified\fP: rules with its full path
+do not fit it. Start it by its full path to avoid that.
+.sp
+An \fBallow\fP becomes an \fBask\fP when the processes changed while sesscred
+read them, or could not all be read.
+.SS Programs: \fB[program.NAME]\fP
+.INDENT 0.0
+.TP
+.B \fBpath\fP
+What it is: a path with \fB/\fP is a file (\fB~\fP is your home
+directory), a name without one is that program anywhere. Paths are
+compared after resolving symbolic links. Required, unless \fBname\fP
+is given.
+.TP
+.B \fBname\fP
+In place of \fBpath\fP: what a recognizer calls it, such as
+\fBflatpak:org.example.App\fP\&.
+.TP
+.B \fBargs\fP
+Its arguments, when they tell it apart (see below).
+.TP
+.B \fBlabel\fP
+Shown in dialogs instead of its path.
+.TP
+.B \fBtext\fP
+Shown in dialogs instead of what it does; \fB{command}\fP in it
+becomes that.
+.UNINDENT
+.SS Rules: \fB[[rule]]\fP
+.sp
+A rule has an \fBaction\fP (\fB\(dqallow\(dq\fP, \fB\(dqask\(dq\fP or \fB\(dqdeny\(dq\fP) and the
+conditions it needs. What a rule leaves out fits anything.
+.INDENT 0.0
+.TP
+.B \fBprogram\fP
+A \fB[program.NAME]\fP: the program must be that one. \fB\(dqnone\(dq\fP: no
+program past the tool (\fBsudo\fP typed in a terminal).
+.TP
+.B \fBargs\fP
+With \fBprogram\fP: its arguments.
+.TP
+.B \fBtool\fP
+\fB\(dqsudo\(dq\fP, \fB\(dqssh\(dq\fP\&... or \fB\(dqnone\(dq\fP (no tool asked).
+.TP
+.B \fBcommand\fP
+With \fBtool\fP: what it does.
+.TP
+.B \fBfrom\fP
+An origin, or a list of them.
+.TP
+.B \fBunder\fP
+With \fBprogram\fP: another program further out, \(dq\fBprogram\fP, run by
+this one\(dq. A name, or \fB{ program = \(dqNAME\(dq, args = ... }\fP\&.
+.TP
+.B \fBonly\fP
+\fBtrue\fP: there are no programs but \fBprogram\fP (and \fBunder\fP).
+.TP
+.B \fBdomain\fP
+A pattern, or a list of them.
+.TP
+.B \fBuser\fP
+The user. A rule with \fBuser\fP cannot decide while the user is not
+known yet (the dialog asks for it): it is decided once you type it.
+\fB{ exact = \(dq\(dq }\fP is no user at all, as for a password alone.
+.TP
+.B \fBnote\fP
+A note, shown with the rule.
+.TP
+.B \fBid\fP
+A name of its own, optional: sesscred adds one to each rule when it
+has to write the file anew.
+.UNINDENT
+.sp
+Patterns have one wildcard, \fB*\fP; \fB{ exact = \(dq...\(dq }\fP is a value with
+no wildcard. \fBargs\fP and \fBcommand\fP as a string are matched against
+the arguments joined by spaces, so \fB\(dq\-\-mount *\(dq\fP also matches
+\fB\-\-mount x \-\-force\fP\&. As a list they have one pattern per argument and
+must match each of them; \fB\(dq...\(dq\fP at the end means \(dqand any more\(dq, and
+\fB[]\fP (or \fB\(dq\(dq\fP) no arguments:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+args = [\(dq\-\-mount\(dq, \(dq*\(dq]
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+Empty arguments at the end of a command line are not seen: a list cannot
+end with \fB\(dq\(dq\fP, and \fB[\(dq\-\-mount\(dq, \(dq*\(dq]\fP does not match \fB\-\-mount \(dq\(dq\fP
+(write \fB[\(dq\-\-mount\(dq, \(dq...\(dq]\fP).
+.sp
+A program fits by what sesscred made of it, or by its own executable
+with all its arguments: a deny for \fBjava\fP covers every jar.
+.sp
+\fBsesscred config check\fP warns about a rule that can never decide
+because the ones before it cover it, and about one that is partly
+overridden. \fBsesscred rule explain DOMAIN [USER]\fP walks the rules for
+a request from where it is run: each rule tried, why it does not fit,
+and the one that decides. \fBsesscred requester show DOMAIN\fP says the
+same in short. \fBsesscred config explain DOMAIN\fP lists the rules that
+may decide for a domain.
+.sp
+\fBWarning:\fP
+.INDENT 0.0
+.INDENT 3.5
+\fBsudo asks only once in a while.\fP After it has got the password, it
+does not ask again in that terminal for some time (15 minutes unless
+\fBtimestamp_timeout\fP in sudoers says otherwise), so sesscred is not
+asked either. An \fBallow\fP for \fBsudo safe\-thing\fP thus also lets
+\fBsudo unsafe\-thing\fP run after it, even with a \fBdeny\fP for that one.
+Rules for single sudo commands only work as they read with
+\fBDefaults timestamp_timeout=0\fP, with which sudo always asks.
+.UNINDENT
+.UNINDENT
+.sp
+Telling programs apart is a safety check against mistakes, not
+protection from programs running as you: such programs can forge their
+command line. A process\(aqs own name for itself (its \fBargv[0]\fP) counts
+for a tool, a wrapper or where requests start only when its executable
+cannot be read because it runs as another user, as \fBsudo\fP (set\-uid)
+and root\(aqs cron do; a program of yours that hides its executable is not
+believed. Such names are marked \fI(name not verified)\fP in dialogs. cron
+and sshd, which rewrite their command lines, are recognised by their
+kernel name.
+.SS Package files: \fBrules.d\fP
+.sp
+A package can add rules for its own programs in a file of
+\fB~/.config/sesscred/rules.d\fP; the files are read by name, after
+\fBrules.toml\fP\&. Such a file may only name programs it defines, each a
+full path without \fB*\fP, and its \fBallow\fP counts as \fBask\fP until you
+approve it:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+sesscred rule approve 50\-backup.toml
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+which shows its programs and rules first. Approval is kept in
+\fBrules.toml\fP with the file\(aqs checksum: a changed file must be approved
+again. The directory and its files must be yours and not writable by
+group or others, and a file with any problem stops sesscred, as the
+main one does: leaving it out could lose a \fBdeny\fP\&. Files starting with
+\fB\&.\fP are ignored. \fBsesscred config check\fP lists the files in use.
+.sp
+A configuration file given with \fB\-c\fP or \fB$SESSCRED_CONFIG\fP uses the
+\fBrules.toml\fP and \fBrules.d\fP beside it.
+.SS Questions of other programs: \fB[[question]]\fP
+.sp
+\fBsesscred\-askpass\fP knows the questions of \fBsudo\fP and \fBssh\fP\&. Any
+other program that asks through an askpass helper gets a plain window: no
+store is asked, and nothing is kept. A \fB[[question]]\fP in
+\fBconfig.toml\fP says which password its question means:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[[question]]
+text = \(aq\(aq\(aqbackup: passphrase of (?P<path>/.+), to .+:\(aq\(aq\(aq
+domain = \(dq{path}[backup]\(dq
+
+[[credential]]
+domain = \(dq*[backup]\(dq
+stores = [\(dqkeepassxc\(dq]
+keepassxc = { url = \(dqhttps://backup.example.com\(dq, title = \(dqBackup\(dq }
+cache = false
+.EE
+.UNINDENT
+.UNINDENT
+.INDENT 0.0
+.TP
+.B \fBtext\fP
+A regular expression (Python\(aqs) that the whole question must match,
+without the spaces around it. \fB(?P<path>/.+)\fP is a group named
+\fBpath\fP\&. Write it between \fB\(aq\(aq\(aq\fP, so that \fB\e\fP needs no doubling.
+.TP
+.B \fBdomain\fP
+The domain of the password; \fB{path}\fP is what the group captured. It
+must end with a word of your own in brackets, other than \fB[sudo]\fP,
+\fB[ssh]\fP and \fB[http]\fP, so that no question leads to a password meant
+for something else.
+.TP
+.B \fBuser\fP
+The user, a text or \fB{group}\fP\&. By default, your login name.
+.UNINDENT
+.sp
+The questions of \fBsudo\fP and \fBssh\fP come first; then the first
+\fB[[question]]\fP that matches decides. See what a question becomes, without
+asking or handing out anything, with:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+sesscred config question \(aqbackup: passphrase of /srv/data, to nas:\(aq
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+A question only says \fIwhich\fP password is meant. Any program can print the
+same words, so the rules, the cache and the stores apply as always, and
+the dialogs show the question itself.
+.sp
+The plain window is used, and says why, if a group captured nothing, a
+\fB*\fP, a line break or a character that cannot be seen; if the question is
+longer than 4096 characters; or if comparing it takes more than 2 seconds.
+.sp
+\fBSaving.\fP With \fBsave\fP, you are offered to save what you type. sesscred
+cannot tell whether these programs accepted it, so the form says so and
+suggests saving at once. If you choose \fIwhen it works\fP instead, it is
+saved when another process gets it from the cache, or when you run
+\fBsesscred save DOMAIN USER\fP\&. With \fBcache = false\fP it can only be saved
+at once.
+.sp
+\fBA wrong password.\fP The same question from the same process within 10
+minutes means that the last answer was wrong, and you are asked. A program
+that ends instead is a new process next time, and gets the same password
+again. Correct it in its store, then forget the cached one, if any:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+sesscred forget \(aq/srv/data[backup]\(aq alice
+.EE
+.UNINDENT
+.UNINDENT
+.SS Further credentials: \fBcredentials.d\fP
+.sp
+\fB~/.config/sesscred/credentials.d/*.toml\fP hold more \fB[[credential]]\fP
+and \fB[[question]]\fP tables, and nothing else: one file per package, or
+per program. Those of \fBconfig.toml\fP are tried first, then each file\(aqs in
+order of name. The files must be yours and not writable by group or
+others, and a problem in one stops sesscred.
+.sp
+A file counts once you approve it, whether you or a package wrote it:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+sesscred config approve 50\-backup.toml
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+which shows its tables first; without a name it goes through every file
+that waits. Approval is kept in \fBrules.toml\fP with the file\(aqs checksum: a
+changed file must be approved again. \fBsesscred config check\fP lists the
+files and those that wait.
+.sp
+\fBAny edit counts\fP, your own too, even of a comment: approve the file
+again after it, or what depends on it stops. Until then its questions get
+the plain window, and a password that one of its \fB[[credential]]\fP tables
+is for can only be typed: it is not looked up, kept or saved. A script with
+nobody there to type gets no password. The dialogs say which file is not
+approved and how to approve it; without a dialog, the warnings do. The
+editor shows it above its pages. Tables in \fBconfig.toml\fP never need
+approval. Ignoring the file would be
+worse: \fB[defaults]\fP could look the password up, or offer to save it,
+where the file says not to. So a file that waits with \fBdomain = \(dq*\(dq\fP
+stops the stores for every domain that \fBconfig.toml\fP has no table for.
+.sp
+The editor shows these tables, but does not change them.
+.SS Recognizing programs: \fB[recognize.NAME]\fP
+.sp
+In \fBconfig.toml\fP, tables of \fB[recognize.NAME]\fP say what processes
+are, when sesscred cannot tell by itself. \fBpath\fP is a pattern as in
+\fB[program.NAME]\fP, or a list of them. With \fBversions = true\fP a
+version number may follow: \fBpath = \(dqpython\(dq\fP then also matches
+\fBpython3.13\fP\&. In place of \fBpath\fP, \fBregex\fP is a regular expression
+the whole name (without its directory) must match, such as
+\fB\(dq(tclsh|wish)[0\-9.]*\(dq\fP\&. \fBrole\fP is one of:
+.INDENT 0.0
+.TP
+.B \fB\(dqruns\(dq\fP
+An interpreter: the program is the script it runs. \fBprogram\fP says
+which argument that is: \fB\(dqfirst\(dq\fP (the first that is not an
+option, the default), \fB{ option = \(dq\-jar\(dq }\fP (the one after it), or
+\fB{ after = \(dqrun\(dq }\fP (the first after that subcommand).
+\fBvalue_options\fP are options that take a value, and \fBno_program\fP
+options that mean there is no script to name (\fB\-c\fP). \fBflags\fP are
+the long options without a value (\fB\-\-norc\fP). A long option in none
+of them, followed by something that may be its value, leaves the
+interpreter as the program. \fBattached\fP
+are short options whose value can only be written joined to them
+(\fBperl \-i.bak\fP), and \fBshell = true\fP says it is a shell, which
+reads \fB+o\fP as an option too.
+.TP
+.B \fB\(dqwrapper\(dq\fP
+Looked through, like \fBnice\fP\&.
+.TP
+.B \fB\(dqtool\(dq\fP
+A tool, like \fBsudo\fP\&.
+.TP
+.B \fB\(dqorigin\(dq\fP
+Where requests start, with \fBorigin = \(dqdesktop\(dq\fP (or \fBterminal\fP,
+\fBcron\fP, \fBservice\fP, \fBssh\fP): your window or session manager, if
+sesscred does not know it.
+.UNINDENT
+.sp
+For example:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[recognize.java]
+path = \(dqjava\(dq
+role = \(dqruns\(dq
+program = { option = \(dq\-jar\(dq }
+value_options = [\(dq\-cp\(dq, \(dq\-classpath\(dq]
+
+[recognize.mywm]
+path = \(dq/usr/bin/mywm\(dq
+role = \(dqorigin\(dq
+origin = \(dqdesktop\(dq
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+Programs that run others on your behalf (shells, \fBsudo\fP, your
+scripts) are not origins: what is above them would no longer tell
+requests apart.
+.sp
+What sesscred knows without configuration is in the same format, in
+\fBrecognize.toml\fP in its package: the shells, interpreters, wrappers
+(\fBnice\fP, \fBtimeout\fP\&...), tools (\fBsudo\fP, \fBssh\fP, \fBgit\fP\&...),
+desktops, cron and sshd. Your entries are tried before it. An entry of
+yours with the NAME of one of them replaces it, and \fBoff = true\fP
+alone turns it off:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[recognize.xfce4\-panel]
+off = true
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+Turning one off or changing it changes what your rules see: a program
+it looked through, or the desktop it stopped at, becomes a program of
+the request, so a rule that matched may no longer match. Copy the
+shipped entry when you change it, and check your rules with \fBsesscred
+requester\fP afterwards.
+.SS Upgrading from 0.10
+.sp
+\fB[requester.NAME]\fP, \fBrequesters.d\fP, \fBrequester_dir\fP,
+\fBtrusted\fP, \fBblocked\fP, \fBotherwise\fP and \fBconfirm\fP in
+\fBconfig.toml\fP, \fBwrappers\fP and \fBscope_limits\fP are gone: sesscred
+refuses to run while the configuration has any of them, and says so.
+Nothing is handed out meanwhile, but \fBsudo \-A\fP, ssh and git fail
+through sesscred until the configuration is converted, so convert it
+first, then upgrade.
+.sp
+\fBtools/convert\-rules.py\fP writes the rules that decide as 0.10 did. It
+is in sesscred\(aqs sources, not in the installed package, and it needs a
+git clone of them: it takes 0.10.0\(aqs own code from the \fBv0.10.0\fP tag
+and runs it in a separate process to get the old decisions (or give
+\fB\-\-old\-src DIR\fP, a directory holding 0.10\(aqs \fBsesscred\fP package). It
+needs Python 3.11 or later and nothing else.
+.INDENT 0.0
+.IP 1. 3
+With 0.10 still installed, in your desktop session (it also compares
+the requests recorded in it), convert into a new directory:
+.INDENT 3.0
+.INDENT 3.5
+.sp
+.EX
+git clone https://github.com/juando\-martin/sesscred.git
+cd sesscred
+python3 tools/convert\-rules.py \-\-out ~/sesscred\-converted
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+It reads \fB~/.config/sesscred/config.toml\fP and its
+\fBrequesters.d\fP (give another file as an argument) and never
+changes them. It writes:
+.INDENT 3.0
+.IP \(bu 2
+\fBrules.toml\fP: the rules, in an order that gives 0.10\(aqs decisions
+(\fBblocked\fP and \fBfinal\fP denies first, then \fBtrusted\fP, then
+each requester\(aqs lists by descending priority), leaving out those
+that decide nothing the others do not;
+.IP \(bu 2
+\fBconfig.toml\fP: your file without the removed settings, comments
+kept, with \fB[recognize.NAME]\fP tables for the old \fBwrappers\fP and
+\fBscope_limits\fP;
+.IP \(bu 2
+\fBreport.txt\fP: what could not be converted (a chain naming three
+or more programs, which a rule cannot say), what is wider than
+before, and every request on which the old and the new rules
+decide differently, among sample requests for each old requester
+and domain and the requests recorded this session.
+.UNINDENT
+.IP 2. 3
+Read \fBreport.txt\fP\&. Fix \fBrules.toml\fP there by hand if something is
+wider than you want; \fBsesscred rule example\fP shows the format.
+.IP 3. 3
+Keep a copy of your configuration, upgrade, and put the two files in
+place:
+.INDENT 3.0
+.INDENT 3.5
+.sp
+.EX
+cp \-a ~/.config/sesscred ~/.config/sesscred.bak\-0.10
+pipx upgrade sesscred          # or however you installed it
+cp ~/sesscred\-converted/rules.toml ~/sesscred\-converted/config.toml ~/.config/sesscred/
+sesscred config check
+.EE
+.UNINDENT
+.UNINDENT
+.IP 4. 3
+See what decides a request: \fBsesscred rule explain \(aqmyhost[sudo]\(aq\fP
+from where it is made, and \fBsesscred requester recent\fP for the
+recent ones. \fBsesscred edit\fP shows the rules as sentences.
+.UNINDENT
+.sp
+The old \fBrequesters.d\fP is no longer read; delete it when you are
+satisfied. If \fB[prompt] ui\fP lists dialogs, sesscred\(aqs own (\fBgtk\fP)
+are used only if you add it there. To go back, reinstall 0.10.0 and
+restore the copy:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+rm \-rf ~/.config/sesscred && cp \-a ~/.config/sesscred.bak\-0.10 ~/.config/sesscred
+.EE
+.UNINDENT
+.UNINDENT
+.SH Dialogs: [prompt]
+.INDENT 0.0
+.TP
+.B \fBui\fP (default: [\(dqgtk\(dq, \(dqzenity\(dq, \(dqkdialog\(dq, \(dqyad\(dq, \(dqtty\(dq])
+Dialog programs to use, in order of preference.
+.TP
+.B \fBtimeout\fP (default: 120)
+Seconds before an unanswered dialog counts as cancelled.
+.TP
+.B \fBdetails\fP (default: false)
+Show everything about a request at once: without \(dqMore…\(dq, or with sesscred\(aqs own dialog\(aqs Details open.
+.TP
+.B \fBremember_requests\fP (default: \(dqasked\(dq)
+Requests kept to make rules from: every one that showed a dialog (\(dqasked\(dq, or true), only those you save in a dialog (\(dqsaved\(dq), also those decided without asking (\(dqall\(dq), or \(dqnone\(dq (or false). They include command lines, which may hold secrets of other programs.
+.TP
+.B \fBkeep_requests\fP (default: \(dqsession\(dq)
+Where recorded requests are kept: in memory until you log out (\(dqsession\(dq, only where $XDG_RUNTIME_DIR is a tmpfs), or in a file only you can read (\(dqdisk\(dq, at most 200 and 30 days), so that those made while you were away are still there. On disk, command lines that hold secrets stay there too.
+.UNINDENT
+.SH Cache: [session]
+.INDENT 0.0
+.TP
+.B \fBbackend\fP (default: \(dqkeyring\(dq)
+Cache backend.
+.TP
+.B \fBname\fP (default: \(dqdefault\(dq)
+Cache name (\-n overrides it).
+.UNINDENT
+.SH KeePassXC: [store.keepassxc]
+.INDENT 0.0
+.TP
+.B \fBsocket\fP (default: (none))
+Browser\-integration socket path (default: the first one owned by you in the usual places).
+.TP
+.B \fBunlock\fP (default: true)
+Show KeePassXC\(aqs unlock dialog when locked.
+.TP
+.B \fBunlock_wait\fP (default: (none))
+Seconds to wait for the database to be unlocked, at most the timeout (default: 30, or the timeout set here); then the next store is asked, or the password typed.
+.TP
+.B \fBtimeout\fP (default: (none))
+Seconds to wait for KeePassXC (default: the dialog timeout); the unlock waits unlock_wait.
+.TP
+.B \fBgroup\fP (default: (none))
+Group offered for saved entries, as a path below the root (\(dqParent/Child\(dq; default: \(dqKeePassXC\-Browser Passwords\(dq).
+.UNINDENT
+.sp
+The default \fBtimeout\fP is \fB[prompt]\fP\(aqs.
+.sp
+When KeePassXC is closed, or its database stays locked for
+\fBunlock_wait\fP seconds, and no other store gives the password,
+sesscred asks before showing a typing dialog: \fBTry again\fP (the
+default: open or unlock it first), \fBCancel\fP or \fBType it\fP\&. If
+nobody answers before the dialog\(aqs timeout, the request is cancelled.
+Any store may have a \fBstart\fP command, for example
+\fBstart = [\(dqkeepassxc\(dq]\fP, or the script you start it with (a list of
+words); when KeePassXC is closed, sesscred first asks \fBOpen
+KeePassXC\fP or \fBNot now\fP (the default). Only a click on \fBOpen
+KeePassXC\fP runs the command, never Enter or the timeout; sesscred
+then waits for KeePassXC. If the command cannot run, or fails and
+KeePassXC does not come, the next question says so. A typing dialog never opens unless you
+choose it: KeePassXC\(aqs unlock dialog may still be open, and what you
+type there could land in it. After three tries, the request fails.
+\fBstart\fP runs a program, so the editor counts it as a dangerous
+change. With \fBunlock = false\fP, a locked database is not waited for
+nor asked about: the typing dialog opens at once (unless KeePassXC
+was just started from that question), and KeePassXC is not offered
+to save what you type.
+.sp
+A \fB[[credential]]\fP block
+selects KeePassXC entries with \fBkeepassxc = \(dqURL\(dq\fP or
+\fBkeepassxc = { url = \(dq...\(dq, title = \(dq...\(dq, login = \(dq...\(dq }\fP:
+.INDENT 0.0
+.TP
+.B \fBurl\fP
+What KeePassXC searches for. Without a scheme, \fBhttps://\fP is tried,
+then \fBhttp://\fP\&.
+.TP
+.B \fBtitle\fP
+Keep only entries with exactly this title.
+.TP
+.B \fBlogin\fP
+The user name stored in KeePassXC, when it differs from the one
+callers ask for. Without it, entries are filtered by the requested
+user; an entry with an empty login (a password\-only secret such as a
+key passphrase) serves any requested user when no entry has that
+login.
+.UNINDENT
+.sp
+Without a lookup, a domain that looks like a host name is searched as
+\fBhttps://DOMAIN\fP then \fBhttp://DOMAIN\fP; other domains are not
+searched. When several entries match, the first one KeePassXC returns
+is used.
+.sp
+Saving to KeePassXC (\fBsave = [\(dqkeepassxc\(dq]\fP) adds an entry through the
+same connection, without a KeePassXC dialog, in the group chosen in the
+form (\fBgroup\fP above sets the suggestion; typing a new path such as
+\fBWork/VPN\fP creates it, after KeePassXC asks). KeePassXC sets the
+entry\(aqs title from the URL\(aqs host, and keeps the change until it saves
+the database (at once with \fIAutomatically save after every change\fP).
+The URL is how sesscred finds the entry again: for a domain that is not
+a host name (\fBmyhost[sudo]\fP), give the same URL in a
+\fBkeepassxc = \(dqURL\(dq\fP lookup. An existing entry with the same URL and
+user but another password is never overwritten.
+.SH Desktop keyring: [store.secretservice]
+.sp
+Reads the desktop keyring through the Secret Service D\-Bus API:
+gnome\-keyring, KeePassXC with \fISecret Service Integration\fP enabled,
+KWallet 6, or whichever service owns \fBorg.freedesktop.secrets\fP\&.
+Needs the \fBsecretservice\fP extra (secretstorage). Add it to
+\fBstores\fP to use it:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[defaults]
+stores = [\(dqkeepassxc\(dq, \(dqsecretservice\(dq]
+.EE
+.UNINDENT
+.UNINDENT
+.INDENT 0.0
+.TP
+.B \fBunlock\fP (default: true)
+Ask the keyring to unlock a locked collection (with its own dialog).
+.TP
+.B \fBtimeout\fP (default: (none))
+Seconds to wait for the keyring and its dialogs (default: the [prompt] timeout).
+.TP
+.B \fBsearch\fP (default: [\(dqsesscred\(dq, \(dqkeyring\(dq, \(dqnetwork\(dq])
+Conventions tried, in order, for a domain without a lookup: \(dqsesscred\(dq (items sesscred wrote), \(dqkeyring\(dq (python\-keyring\(aqs service/username), \(dqnetwork\(dq (server/user, for host names).
+.TP
+.B \fBcollection\fP (default: \(dqdefault\(dq)
+Where saved credentials go by default: \(dqdefault\(dq (the keyring\(aqs default collection) or a collection\(aqs label.
+.UNINDENT
+.sp
+Without a lookup, the conventions of \fBsearch\fP are tried in order:
+.INDENT 0.0
+.TP
+.B \fBsesscred\fP
+Items sesscred stored (schema \fBio.readthedocs.sesscred.Credential\fP,
+attributes \fBdomain\fP and \fBuser\fP).
+.TP
+.B \fBkeyring\fP
+python\-keyring\(aqs items: \fBservice\fP = the domain, login in
+\fBusername\fP\&. Also what \fBsecret\-tool store service DOMAIN username
+USER\fP creates.
+.TP
+.B \fBnetwork\fP
+Network passwords (git\(aqs libsecret helper, GNOME): \fBserver\fP = the
+host, with \fBport\fP for \fBhost:port\fP and \fBprotocol = \(dqssh\(dq\fP for
+\fBhost[ssh]\fP\&. Not used for other domains (\fBmyhost[sudo]\fP, key
+paths).
+.UNINDENT
+.sp
+A \fB[[credential]]\fP block can name the item instead, with
+\fBsecretservice = \(dqSERVICE\(dq\fP (python\-keyring\(aqs service name) or a table
+of attributes that must match exactly, such as \fBsecretservice = {
+server = \(dqgit.example.com\(dq }\fP or \fBsecretservice = { Title = \(dqNAS\(dq }\fP
+for a KeePassXC entry. The login is read from \fBusername\fP, \fBuser\fP,
+\fBUserName\fP or \fBaccount\fP; \fBuser_attr = \(dqNAME\(dq\fP in the table names
+another attribute.
+.sp
+Among several items, sesscred takes one with the requested user (an
+item without a login serves any user when none has it), preferring
+unlocked and recently changed items. A locked collection is unlocked
+with the keyring\(aqs own dialog when \fBunlock\fP is true; if that dialog is
+not answered within \fBtimeout\fP, sesscred stops waiting and asks the
+next store, leaving the dialog open; if no store has the password, it
+asks whether to try again before you type it.
+.sp
+The keyring has no access control of its own: once it is unlocked, any
+program running as you can read all of it. Permissions only cover what
+programs get \fIthrough\fP sesscred.
+.SH Password-manager commands: type = \(dqcommand\(dq
+.sp
+A store of type \fBcommand\fP runs a password manager\(aqs command\-line
+tool: \fBpass\fP, \fBgopass\fP, \fBrbw\fP (Bitwarden), \fBop\fP (1Password) and
+the like. Each tool is a \fB[store.NAME]\fP table of its own:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[store.pass]
+type = \(dqcommand\(dq
+get  = [\(dqpass\(dq, \(dqshow\(dq, \(dq{lookup}\(dq]
+save = [\(dqpass\(dq, \(dqinsert\(dq, \(dq\-m\(dq, \(dq\-f\(dq, \(dq{lookup}\(dq]
+save_input = \(dqentry\(dq          # it stores all it reads
+not_found = { exit = [1], message = \(dqis not in the password store\(dq }
+
+[[credential]]
+domain = \(dqmyhost[sudo]\(dq
+stores = [\(dqpass\(dq]
+save = [\(dqpass\(dq]
+pass = \(dqsystem/sudo\(dq          # the entry: {lookup}
+.EE
+.UNINDENT
+.UNINDENT
+.INDENT 0.0
+.TP
+.B \fBget\fP (default: (none))
+Command printing the credential, e.g. [\(dqpass\(dq, \(dqshow\(dq, \(dq{lookup}\(dq]. Required.
+.TP
+.B \fBsave\fP (default: (none))
+Command storing a credential, read from its standard input (none: the store cannot save).
+.TP
+.B \fBformat\fP (default: \(dqlines\(dq)
+Output of \(dqget\(dq: \(dqlines\(dq (password first, then \(dqlogin: USER\(dq) or \(dqjson\(dq.
+.TP
+.B \fBjson_password\fP (default: \(dqpassword\(dq)
+Path of the password in \(dqjson\(dq output.
+.TP
+.B \fBjson_user\fP (default: \(dqusername\(dq)
+Path of the user in \(dqjson\(dq output.
+.TP
+.B \fBsave_input\fP (default: \(dqpassword\(dq)
+What \(dqsave\(dq reads: \(dqpassword\(dq, that line; \(dqpassword\-and\-login\(dq, it and a \(dqlogin: USER\(dq line; \(dqentry\(dq, the same for a new entry, and to correct one the whole entry with its first line changed (the command must store all it reads).
+.TP
+.B \fBnot_found\fP (default: {\(aqexit\(aq: (1,), \(aqmessage\(aq: None})
+What \(dqno such entry\(dq looks like: exit codes ([1]), or { exit = [1], message = \(dqTEXT\(dq } where TEXT is printed by the tool on its error output (required with \(dqsave\(dq).
+.TP
+.B \fBtimeout\fP (default: (none))
+Seconds the tool may take, including its own dialogs (default: the [prompt] timeout).
+.UNINDENT
+.sp
+\fB{domain}\fP, \fB{user}\fP and \fB{lookup}\fP are replaced inside the
+arguments (\fB{lookup}\fP is the block\(aqs \fBNAME = \(dq...\(dq\fP, else the
+domain); an argument that is just \fB{user}\fP is left out when there is
+no user, and \fB{{\fP/\fB}}\fP are literal braces. The command runs without
+a shell, and a value that would make an argument start with \fB\-\fP is
+refused. With \fBformat = \(dqlines\(dq\fP (the \fBpass\fP layout) the first line
+is the password and a \fBlogin:\fP, \fBuser:\fP or \fBusername:\fP line the
+user; with \fBformat = \(dqjson\(dq\fP the values are read at the dotted paths
+\fBjson_password\fP and \fBjson_user\fP:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[store.bw]
+type = \(dqcommand\(dq
+get = [\(dqrbw\(dq, \(dqget\(dq, \(dq\-\-raw\(dq, \(dq{domain}\(dq, \(dq{user}\(dq]
+format = \(dqjson\(dq
+json_password = \(dqdata.password\(dq
+json_user = \(dqdata.username\(dq
+
+[store.op]
+type = \(dqcommand\(dq
+get = [\(dqop\(dq, \(dqread\(dq, \(dqop://Private/{lookup}/password\(dq]
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+The tool\(aqs exit status 0 means found. \fBnot_found\fP says what \(dqno such
+entry\(dq looks like: exit codes (\fBnot_found = [1]\fP, the default), or
+exit codes \fIand\fP a text the tool prints on its error output
+(\fBnot_found = { exit = [1], message = \(dq...\(dq }\fP, matched ignoring
+case). Anything else, or \fBtimeout\fP, means the tool cannot be used now
+and the next store is asked. Many tools exit with 1 for every error,
+a locked vault as well as a missing entry, so give the message when you
+can; see what your tool prints with, for example, \fBpass show
+no/such/entry\fP\&. Passwords only travel through the tool\(aqs standard input
+and output; its error output is read only for this match, never logged.
+.sp
+With \fBsave\fP, the store can save what you type (see below): the form
+asks for the entry name, the password goes to the command\(aqs standard
+input, and an entry that already holds another password is never
+overwritten. sesscred checks that by reading the entry first, so
+\fBsave\fP requires the \fBmessage\fP form of \fBnot_found\fP: a save never
+relies on an exit code that might mean \(dqlocked\(dq. Tools do not protect
+the entry themselves: \fBpass insert\fP overwrites without asking when its
+input is not a terminal, with or without \fB\-f\fP\&. An entry that exists
+but in which sesscred finds no password (an empty first line, a wrong
+\fBjson_password\fP) is not overwritten either.
+.sp
+\fBsave_input\fP says what the command reads: the password
+(\fB\(dqpassword\(dq\fP, the default), or also a \fBlogin:\fP line
+(\fB\(dqpassword\-and\-login\(dq\fP), or \fB\(dqentry\(dq\fP\&. The last one matters when you
+correct a wrong password (\fIUpdate\fP) in an entry with other lines, such
+as notes, a URL or an \fBotpauth\fP line: \fBsave\fP then gets the whole
+entry as \fBget\fP printed it, with only the first line changed, and
+nothing is lost. Set it only if the command stores all it reads, as
+\fBpass insert \-m\fP does: one that takes all of it for the password would
+save your notes as part of the password. Without it, such an entry is
+not updated, and a warning says so. A new entry gets the password and
+the \fBlogin:\fP line. A \fBjson\fP entry is never updated: change it with
+the password manager.
+.SH ALLOW FOR THIS SESSION
+.sp
+When sesscred has to ask, the confirmation dialog offers three answers:
+\fIDeny\fP (the default), \fIAllow\fP, and \fBAllow for this session\fP\&. The last
+one also remembers the program that asked: the same program, with the
+same arguments, gets that credential without asking again until it
+leaves the cache (you log out, \fBsesscred forget\fP, a wrong password,
+or its \fBcache\fP time). \(dqThe same program\(dq is judged from what sesscred made of the request
+(Rules: rules.toml): the tool and its command, each program with its
+arguments, and the origin. A program started from a terminal and the
+same one started from a launcher are asked separately.
+.sp
+The dialog where you type a password offers the same choice, except with
+kdialog. A deny always wins, and saving always asks. \fBallow_session =
+false\fP in a block removes the choice for that credential;
+\fBsesscred list\fP shows how many programs an entry is allowed for.
+.SH ALWAYS…
+.sp
+sesscred\(aqs own dialog (\fBgtk\fP) has a \fIRemember\fP choice under the
+question: \fIno\fP, \fIfor this session\fP (when offered) and \fIalways…\fP\&.
+Choose \fIalways…\fP and press \fBAllow\fP or \fBDeny\fP: it shows the rule it
+would add, and \fBAlways allow\fP (or \fBAlways deny\fP) adds it and
+answers; \fICancel\fP, the default, goes back to the question.
+.sp
+zenity, yad and the terminal offer an \fBAlways…\fP button (\fBa\fP in a
+terminal) instead. It does not answer yet: it shows the rule it would add to
+\fBrules.toml\fP, the narrowest one for this request: the program you or
+cron started, with exactly these arguments; the tool with exactly this
+command; where the request started; the domain; and the user. The rule
+goes just above the rule that asked, or at the end when no rule of
+\fBrules.toml\fP did, and any rule it would hide, or be hidden by, is
+named. Press \fBAlways allow\fP or \fBAlways deny\fP to add it and answer
+this request the same way; \fICancel\fP, the default, as for Escape or a
+timeout, goes back to the question without adding anything.
+.sp
+A program sesscred cannot verify (its file could not be read) or that
+is not a full path gets no rule, and neither does a request whose
+processes changed while sesscred read them; the dialog says why. If
+\fBrules.toml\fP changed since the request was decided, nothing is added.
+A new program gets a \fB[program.NAME]\fP table of its own, and the rule a
+\fBnote\fP with the date. Edit the rule afterwards to widen it: without
+its \fBargs\fP, say, it fits any arguments (Rules: rules.toml).
+.SH WHAT DIALOGS SHOW
+.sp
+Dialogs are short: who wants the password, what for, and who started
+that program:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+NAS mount script wants the password of alice for myhost[sudo]
+to run: mount /mnt/nas
+started by: the script ~/bin/nightly.sh
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+\fIMore…\fP asks the same question showing the rest: where the password comes
+from, the processes, where the request started, and which rule decided.
+sesscred\(aqs own dialog keeps it in the same window: \fBDetails\fP, at the
+left of the buttons, opens the rest in a box under the choices, and
+closes it again; who asks, what for, and short notes such as \fIThe last
+password was refused\fP are always shown. kdialog has no room for the
+button, so it shows everything at once; so do the others with
+\fBdetails = true\fP in \fB[prompt]\fP, which also opens \fBDetails\fP at
+first.
+.sp
+When a password is asked again because the last one was wrong, the
+dialog where you type it says so: \fIThe last password was refused.\fP For
+an ssh key it asks for \fIthe passphrase of the ssh key PATH\fP\&.
+.SH USING A PASSWORD ALREADY IN A STORE
+.sp
+When no store has the password, sesscred\(aqs own dialog (\fBgtk\fP) offers
+\fBUse a stored entry…\fP beside OK, for a password you know is already
+in a store under another name:
+.INDENT 0.0
+.IP 1. 3
+Choose the store and type how to find the entry: for KeePassXC, a
+URL the entry has, as KeePassXC shows it; for the Secret Service,
+the service; for a \fBcommand\fP store, the entry\(aqs name. \fBFind\fP
+looks for it; if nothing is found, the dialog says so and asks
+again. For KeePassXC: add the request\(aqs URL to the entry in
+KeePassXC, or type one it has. \fBBack\fP returns to the password
+dialog.
+.IP 2. 3
+Pick one of the entries found (KeePassXC lists them by title and
+user; never a password). \fBRemember it for this domain\fP, ticked,
+shows the \fB[[credential]]\fP block it adds to \fBconfig.toml\fP, for
+exactly this domain and user, so the next request finds the entry
+without asking:
+.INDENT 3.0
+.INDENT 3.5
+.sp
+.EX
+[[credential]]
+domain = \(dqnas.example.com\(dq
+user = \(dqadmin\(dq
+keepassxc = \(dqbox.example.com\(dq
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+The block goes just before the one that applied to the request, with
+its settings; if that one already is exactly for this domain and
+user, the lookup is added to it. Widen it later on the editor\(aqs
+Passwords page.
+.sp
+A block with a \fBuser\fP also applies to requests that name no user,
+and one without a user to every user. When the block would change
+other requests for the domain, the dialog says which, and Remember
+starts unticked. A block for one user always does, when it was asked
+for that user: a later request that names no user would take the
+block\(aqs user, and its password. Nothing is
+remembered for a domain with \fB*\fP in it, which would be a pattern,
+or when \fBconfig.toml\fP changed while the dialog was open.
+.UNINDENT
+.sp
+Pointing to the entry is your answer, as typing the password is: it is
+handed out as from that store, after the rules (a deny still refuses),
+and \fIAllow it for this session\fP applies as when typing. sesscred never
+changes the store. Remembering needs \fBtomlkit\fP (\fBsesscred[edit]\fP)
+and a configuration file; without them the entry is used once. Other
+dialogs and the terminal type the password as before.
+.sp
+Who is the \fBlabel\fP of the program the deciding rule names; without
+one, words such as \fIthe script ~/bin/mount\-nas.sh, through sudo (run
+from a terminal)\fP\&. What for is what the tool does: the command of
+\fBsudo\fP, \fBsu\fP, \fBdoas\fP or \fBpkexec\fP, or where \fBssh\fP connects;
+without a tool, the program\(aqs arguments. A program\(aqs \fBtext\fP replaces
+it; \fB{command}\fP in it becomes what the tool, or the program, does:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[program.admin]
+label = \(dqAdministration\(dq
+path = \(dq/usr/local/bin/admin\(dq
+text = \(dqIt will run: {command}\(dq
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+If an option of \fBsudo\fP or the like is not known to sesscred, all its
+arguments are shown. So are those of \fBsudo \-\-preserve\-env=LIST\fP, even of
+one variable, unless the next argument contains \fB=\fP, as sudo rewrites the
+list in a way that cannot be told from a command: keep variables as said in
+Always using it, and keeping variables through sudo \%<#\:sudo-variables> instead. The line
+\fIstarted by\fP and the mark \fI(name not verified)\fP are always shown.
+.SH RECORDED REQUESTS
+.sp
+In a confirmation, press \fIMore…\fP and then \fBSave request\fP: sesscred
+records the request and asks again, so that you can still allow or deny
+it. In a script of yours, \fBsesscred requester mark [DOMAIN [USER]]\fP
+saves the script itself, without a dialog. Use it with kdialog, which
+has no room for the button. \fBsesscred requester recent\fP lists them,
+with the rule that would decide each now.
+.sp
+Which requests are recorded, and where, is set in \fB[prompt]\fP:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[prompt]
+remember_requests = \(dqasked\(dq   # or \(dqsaved\(dq, \(dqall\(dq, \(dqnone\(dq
+keep_requests = \(dqsession\(dq     # or \(dqdisk\(dq
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+\fBremember_requests\fP says which: every request that showed a dialog
+(\fB\(dqasked\(dq\fP, the default), only those you save (\fB\(dqsaved\(dq\fP), also
+those the rules decided without asking (\fB\(dqall\(dq\fP, so you can see what
+your rules let through), or none.
+.sp
+Records include the command lines of the programs in the request, and
+some programs take passwords or tokens there. sesscred never records the
+passwords it handles.
+.sp
+\fBkeep_requests\fP says where:
+.INDENT 0.0
+.IP \(bu 2
+\fB\(dqsession\(dq\fP: in memory, until you log out. Nothing is recorded
+unless \fB$XDG_RUNTIME_DIR\fP is a tmpfs (it can be swapped out). Saved
+ones last until you log out, at most 50; the last 20 others (one for
+each different request) are kept for a day.
+.IP \(bu 2
+\fB\(dqdisk\(dq\fP: in \fBrequests.json\fP in sesscred\(aqs state directory
+(normally \fB~/.local/state/sesscred\fP), so that requests made while
+you were away, by cron say, are still there: at most 200 besides 50
+saved ones, none older than 30 days. Command lines that hold secrets
+then stay on disk too, which is why the editor counts the setting as
+dangerous. Setting it back to \fB\(dqsession\(dq\fP erases that file.
+.UNINDENT
+.sp
+Either way the file is one only you can read, though other programs
+running as you can. Old records are erased the next time sesscred shows
+a dialog or runs \fBrequester recent\fP\&. \fBsesscred requester clear\fP
+erases them all, in memory and on disk; so does \fBremember_requests =
+\(dqnone\(dq\fP\&.
+.SH THE EDITOR
+.sp
+\fBsesscred edit\fP opens the editor, a GTK3 window (it needs PyGObject:
+\fBpython3\-gi\fP and \fBgir1.2\-gtk\-3.0\fP in Debian). Its pages are on the
+left: three for \fBrules.toml\fP, five for \fBconfig.toml\fP\&.
+.sp
+The rules pages keep their changes until \fBSave…\fP at the bottom,
+which lists what they do in words: the rules added, removed,
+moved and changed, and which recent requests would now be decided
+otherwise. A warning in red says when a password may now be given
+without asking: a recent request would get one, or an allow rule was
+added or changed, or, while something allows (an allow rule, \fIanything
+else\fP, or an approved package\(aqs rule), a rule that asks or denies was
+removed, changed or moved below an allow rule, or a program a rule
+names was changed. \fBShow the file change\fP there shows exactly what will be
+written. Comments are kept (Rules: rules.toml), and a change that would
+make the rules invalid is refused, saying why, in the line at the
+bottom. If \fBrules.toml\fP changed on disk meanwhile, nothing is saved:
+\fBRevert\fP reads it again, and you make your change anew. In a rule,
+\fB[]\fP for the arguments means none at all; an empty field means any.
+.sp
+A form you changed is also applied by itself, without \fBApply\fP, when you
+choose another row, change something else, press \fBSave…\fP or close the
+window. If it is not valid, the editor stays on that row and says why;
+\fBRevert\fP forgets it, with every other change not saved.
+.INDENT 0.0
+.IP \(bu 2
+\fBRules\fP lists the rules in order, as sentences: who (the program,
+what runs it, where it started), how (the tool and its command), which
+password, and the action. Rules from packages in \fBrules.d\fP are
+shown in a read\-only group, and the last row, \fIanything else\fP, is
+\fBotherwise\fP\&. A ⚠ marks a rule that earlier ones hide. Select a rule
+to change it in the form below the list and \fBApply\fP; the buttons
+move, duplicate and delete it. \fBTest a request…\fP walks the rules,
+with the changes not saved, for a recorded request (optionally with
+another password or user), as \fBsesscred rule explain\fP\&.
+.IP \(bu 2
+\fBRequests\fP lists the recent requests (as \fBsesscred requester
+recent\fP) and what the rules decide for each now. \fBRead again\fP reads
+them again, and \fBconfig.toml\fP with them. \fBShow its rule\fP
+selects the rule that decides it; \fBMake a rule…\fP proposes the
+narrowest rule for it, as \fIAlways…\fP does, placed above the rule that
+decides it now, and adds it with the action you choose. Below the
+list are the processes of the selected request, nearest first, up to
+where the system begins: each with its arguments, whether it runs as
+you or as another user, what it is taken for (the tool, a program of
+the request, looked through, where it started, outside the request:
+grey), and the entry that says so. \fBRecognize…\fP opens the Recognize
+page on the entry for the selected process: the one that decides it
+now, or a new one to start from. Requests recorded by sesscred 0.11
+or earlier show only their programs.
+.IP \(bu 2
+\fBPrograms\fP lists the \fB[program.NAME]\fP tables: name, label, path,
+arguments and what dialogs say it does, and how many rules name each.
+A program that rules name cannot be deleted, and \fBNew\fP does not take
+a name already used: select that program to change it.
+.UNINDENT
+.sp
+The \fBconfig.toml\fP pages make one change at a time: change a form, read
+below it what the change means, and \fBSave…\fP writes it at once, after
+showing it again and asking. \fBDiscard\fP forgets it; leaving the page
+with a change asks first. As you type, the page says why the change
+cannot be saved, if it cannot, and what it would give that is not given
+now (in red: caching for longer, saving what you type, dialogs offering
+\fIAllow for this session\fP\&...). The file\(aqs comments are kept.
+.INDENT 0.0
+.IP \(bu 2
+\fBPasswords\fP lists \fBDefaults for every password\fP (\fB[defaults]\fP)
+and your \fB[[credential]]\fP blocks, in the order they are tried (those
+that can never match in grey). Select one to change it; \fBAdd\fP,
+\fBRemove…\fP, \fBUp\fP and \fBDown\fP change the blocks. An empty field is
+not set: beside it is what applies then, and whether it comes from
+\fB[defaults]\fP\&. Store names are checklists (ordered ones have Up and
+Down); in a block that does not set them, the default\(aqs names are
+shown ticked and greyed: \fBChange…\fP sets them in the block, to edit,
+and \fBUse the default\fP unsets them again. A user is Any / This / No
+user. A known lookup, such as KeePassXC\(aqs, has separate URL, title and
+login fields; those of unknown plug\-ins are typed as TOML. The uncommon \fBinput\fP and
+\fBallow_session\fP settings are under \fBAdvanced\fP, open by itself when
+the file sets one. \fBTry a domain\fP shows which block, and what
+policy, a request would get, as \fBsesscred config explain\fP\&.
+.IP \(bu 2
+\fBStores\fP has each store\(aqs \fB[store.NAME]\fP: add one with a name and a
+type, or remove it.
+.IP \(bu 2
+\fBDialogs\fP has \fB[prompt]\fP, and \fB[look] font\fP, the editor\(aqs font
+(\fB\(dqFamily 12\(dq\fP; empty: the desktop\(aqs).
+.IP \(bu 2
+\fBCached\fP has \fB[session]\fP, and lists what is cached in the session,
+by domain and user (no password is read), to forget the selected
+entries, or all. \fBsesscred edit \-n NAME\fP shows another cache.
+.IP \(bu 2
+\fBRecognize\fP lists your \fB[recognize.NAME]\fP entries, then the
+shipped ones in grey, in the order they are tried. Select one to see
+or change it; saving a shipped one writes your copy, which replaces
+it. \fBNew\fP starts an entry, with a name not in the list, \fBTurn off…\fP writes \fBoff = true\fP for
+a shipped one, and \fBRemove…\fP takes yours out (a shipped entry of
+that name is used again). Below the form, the recorded requests the
+change would treat differently: their programs, and their decision
+(in red if it gives more). Changing or turning off a shipped entry,
+and making something looked through or a tool, are dangerous changes.
+.UNINDENT
+.sp
+Settings marked (!) can run programs or decide who gets or keeps
+secrets: tick \fBAllow dangerous changes\fP at the bottom to change them.
+It is off each time the window opens. Rest the pointer on a field or
+button to see what it is for, and the key it sets in the file. The mouse
+wheel never changes a choice it passes over.
+.SH Saving what you type: save
+.sp
+With \fBsave\fP in \fB[defaults]\fP or a block, sesscred offers to keep a
+credential you type in a password store, so the next session finds it
+there:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[defaults]
+stores = [\(dqkeepassxc\(dq, \(dqsecretservice\(dq]
+save = [\(dqsecretservice\(dq]
+
+[[credential]]
+domain = \(dqmyhost[sudo]\(dq
+save = []                  # never offer for sudo passwords
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+With several stores (\fBsave = [\(dqkeepassxc\(dq, \(dqsecretservice\(dq]\fP), a first
+dialog asks where to save, the first one pre\-selected. \fBsave = [\(dq*\(dq]\fP
+offers every store that can save credentials.
+.sp
+After you type a credential, a form shows what will be stored,
+pre\-filled: for the desktop keyring the label, the user and the
+collection; for KeePassXC the URL, the user, the group and the title
+KeePassXC will give the entry. Nothing is written unless you press
+\fISave\fP\&. The form also asks when:
+.INDENT 0.0
+.TP
+.B \fIwhen it works\fP (the default)
+sesscred waits for a sign that the password was right. For sudo and
+ssh: they did not ask again (they always do after a wrong
+password). For scripts: another program reused it from the cache
+without a retry. A wrong password discards it, and the right one
+you type next is offered instead.
+.TP
+.B \fInow\fP
+Store it at once. This is the suggestion when you run
+\fBsesscred get\fP yourself at a shell prompt, since nothing else will
+show that the password worked.
+.UNINDENT
+.sp
+When a password from a \fBsave\fP store turns out to be wrong (sudo or
+ssh ask again, git\(aqs server refuses it, a python\-keyring program deletes
+it, \fBsesscred get \-\-retry\fP, or you answer \fIIt was wrong\fP), sesscred
+asks whether to update that same item with the one you type (KeePassXC
+asks to confirm that too, unless \fIAlways allow updating entries\fP is set
+in its browser settings). Until then, that item\(aqs old password is not
+handed out again in this session. \fBsesscred save DOMAIN\fP stores a
+cached credential later, asking where when no \fBsave\fP store is
+configured (\fB\-\-to STORE\fP chooses), and \fBsesscred list\fP shows the
+saves still waiting. sesscred never overwrites an item created by
+another program with a different password, and never deletes anything.
+.SH More store instances: [store.NAME] with type
+.sp
+Every installed store type is also a store of the same name with its
+default settings, so \fBstores = [\(dqkeepassxc\(dq]\fP needs no table. To use
+a type twice with different settings (two KeePassXC sockets, say), give
+another table a \fBtype\fP:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[store.work]
+type = \(dqkeepassxc\(dq
+socket = \(dq/run/user/1000/work/org.keepassxc.KeePassXC.BrowserServer\(dq
+
+[defaults]
+stores = [\(dqkeepassxc\(dq, \(dqwork\(dq]
+
+[[credential]]
+domain = \(dq*.intranet.example.com\(dq
+work = \(dqhttps://intranet.example.com\(dq
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+The instance takes the settings and lookups of its type, under its own
+name: \fBwork = ...\fP in a block, \fBwork\fP in \fBstores\fP\&. Its name may
+not be one of the \fB[[credential]]\fP keys, nor the name of another
+installed type. Each instance keeps its own state (the KeePassXC
+association of \fBwork\fP is in \fB$XDG_STATE_HOME/sesscred/source/work/\fP).
+Before 0.6, stores were called \fIsources\fP\&. The settings \fBsources\fP and
+\fB[source.NAME]\fP still work, and \fBsesscred config check\fP points them
+out; don\(aqt use the old and the new name for the same thing.
+.sp
+\fBsesscred config check\fP lists every store with its type and whether
+it can read or write.
+.SH The editor: [look]
+.INDENT 0.0
+.TP
+.B \fBfont\fP (default: (none))
+Font family and point size, such as \(dqUbuntu 12\(dq.
+.UNINDENT
+.SH TOP LEVEL
+.INDENT 0.0
+.TP
+.B \fBversion\fP
+Optional: \fB1\fP or \fB2\fP, which are the same here. Never required.
+(\fBrules.toml\fP has \fBversion = 2\fP, and an \fB[approved]\fP table, which
+\fBsesscred rule approve\fP and \fBsesscred config approve\fP write.)
+.UNINDENT
+.SH EXAMPLE
+.sp
+The output of \fBsesscred config example\fP:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+# sesscred configuration: ~/.config/sesscred/config.toml
+# Every setting is optional. Check this file with: sesscred config check
+# See how a domain is handled with:            sesscred config explain DOMAIN
+# Who gets which credential is in rules.toml, beside this file
+# (sesscred rule example).
+
+[defaults]                 # policy for every domain...
+stores = [\(dqkeepassxc\(dq]     # ask KeePassXC before asking you
+cache = true               # keep credentials until you log out
+input = true               # you may be asked to type a credential
+
+# ...unless the first [[credential]] block matching the domain says
+# otherwise. \(dq*\(dq is the only wildcard; \(dqhost[sudo]\(dq is literal.
+
+[[credential]]
+domain = \(dqmyhost[sudo]\(dq    # sudo passwords, via sesscred\-askpass
+user = \(dqme\(dq
+keepassxc = { url = \(dqhttps://myhost.example\(dq, title = \(dqMy laptop\(dq }
+
+[[credential]]
+domain = [\(dqexample.com\(dq, \(dq*.example.com\(dq]
+keepassxc = \(dqhttps://example.com\(dq
+cache = \(dq8h\(dq               # keep for at most 8 hours
+
+# Which password another program\(aqs question means (sesscred\-askpass),
+# for a program that can ask through an askpass helper.
+# Try it with: sesscred config question \(aqbackup: passphrase of /srv/data:\(aq
+
+[[question]]
+text = \(aq\(aq\(aqbackup: passphrase of (?P<path>/.+):\(aq\(aq\(aq
+domain = \(dq{path}[backup]\(dq  # its own word in brackets at the end
+
+[[credential]]
+domain = \(dq*[backup]\(dq
+cache = false
+
+# What a process is, when sesscred cannot tell: an interpreter that
+# runs the program named in its arguments, a wrapper to look through,
+# a tool that asks for others, or where requests start.
+# See what sesscred makes of a request with: sesscred requester
+
+[recognize.java]
+path = \(dqjava\(dq
+role = \(dqruns\(dq
+program = { option = \(dq\-jar\(dq }    # the program is the value of \-jar
+value_options = [\(dq\-cp\(dq, \(dq\-classpath\(dq]
+
+[session]
+name = \(dqdefault\(dq           # several independent caches: sesscred \-n NAME
+
+[prompt]
+ui = [\(dqgtk\(dq, \(dqzenity\(dq, \(dqkdialog\(dq, \(dqyad\(dq, \(dqtty\(dq]   # first usable is used
+timeout = 120              # seconds
+
+[store.keepassxc]
+unlock = true              # show KeePassXC\(aqs unlock dialog when locked
+
+.EE
+.UNINDENT
+.UNINDENT
+.SH SEE ALSO
+.sp
+\fBsesscred(1)\fP, \fBsesscred\-askpass(1)\fP,
+\fBgit\-credential\-sesscred(1)\fP
+.sp
+The whole manual: \%<https://\:sesscred\:.readthedocs\:.io/>
+.\" End of generated man page.

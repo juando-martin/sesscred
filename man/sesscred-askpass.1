@@ -1,0 +1,130 @@
+.\" Man page generated from reStructuredText
+.\" by the Docutils 0.23.1 manpage writer.
+.
+.
+.nr rst2man-indent-level 0
+.
+.de1 rstReportMargin
+\\$1 \\n[an-margin]
+level \\n[rst2man-indent-level]
+level margin: \\n[rst2man-indent\\n[rst2man-indent-level]]
+-
+\\n[rst2man-indent0]
+\\n[rst2man-indent1]
+\\n[rst2man-indent2]
+..
+.de1 INDENT
+.\" .rstReportMargin pre:
+. RS \\$1
+. nr rst2man-indent\\n[rst2man-indent-level] \\n[an-margin]
+. nr rst2man-indent-level +1
+.\" .rstReportMargin post:
+..
+.de UNINDENT
+. RE
+.\" indent \\n[an-margin]
+.\" old: \\n[rst2man-indent\\n[rst2man-indent-level]]
+.nr rst2man-indent-level -1
+.\" new: \\n[rst2man-indent\\n[rst2man-indent-level]]
+.in \\n[rst2man-indent\\n[rst2man-indent-level]]u
+..
+.TH "SESSCRED-ASKPASS" "1" "" "sesscred 0.12.2" "sesscred"
+.SH NAME
+sesscred-askpass \- answer the password questions of sudo, ssh and others
+.nh
+.ds AD l
+.ad l
+.SH SYNOPSIS
+.nf
+\fBsesscred\-askpass PROMPT\fP
+\fBsesscred\-askpass \-\-help | \-\-version\fP
+.fi
+.sp
+.SH DESCRIPTION
+.sp
+Answers one question of \fBsudo\fP, \fBssh\fP or another program that can use
+an askpass helper. These programs run the helper with the question as its
+argument, and read the answer from its standard output. To use it, for
+example in \fB~/.bashrc\fP:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+export SUDO_ASKPASS=\(dq$(command \-v sesscred\-askpass)\(dq
+export SSH_ASKPASS=\(dq$(command \-v sesscred\-askpass)\(dq
+export SSH_ASKPASS_REQUIRE=prefer   # \(dqforce\(dq where DISPLAY is not set
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+Then \fBsudo \-A\fP and \fBssh\fP ask sesscred: its cache, your stores and,
+failing those, a dialog, under the same rules as any other request.
+\fBsesscred askpass PROMPT\fP does the same.
+.sp
+On a terminal, a password is shown as \fB********\fP\&.
+.SH QUESTIONS
+.sp
+The question says which password is meant:
+.INDENT 0.0
+.TP
+.B sudo\(aqs question for a password
+The domain \fBHOST[sudo]\fP\&.
+.TP
+.B \fBuser@host\(aqs password:\fP and \fB(user@host) Password:\fP, from ssh
+The domain \fBhost[ssh]\fP and the user in the question.
+.TP
+.B The passphrase of a key, from ssh and ssh\-add
+The domain \fB/path/to/key[ssh]\fP\&.
+.TP
+.B Yes or no, such as a new host key
+A dialog with the two answers.
+.TP
+.B A question that a \fB[[question]]\fP of your configuration matches
+The domain and user it says: see \fBsesscred(5)\fP\&.
+.TP
+.B Any other
+A plain window. No store is asked, and the answer is not kept.
+.UNINDENT
+.sp
+\fBsesscred config question TEXT\fP shows what becomes of a question, without
+asking.
+.sp
+When the same process asks again, the last answer was wrong: sesscred
+forgets it and asks you to type the password.
+.SH OPTIONS
+.sp
+They count only as the only argument. Any other text is a question, also
+one that begins with \fB\-\fP\&.
+.INDENT 0.0
+.TP
+.B \fB\-h\fP, \fB\-\-help\fP
+Show the usage and exit.
+.TP
+.B \fB\-V\fP, \fB\-\-version\fP
+Show the version and exit.
+.UNINDENT
+.SH EXIT STATUS
+.INDENT 0.0
+.TP
+.B 0
+Answered.
+.TP
+.B 1
+No answer: refused, closed, not found, \(dqno\(dq, or an error, which is
+explained on standard error.
+.UNINDENT
+.SH ENVIRONMENT
+.INDENT 0.0
+.TP
+.B \fBSESSCRED_CONFIG\fP
+The configuration file, instead of \fB~/.config/sesscred/config.toml\fP\&.
+.TP
+.B \fBSESSCRED_VERBOSE\fP
+\fB1\fP explains on standard error what happens, never secrets (\fB0\fP,
+\fBfalse\fP, \fBno\fP, \fBoff\fP or empty: quiet).
+.UNINDENT
+.SH SEE ALSO
+.sp
+\fBsesscred(1)\fP, \fBsesscred(5)\fP, \fBsudo(8)\fP,
+\fBssh(1)\fP, \fBssh\-add(1)\fP
+.\" End of generated man page.

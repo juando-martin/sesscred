@@ -1,0 +1,372 @@
+.\" Man page generated from reStructuredText
+.\" by the Docutils 0.23.1 manpage writer.
+.
+.
+.nr rst2man-indent-level 0
+.
+.de1 rstReportMargin
+\\$1 \\n[an-margin]
+level \\n[rst2man-indent-level]
+level margin: \\n[rst2man-indent\\n[rst2man-indent-level]]
+-
+\\n[rst2man-indent0]
+\\n[rst2man-indent1]
+\\n[rst2man-indent2]
+..
+.de1 INDENT
+.\" .rstReportMargin pre:
+. RS \\$1
+. nr rst2man-indent\\n[rst2man-indent-level] \\n[an-margin]
+. nr rst2man-indent-level +1
+.\" .rstReportMargin post:
+..
+.de UNINDENT
+. RE
+.\" indent \\n[an-margin]
+.\" old: \\n[rst2man-indent\\n[rst2man-indent-level]]
+.nr rst2man-indent-level -1
+.\" new: \\n[rst2man-indent\\n[rst2man-indent-level]]
+.in \\n[rst2man-indent\\n[rst2man-indent-level]]u
+..
+.TH "SESSCRED" "1" "" "sesscred 0.12.2" "sesscred"
+.SH NAME
+sesscred \- credentials on demand, asked once per session
+.nh
+.ds AD l
+.ad l
+.SH SYNOPSIS
+.sp
+\fBsesscred [\-c FILE] [\-n NAME] [\-v] COMMAND [ARGUMENTS]\fP
+.SH DESCRIPTION
+.sp
+Gives any program the user name and password it needs (scripts, \fBsudo\fP,
+\fBssh\fP, git and others), asking at most once per login session.
+Credentials come from a password manager or from a dialog, and are kept in
+the kernel session keyring until you log out. Rules say which program gets
+which credential.
+.sp
+\fBsesscred get DOMAIN\fP is the command for scripts; \fBsudo\fP and \fBssh\fP use
+\fBsesscred\-askpass\fP, and git \fBgit\-credential\-sesscred\fP\&. Without a
+configuration, sesscred asks you.
+.SH OPTIONS
+.sp
+They can be given before or after the command.
+.INDENT 0.0
+.TP
+.B \fB\-c FILE, \-\-config FILE\fP
+Configuration file (default: $SESSCRED_CONFIG or ~/.config/sesscred/config.toml).
+.TP
+.B \fB\-n NAME, \-\-name NAME\fP
+Cache name (default: session.name, normally \(aqdefault\(aq).
+.TP
+.B \fB\-v, \-\-verbose\fP
+Explain on stderr what happens (never secrets).
+.TP
+.B \fB\-h, \-\-help\fP
+Show this help message and exit.
+.TP
+.B \fB\-V, \-\-version\fP
+Show program\(aqs version number and exit.
+.UNINDENT
+.SH COMMANDS
+.SS sesscred get
+.sp
+\fBsesscred get [\-\-retry] [\-\-no\-input] [\-\-format {lines,password,json}] DOMAIN [USER]\fP
+.sp
+Obtain a credential: from the session cache, a password store, or by asking you. Prints the user and the password; on a terminal the password is shown as ********.
+.INDENT 0.0
+.TP
+.B \fBDOMAIN\fP
+What the credential is for, e.g. example.com or host[sudo].
+.TP
+.B \fBUSER\fP
+Account name.
+.TP
+.B \fB\-\-retry\fP
+The previous credential was wrong: forget it and ask.
+.TP
+.B \fB\-\-no\-input\fP
+Never ask to type it (required confirmations are still shown).
+.TP
+.B \fB\-\-format lines|password|json\fP
+Output: user and password lines (default), only the password, or JSON.
+.UNINDENT
+.SS sesscred save
+.sp
+\fBsesscred save [\-\-to STORE] DOMAIN [USER]\fP
+.sp
+Save the cached credential of DOMAIN (and USER) in a password store such as the desktop keyring, after showing its save form. Use it once the credential is known to work.
+.INDENT 0.0
+.TP
+.B \fBDOMAIN\fP
+What the credential is for, e.g. example.com or host[sudo].
+.TP
+.B \fBUSER\fP
+Account name.
+.TP
+.B \fB\-\-to STORE\fP
+The store to save it in (default: the first of the policy\(aqs save setting).
+.UNINDENT
+.SS sesscred list
+.sp
+\fBsesscred list [DOMAIN] [USER]\fP
+.sp
+List the cached entries, optionally only those of DOMAIN (and USER). Passwords are never shown.
+.INDENT 0.0
+.TP
+.B \fBDOMAIN\fP
+What the credential is for, e.g. example.com or host[sudo].
+.TP
+.B \fBUSER\fP
+Account name.
+.UNINDENT
+.SS sesscred forget
+.sp
+\fBsesscred forget [\-\-all] [DOMAIN] [USER]\fP
+.sp
+Remove the cached entry of DOMAIN and USER, every entry of DOMAIN, or with \-\-all every entry.
+.INDENT 0.0
+.TP
+.B \fBDOMAIN\fP
+What the credential is for, e.g. example.com or host[sudo].
+.TP
+.B \fBUSER\fP
+Account name.
+.TP
+.B \fB\-\-all\fP
+Remove every entry.
+.UNINDENT
+.SS sesscred run
+.sp
+\fBsesscred run [COMMAND ...]\fP
+.sp
+Run COMMAND (default: your shell) with a cache of its own, shared by its descendants and discarded when they all exit.
+.SS sesscred askpass
+.sp
+\fBsesscred askpass [PROMPT]\fP
+.sp
+Answer one SUDO_ASKPASS or SSH_ASKPASS prompt, like sesscred\-askpass PROMPT.
+.INDENT 0.0
+.TP
+.B \fBPROMPT\fP
+The prompt text sudo or ssh passes.
+.UNINDENT
+.SS sesscred requester
+.sp
+\fBsesscred requester ACTION ...\fP
+.sp
+Show the processes that ran this command, what each was taken for, and where the request started. \(aqrecent\(aq lists the recorded requests: those saved in a dialog or with \(aqmark\(aq, and unless remember_requests = \(dqsaved\(dq the last ones that showed a dialog; \(aqmark\(aq, run in a script, saves that script as a request; \(aqedit\(aq opens the editor; \(aqclear\(aq erases all the records.
+.SS sesscred requester show
+.sp
+\fBsesscred requester show [DOMAIN] [USER]\fP
+.sp
+Show the processes that ran this command and, with DOMAIN, the rules tried and the one that decides.
+.INDENT 0.0
+.TP
+.B \fBDOMAIN\fP
+What the credential is for, e.g. example.com or host[sudo].
+.TP
+.B \fBUSER\fP
+Account name.
+.UNINDENT
+.SS sesscred requester mark
+.sp
+\fBsesscred requester mark [DOMAIN] [USER]\fP
+.sp
+Run in a script: save the processes that ran this command as a request, to make a rule from it.
+.INDENT 0.0
+.TP
+.B \fBDOMAIN\fP
+What the credential is for, e.g. example.com or host[sudo].
+.TP
+.B \fBUSER\fP
+Account name.
+.UNINDENT
+.SS sesscred requester recent
+.sp
+\fBsesscred requester recent\fP
+.sp
+List the recorded requests, the saved ones with *.
+.SS sesscred requester edit
+.sp
+\fBsesscred requester edit\fP
+.sp
+The same as \(aqsesscred edit\(aq.
+.SS sesscred requester clear
+.sp
+\fBsesscred requester clear\fP
+.sp
+Erase the recorded requests.
+.SS sesscred rule
+.sp
+\fBsesscred rule ACTION ...\fP
+.sp
+Rules say who gets which credential (rules.toml and rules.d beside the configuration file). \(aqexplain\(aq walks them for a request from here; \(aqapprove\(aq shows a package file of rules.d and approves it; \(aqexample\(aq prints a commented rules file.
+.SS sesscred rule explain
+.sp
+\fBsesscred rule explain DOMAIN [USER]\fP
+.sp
+Walk the rules for DOMAIN as if this terminal asked: each rule tried, why it does not fit, and the one that decides.
+.INDENT 0.0
+.TP
+.B \fBDOMAIN\fP
+What the credential is for, e.g. example.com or host[sudo].
+.TP
+.B \fBUSER\fP
+Account name.
+.UNINDENT
+.SS sesscred rule approve
+.sp
+\fBsesscred rule approve [\-y] FILE\fP
+.sp
+Show the programs and rules of a file of rules.d, then approve it: until then its allow rules ask.
+.INDENT 0.0
+.TP
+.B \fBFILE\fP
+Its name, e.g. 50\-backup.toml.
+.TP
+.B \fB\-y, \-\-yes\fP
+Approve without asking.
+.UNINDENT
+.SS sesscred rule example
+.sp
+\fBsesscred rule example\fP
+.sp
+Print a commented example of rules.toml.
+.SS sesscred config
+.sp
+\fBsesscred config ACTION ...\fP
+.sp
+Check, explain or locate the configuration file.
+.SS sesscred config check
+.sp
+\fBsesscred config check [FILE]\fP
+.sp
+Report every problem in the file.
+.INDENT 0.0
+.TP
+.B \fBFILE\fP
+File to check (default: the file in use).
+.UNINDENT
+.SS sesscred config explain
+.sp
+\fBsesscred config explain DOMAIN [USER]\fP
+.sp
+Show the matching [[credential]] block and the resulting policy, with the origin of each value.
+.INDENT 0.0
+.TP
+.B \fBDOMAIN\fP
+What the credential is for, e.g. example.com or host[sudo].
+.TP
+.B \fBUSER\fP
+Account name.
+.UNINDENT
+.SS sesscred config question
+.sp
+\fBsesscred config question TEXT\fP
+.sp
+Show what sesscred\-askpass makes of a question: the [[question]] that matches, the password it means and the policy for it. Nothing is asked, looked up or handed out. Exits 1 if it cannot tell the password.
+.INDENT 0.0
+.TP
+.B \fBTEXT\fP
+The question, as the program asks it.
+.UNINDENT
+.SS sesscred config approve
+.sp
+\fBsesscred config approve [\-y] [FILE]\fP
+.sp
+Show the credentials and questions of a file of credentials.d, then approve it: until then they can only be typed. Without FILE, every file that is not approved, one by one.
+.INDENT 0.0
+.TP
+.B \fBFILE\fP
+Its name, e.g. 50\-backup.toml.
+.TP
+.B \fB\-y, \-\-yes\fP
+Approve FILE without asking.
+.UNINDENT
+.SS sesscred config path
+.sp
+\fBsesscred config path\fP
+.sp
+Show the file in use.
+.SS sesscred config example
+.sp
+\fBsesscred config example\fP
+.sp
+Print a commented example.
+.SS sesscred edit
+.sp
+\fBsesscred edit\fP
+.sp
+Change the rules, the passwords\(aq settings, stores, dialogs and the cache\(aqs settings in a window (GTK3), see recent requests, and forget cached passwords (\-n NAME: those of another cache). Every change is shown, and asked, before it is written.
+.SS sesscred completion
+.sp
+\fBsesscred completion ACTION ...\fP
+.sp
+Install Bash completion for sesscred (and aliases) in bash\-completion\(aqs per\-user directory.
+.SS sesscred completion install
+.sp
+\fBsesscred completion install [\-\-alias NAME] [\-\-dry\-run]\fP
+.sp
+Write sesscred\(aqs completion, and one for each \-\-alias, into ~/.local/share/bash\-completion/completions (or $BASH_COMPLETION_USER_DIR). Reads no configuration.
+.INDENT 0.0
+.TP
+.B \fB\-\-alias NAME\fP
+Also complete this alias of a sesscred command, e.g. sg for alias sg=\(aqsesscred get\(aq (repeatable).
+.TP
+.B \fB\-\-dry\-run\fP
+Only show what would change.
+.UNINDENT
+.SH EXIT STATUS
+.INDENT 0.0
+.TP
+.B 0
+Success.
+.TP
+.B 1
+No credential (not found, cancelled, refused), or nothing to forget.
+.TP
+.B 2
+A mistake in the command line or in the configuration.
+.TP
+.B 3
+Other errors, such as no session keyring of its own.
+.TP
+.B 127
+\fBsesscred run\fP cannot start its command. Otherwise its exit status is
+that of the command.
+.UNINDENT
+.SH ENVIRONMENT
+.INDENT 0.0
+.TP
+.B \fBSESSCRED_CONFIG\fP
+The configuration file, when there is no \fB\-c\fP\&.
+.UNINDENT
+.SH FILES
+.INDENT 0.0
+.TP
+.B \fB~/.config/sesscred/config.toml\fP
+The configuration, and beside it \fBcredentials.d\fP, \fBrules.toml\fP and
+\fBrules.d\fP: see \fBsesscred(5)\fP\&. \fB$XDG_CONFIG_HOME\fP replaces
+\fB~/.config\fP\&.
+.UNINDENT
+.SH EXAMPLES
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+sesscred get example.com                    # ask once, then from the cache
+sesscred get \-\-format password example.com | some\-program
+sesscred get \-\-retry example.com            # it was wrong: ask again
+sesscred forget example.com alice
+sesscred rule explain \(aqmyhost[sudo]\(aq        # who would get it, and why
+.EE
+.UNINDENT
+.UNINDENT
+.SH SEE ALSO
+.sp
+\fBsesscred\-askpass(1)\fP, \fBgit\-credential\-sesscred(1)\fP,
+\fBsesscred(5)\fP
+.sp
+The whole manual: \%<https://\:sesscred\:.readthedocs\:.io/>
+.\" End of generated man page.

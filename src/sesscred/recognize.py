@@ -49,6 +49,12 @@ ROLES = (RUNS, WRAPPER, TOOL, ORIGIN)
 OFF = "off"
 #: Where a chain may start.
 ORIGINS = ("terminal", "desktop", "cron", "service", "ssh", "unknown")
+#: Keys of a ``[recognize.NAME]`` table.
+ENTRY_KEYS = frozenset(
+    {"off", "path", "regex", "versions", "role", "program",
+     "value_options", "no_program", "attached", "flags", "shell",
+     "origin"}
+)  # fmt: skip
 TERMINAL, DESKTOP, CRON, SERVICE, SSH, UNKNOWN = ORIGINS
 #: sudo's other name, for ``sudo -e``.
 SUDOEDIT = "sudoedit"
@@ -780,12 +786,11 @@ def check_entry(name, table, entry_name=None):
         raise ValueError("must be a table")
     if "off" in table:
         return _off(name, table, entry_name)
-    keys = {"off", "path", "regex", "versions", "role", "program",
-            "value_options", "no_program", "attached", "flags",
-            "shell", "origin"}  # fmt: skip
     for key in table:
-        if key not in keys:
-            raise ValueError(f'unknown key "{key}"' + suggestion(key, keys))
+        if key not in ENTRY_KEYS:
+            raise ValueError(
+                f'unknown key "{key}"' + suggestion(key, ENTRY_KEYS)
+            )
     if ("path" in table) == ("regex" in table):
         raise ValueError('expected "path" or "regex", one of them')
     regex, paths = None, ()

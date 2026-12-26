@@ -254,6 +254,12 @@ pip install -e '.[docs]'
 python tools/docs.py serve --port 8000    # http://127.0.0.1:8000
 ```
 
+Installing sesscred with `pip` or `pipx` also installs man pages, made from
+the same manual: `man sesscred`, `man 5 sesscred` (the configuration),
+`man sesscred-askpass` and `man git-credential-sesscred`. If `man` does not
+find them, they are in `share/man` of the environment sesscred is installed
+in.
+
 ## License
 
 GPL-3.0-or-later.

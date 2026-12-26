@@ -21,6 +21,18 @@ file, open a keyring, show a dialog or contact KeePassXC. Keep it so:
 do not add autodoc extensions or directives that create engines,
 caches, stores or dialogs, or that run examples.
 
+Man pages
+---------
+
+The pages in ``man/`` are made from this manual: :doc:`cli`,
+:doc:`sesscred-askpass`, :doc:`git-credential-sesscred` and
+:doc:`configuration`. They are in git, so that installing them does not need
+Sphinx. After changing one of these chapters, a command, an option, a
+setting or the version, write them again; a test fails until then::
+
+   /path/to/private-venv/bin/python tools/man.py
+   man --warnings -l man/sesscred.5
+
 Authoring
 ---------
 
@@ -89,7 +101,7 @@ push and pull request; Read the Docs rebuilds the manual on pushes to
 ``main`` and on new tags.
 
 1. Set ``__version__`` in ``src/sesscred/__init__.py`` (``pyproject.toml``
-   reads it) and finish the ``CHANGES.md`` entry.
+   reads it), run ``tools/man.py`` and finish the ``CHANGES.md`` entry.
 2. Run the checks above, and the manual tests.
 3. Merge to ``main`` as one commit, push it and wait for CI.
 4. ``git tag -a vX.Y.Z -m "sesscred X.Y.Z"`` and push the tag. The
@@ -111,4 +123,5 @@ Keep the README, the design document, this manual and the docstrings
 consistent. The design document records decisions; the manual explains
 use. Generate API reference from docstrings, command help from argparse
 and the configuration reference from the schema; do not duplicate them
-in prose. Do not commit generated HTML.
+in prose. Do not commit generated HTML; the man pages
+are the only generated files in git.

@@ -27,7 +27,9 @@ Install sesscred as a command for your user, for example::
    # or: uv tool install 'sesscred[keepassxc]'
    # with the desktop keyring too: 'sesscred[keepassxc,secretservice]'
 
-This provides ``sesscred`` and ``sesscred-askpass``.
+This provides ``sesscred``, ``sesscred-askpass`` and
+``git-credential-sesscred``, and with ``pip`` and ``pipx`` a man page for
+each, and :manpage:`sesscred(5)` for the configuration.
 
 sesscred's own dialogs and the editor need PyGObject, which comes from
 your system (``python3-gi`` and ``gir1.2-gtk-3.0`` in Debian). A

@@ -14,7 +14,7 @@ that is not defined is an error, reported with a suggestion, and
 sesscred refuses to run until it is fixed. ``sesscred config check``
 reports every problem at once.
 
-The tables below are generated from the same schema the checker uses.
+The settings below are generated from the same schema the checker uses.
 
 How a request is resolved
 -------------------------
@@ -1018,12 +1018,18 @@ out; don't use the old and the new name for the same thing.
 ``sesscred config check`` lists every store with its type and whether
 it can read or write.
 
+The editor: ``[look]``
+----------------------
+
+.. sesscred-config:: look
+
 Top level
 ---------
 
 ``version``
    Optional: ``1`` or ``2``, which are the same here. Never required.
-   (``rules.toml`` has ``version = 2``.)
+   (``rules.toml`` has ``version = 2``, and an ``[approved]`` table, which
+   ``sesscred rule approve`` and ``sesscred config approve`` write.)
 
 Example
 -------
@@ -1031,3 +1037,11 @@ Example
 The output of ``sesscred config example``:
 
 .. sesscred-config-example::
+
+See also
+--------
+
+:manpage:`sesscred(1)`, :manpage:`sesscred-askpass(1)`,
+:manpage:`git-credential-sesscred(1)`
+
+The whole manual: https://sesscred.readthedocs.io/

@@ -76,6 +76,14 @@ include = ["sesscred*"]
 [tool.setuptools.package-data]
 sesscred = ["recognize.toml"]
 
+[tool.setuptools.data-files]  # written by tools/man.py
+"share/man/man1" = [
+    "man/sesscred.1",
+    "man/sesscred-askpass.1",
+    "man/git-credential-sesscred.1",
+]
+"share/man/man5" = ["man/sesscred.5"]
+
 [tool.black]
 line-length = 79
 target-version = ["py311"]

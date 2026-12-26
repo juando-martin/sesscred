@@ -38,12 +38,23 @@ extensions = [
     "sphinx.ext.viewcode",
     "cli_help",
     "config_reference",
+    "man_pages",
     "module_reference",
 ]
 html_theme = "classic"
 html_static_path = ["_static"]
 html_css_files = ["layout.css"]
 exclude_patterns = ["_build"]
+#: The pages that are also man pages; tools/man.py writes them to man/.
+man_pages = [
+    ("cli", "sesscred", "credentials on demand, asked once per session",
+     [], 1),
+    ("sesscred-askpass", "sesscred-askpass",
+     "answer the password questions of sudo, ssh and others", [], 1),
+    ("git-credential-sesscred", "git-credential-sesscred",
+     "git credential helper that asks sesscred", [], 1),
+    ("configuration", "sesscred", "configuration files of sesscred", [], 5),
+]  # fmt: skip
 autodoc_member_order = "bysource"
 autodoc_typehints = "none"
 # sesscred.pykeyring builds on python-keyring, which the docs extra does
