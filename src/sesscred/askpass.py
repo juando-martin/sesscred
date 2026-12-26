@@ -116,7 +116,8 @@ def sudo_user(prompt):
 
 
 def is_sudo(parent):
-    """True if the parent process is sudo.
+    """True if the parent process is sudo, or ``sudoedit``, its other
+    name.
 
     Judged from its command name and ``argv[0]``, since sudo's
     executable cannot be read (it runs as root).
@@ -129,7 +130,7 @@ def is_sudo(parent):
     names = {parent.comm, os.path.basename(parent.path)}
     if parent.argv:
         names.add(os.path.basename(parent.argv[0]))
-    return "sudo" in names
+    return not names.isdisjoint(("sudo", "sudoedit"))
 
 
 def classify(prompt, parent, env):
@@ -311,6 +312,7 @@ def run(prompt, *, config=None, name=None):
     from .process import is_alive, process_chain
     from .ui import Notice, Text, YesNo
     from .runtime import runtime_dir
+    from .values import has_line_break
 
     try:
         cfg = load(config)
@@ -383,6 +385,11 @@ def run(prompt, *, config=None, name=None):
             log.warning("%s", result.message)
             return 1
         password = result.credential.password
+        if has_line_break(password):
+            # They would take its first line for the password.
+            log.error("the password for %s has a line break: not given",
+                      kind.domain)  # fmt: skip
+            return 1
         sys.stdout.write((MASK if by_hand else password) + "\n")
         sys.stdout.flush()
         if runtime is not None:

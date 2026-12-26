@@ -46,6 +46,13 @@ def _has_control(text):
     return any(unicodedata.category(ch) in _CONTROL for ch in text)
 
 
+def has_line_break(text):
+    """True if ``text``, a password, has a character that ends a line for
+    the programs that read one (LF, CR), or NUL: they would take a part
+    of it for the whole."""
+    return any(ch in text for ch in "\n\r\0")
+
+
 def _as_text(value, what):
     """Return ``value`` as ``str``, decoding UTF-8 ``bytes``.
 

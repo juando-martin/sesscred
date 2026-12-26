@@ -7,6 +7,7 @@ import sys
 
 import pytest
 
+from sesscred import prompt
 from sesscred.prompt import Request, gui
 
 
@@ -416,3 +417,68 @@ def test_yad_text_is_larger_and_has_a_margin(fake):
     y.choose(long)
     assert "--width=840" in rec.calls[-1]
     assert "<span" not in text_arg(rec.calls[-1])
+
+
+# Displays --------------------------------------------------------------------
+
+
+@pytest.fixture
+def listening():
+    """Listens on a Unix socket, or on a TCP port of this host."""
+    import socket
+
+    made = []
+
+    def listen(address):
+        family = socket.AF_INET if isinstance(address, tuple) else (
+            socket.AF_UNIX)  # fmt: skip
+        s = socket.socket(family)
+        made.append(s)
+        s.bind(address)
+        s.listen(16)
+        return s.getsockname()
+
+    yield listen
+    for s in made:
+        s.close()
+
+
+def test_a_display_must_answer(monkeypatch, listening):
+    """The variable outlives its server: an old tmux, a cut ssh -X."""
+    n = 5000 + os.getpid() % 4000
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setenv("DISPLAY", f":{n}")
+    assert not prompt.has_display()
+    listening(f"\0/tmp/.X11-unix/X{n}")
+    for name in (f":{n}", f":{n}.0", f"unix:{n}", f"unix/:{n}"):
+        monkeypatch.setenv("DISPLAY", name)
+        assert prompt.has_display(), name
+
+
+def test_a_display_over_ssh_must_answer(monkeypatch, listening):
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    for n in range(4000, 4100):  # a port that is free
+        try:
+            listening(("127.0.0.1", 6000 + n))
+            break
+        except OSError:
+            continue
+    monkeypatch.setenv("DISPLAY", f"localhost:{n}.0")
+    assert prompt.has_display()
+    monkeypatch.setenv("DISPLAY", "localhost:9999.0")
+    assert not prompt.has_display()
+
+
+def test_a_wayland_display_must_answer(monkeypatch, listening, tmp_path):
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wl-0")
+    assert not prompt.has_display()
+    listening(str(tmp_path / "wl-0"))
+    assert prompt.has_display()
+    monkeypatch.setenv("WAYLAND_DISPLAY", str(tmp_path / "wl-0"))
+    assert prompt.has_display()
+    # Either is enough.
+    monkeypatch.setenv("WAYLAND_DISPLAY", "gone")
+    monkeypatch.setenv("DISPLAY", "a form not known")
+    assert prompt.has_display()

@@ -15,6 +15,7 @@ arguments: it never guesses where the command starts.
 import re
 import shlex
 
+from .recognize import SUDOEDIT, is_sudoedit
 from .requester import COMMAND, actor, argument_text, short_path
 from .values import cut, secret_word
 
@@ -222,6 +223,7 @@ def _ssh(args):
 
 _READERS = {
     "sudo": ("to run: ", _sudo),
+    "sudoedit": ("to run: ", lambda args: _sudo(["-e", *args])),
     "doas": ("to run: ", _doas),
     "pkexec": ("to run: ", _pkexec),
     "su": ("to run: ", _su),
@@ -233,7 +235,8 @@ def _read(p):
     """What an agent is about to do, as (introduction, text); None if it
     is not clear. The text is sanitised and cut, but never the user it
     runs as."""
-    intro, read = _READERS[p.name]
+    name = SUDOEDIT if p.name == "sudo" and is_sudoedit(p) else p.name
+    intro, read = _READERS[name]
     try:
         text, after = read(p.argv[1:])
     except _Unclear:

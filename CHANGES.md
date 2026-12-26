@@ -1,5 +1,38 @@
 # Changes
 
+## Unreleased
+
+Dialogs:
+
+- When `DISPLAY` or `WAYLAND_DISPLAY` names a display that is gone (an old
+  tmux session, a cut `ssh -X`), sesscred asks with the next way in
+  `prompt.ui`, such as the terminal. Before, it refused without saying why.
+- A line break pasted with a password is left out in sesscred's own dialog.
+- `sudoedit FILE` is treated as `sudo -e FILE`: its password comes from the
+  cache and the stores, and rules for `sudo` apply.
+- A command run over ssh without a terminal (`ssh host command`) no longer
+  has the login's `sshd-session` as one more program, which kept
+  `program = "none"` and `only` from fitting and made "Always…" refuse.
+
+Stores:
+
+- KeePassXC: after a late answer, a restart, or a database locked while you
+  were typing, sesscred connects again (and asks to unlock) instead of
+  failing.
+- KeePassXC: with `login` in the lookup, **Update** and **Save** use that
+  user name. An entry found at `http://` can be updated.
+- Secret Service: opening the session and reading a password have a time
+  limit too. When the keyring's unlock dialog is not answered, sesscred
+  asks "Try again" before it opens a dialog of its own, which could take
+  the keyring's password. What you type is not offered to be saved in a
+  keyring that is locked.
+- Command stores: a program that the tool leaves running (an agent, say)
+  no longer makes sesscred wait for the whole timeout and fail.
+- Passwords are no longer changed without a word: one that is not UTF-8 is
+  refused, one with a line break is not saved in a command store, and
+  `sesscred-askpass` does not give it to `sudo` or `ssh`, which would take
+  its first line.
+
 ## 0.12.2
 
 Fixes for wrong or lost passwords:

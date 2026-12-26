@@ -50,6 +50,8 @@ OFF = "off"
 #: Where a chain may start.
 ORIGINS = ("terminal", "desktop", "cron", "service", "ssh", "unknown")
 TERMINAL, DESKTOP, CRON, SERVICE, SSH, UNKNOWN = ORIGINS
+#: sudo's other name, for ``sudo -e``.
+SUDOEDIT = "sudoedit"
 #: How a ``runs`` entry finds the program among the arguments.
 FIRST, OPTION, AFTER = "first", "option", "after"
 
@@ -437,7 +439,10 @@ class Table:
         if entry.role == WRAPPER:
             return Recognized(WRAPPER, *_parts(p), entry.name)
         if entry.role == TOOL:
-            return Recognized(TOOL, *_parts(p), entry.name)
+            name, args, verified = _parts(p)
+            if is_sudoedit(p):
+                args = ("-e", *args)
+            return Recognized(TOOL, name, args, verified, entry.name)
         if entry.role == ORIGIN:
             return Recognized(ORIGIN, *_parts(p), entry.name,
                               entry.origin)  # fmt: skip
@@ -548,6 +553,42 @@ class Facts:
         return self.tool_step.args if self.tool_step else ()
 
 
+def is_sudoedit(p):
+    """True if ``p``, a tool, is ``sudoedit``: a link to ``sudo``, which
+    goes by the name it was called by. Its executable says ``sudo`` where
+    it can be read (sesscred run by root)."""
+    names = {os.path.basename(p.exe or "sudo")}
+    names.add(os.path.basename(p.argv[0]) if p.argv else "")
+    return SUDOEDIT in names and names <= {"sudo", SUDOEDIT}
+
+
+def tool_name(path):
+    """The name rules give a tool: its file's, but ``sudo`` for
+    ``sudoedit``, which is ``sudo -e`` (:meth:`Table.recognize` gives it
+    that option, so a rule about a command to run is not about it)."""
+    name = os.path.basename(path)
+    return "sudo" if name == SUDOEDIT else name
+
+
+def _login(raw, i, found):
+    """What ``raw[i]`` is: part of an ssh login if it is the login's own
+    ``sshd``, which runs as the user, below root's. Its executable cannot
+    be read, and only sshd's own processes are children of root's. Not
+    with a terminal: a request typed there starts from the terminal."""
+    p, r = raw[i], found[i]
+    if (
+        not raw[0].tty_nr
+        and p.exe is None
+        and p.foreign is False
+        and i + 1 < len(raw)
+        and raw[i + 1].foreign
+        and found[i + 1].role == ORIGIN
+        and found[i + 1].origin == SSH
+    ):
+        return Recognized(ORIGIN, *_parts(p), found[i + 1].by, SSH)
+    return r
+
+
 def _in_run(raw, i, r):
     """What ``raw[i]`` is, for a process of another user with one of ours
     above it: only a shipped tool goes by its name there (``sudo``,
@@ -617,6 +658,7 @@ def facts(raw, table=None):
     origin, scope, annotated = UNKNOWN, len(raw), []
     cut = False
     found = [_in_run(raw, i, table.recognize(p)) for i, p in enumerate(raw)]
+    found = [_login(raw, i, found) for i in range(len(raw))]
     for i, (p, r) in enumerate(zip(raw, found)):
         if r.role == ORIGIN:
             origin, scope = r.origin, i
@@ -655,7 +697,7 @@ def facts(raw, table=None):
     tool_step = None
     if steps and steps[0].recognized.role == TOOL:
         tool_step, steps = steps[0], steps[1:]
-    tool = os.path.basename(tool_step.exe) if tool_step else None
+    tool = tool_name(tool_step.exe) if tool_step else None
     return Facts(tool, tool_step, tuple(steps), origin, tuple(annotated), cut)
 
 

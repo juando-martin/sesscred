@@ -929,7 +929,10 @@ lets a version number follow, so `python` matches `python3.13`), or a
 - `tool`: as above.
 - `origin`: where requests start (session and window managers, desktop
   shells and panels such as `cinnamon` or `xfce4-panel`, cron,
-  `systemd --user`, sshd); the chain is cut there.
+  `systemd --user`, sshd); the chain is cut there. For a command run
+  over ssh without a terminal, the login's own `sshd-session: alice@notty`
+  runs as the user with an executable that cannot be read: directly
+  below root's sshd it is part of the origin, not a program.
 
 An `argv[0]` name counts for a tool, wrapper or origin only when the
 executable cannot be read because the process runs as another user (its
@@ -2087,9 +2090,10 @@ Protocol client (`kpxc.py`), following KeePassXC's
 `org.freedesktop.secrets` (gnome-keyring, KeePassXC's Secret Service,
 KWallet 6).
 
-- Transport: jeepney through secretstorage. Every D-Bus call made by
-  the store has a time limit; secrets are read in secretstorage's
-  encrypted (DH) session.
+- Transport: jeepney through secretstorage. Every call to the service
+  has a time limit, also opening the encrypted (DH) session and reading
+  a secret, which are sesscred's own calls: secretstorage's have none.
+  A secret that is not UTF-8 text is refused, not altered.
 - Queries: a lookup is an exact attribute match (`"SERVICE"` is short
   for `{service = SERVICE}`). Without one, the `search` conventions in
   order, stopping at the first that yields an item: `sesscred`
@@ -2106,7 +2110,9 @@ KWallet 6).
 - Locked items are considered only when no unlocked item fits: with
   `unlock = true` the service's `Unlock` prompt runs, waited for up to
   `timeout`. A dismissed prompt, or `unlock = false`, makes the store
-  unavailable (after trying the remaining conventions). On timeout
+  unavailable (after trying the remaining conventions): `StoreLocked`,
+  not waited for. On timeout (`StoreLocked`, waited for: the query then
+  asks "Try again" before any typing dialog, §12.7)
   sesscred stops waiting but does **not** call the prompt's `Dismiss`:
   gnome-keyring 48 aborts when a pending unlock prompt is dismissed,
   which would take the user's keyring down. The dialog stays until the
@@ -2157,7 +2163,11 @@ stdin is not a terminal even without `-f`.
 - Running: standard input closed (`get`) or the secret (`save`);
   standard error read only for `not_found`'s message, never logged; at
   most 64 KiB of each; exit 0 found, `not_found` nothing, others and
-  timeouts `StoreUnavailable`.
+  timeouts `StoreUnavailable`. It is waited for until it ends, not until
+  its output is closed, which an agent it leaves running may keep open
+  (but `get` until its output ends with a whole line, or is closed).
+- A password that is not UTF-8 text is refused, and one with a line
+  break is not saved: only its first line would be read back.
 - Output: `lines` (first line the password; `login:`/`user:`/
   `username:` gives the user; an entry for another user than the one
   asked is "nothing") or `json` (dotted paths). `Found.ref` is the
@@ -2235,8 +2245,12 @@ class Prompter(abc.ABC):
 the requester description and the terminal.
 
 - Selection: the first entry of `prompt.ui` that is usable. GUI tools
-  need `$DISPLAY` or `$WAYLAND_DISPLAY` and the program on `PATH`; `tty`
-  needs `/dev/tty` to open. None usable: no prompt (fail closed).
+  need the program on `PATH` and a `$DISPLAY` or `$WAYLAND_DISPLAY` that
+  answers (something listens at its socket): the variable outlives its
+  server in an old tmux session, or after `ssh -X` was cut. `tty`
+  needs `/dev/tty` to open. None usable: no prompt (fail closed). If
+  the `gtk` dialog still cannot open the display (its exit status 3:
+  nothing was asked, `CannotShow`), the next usable entry is asked.
 - `gtk` (`prompt/gtk.py`; §7.1a): sesscred's own dialogs, first in
   the default `prompt.ui`. Usable with a display, PyGObject (found, not
   imported) and `Gtk-3.0.typelib`. Each dialog is

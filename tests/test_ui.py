@@ -9,6 +9,7 @@ import logging
 import pytest
 from test_wording import OUTER, SCRIPT, program, proc, ruled, sudo
 
+from sesscred import prompt as prompts
 from sesscred import ui, wording
 from helpers import allowing
 from sesscred.prompt import ABORT, EXTRA, INFO, MORE, NO, YES, Answer, Field
@@ -477,7 +478,7 @@ def test_wrap_and_select(monkeypatch):
     assert ui.wrap(None) is None
     line = ui.wrap(Tool(), ["tool"], True)
     assert line.name == "tool" and line.details and line.order == ("tool",)
-    monkeypatch.setattr(prompt, "select", lambda order: None)
+    monkeypatch.setattr(prompt, "select", lambda order, after=None: None)
     assert ui.select(["zenity"]) is None
 
 
@@ -731,3 +732,56 @@ def test_a_refused_password_is_said_outside_the_details():
     _, req = tool.asked[0]
     assert req.message.endswith("The last password was refused.")
     assert "From: the session cache" in req.details
+
+
+# A dialog that cannot be opened ---------
+
+
+class Dead(Tool):
+    """Its display is gone."""
+
+    name = "gtk"
+
+    def choose(self, req, extra=None, more=None):
+        raise prompts.CannotShow("the display cannot be opened")
+
+    def ask_credentials(self, req):
+        raise prompts.CannotShow("the display cannot be opened")
+
+
+def falling_back(monkeypatch, *answers):
+    """A UI whose first dialog cannot be opened, and the next one."""
+    after = type("After", (Tool,), {"name": "tty"})
+    made = after(*answers)
+    monkeypatch.setattr(
+        prompts, "prompter_classes",
+        lambda: {"gtk": Dead, "tty": type("T", (), {
+            "usable": staticmethod(lambda: True),
+            "__new__": lambda cls: made})},
+    )  # fmt: skip
+    return LineUI(Dead(), ("gtk", "tty")), made
+
+
+def test_the_next_dialog_is_tried_when_one_cannot_be_opened(
+    monkeypatch, caplog
+):
+    line, tty = falling_back(monkeypatch, YES, Answer("alice", "pw"))
+    assert ui.ask(line, confirm()) == ONCE
+    assert "asking with tty" in caplog.text
+    assert line.name == "tty"  # from now on
+    assert ui.ask(line, typed(user="alice")) == Answer("alice", "pw")
+    assert [a[0] for a in tty.asked] == ["choose", "credentials"]
+
+
+def test_no_other_dialog_refuses_and_says_why(monkeypatch, caplog):
+    assert ui.ask(LineUI(Dead(), ("tty", "gtk")), confirm()) is None
+    assert "no other dialog is usable" in caplog.text
+    # Given by hand, in no list: nothing to go on with.
+    assert ui.ask(LineUI(Dead()), typed(user="alice")) is None
+
+
+def test_select_after(monkeypatch):
+    monkeypatch.setattr(prompts, "prompter_classes",
+                        lambda: {"a": Tool, "b": Dead})  # fmt: skip
+    assert isinstance(prompts.select(["a", "b"], after="a"), Dead)
+    assert prompts.select(["a", "b"], after="b") is None

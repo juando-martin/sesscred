@@ -388,9 +388,57 @@ class KeePassXCStore(Reader, Writer):
         return client, self._assoc
 
     def _forget_client(self):
+        """Drop the connection, and the association tested on it: the
+        next call connects anew."""
+        self._assoc = None
         if self._client is not None:
             self._client.close()
             self._client = None
+
+    def _call(self, action, *args, again=True, **kw):
+        """Run a client request.
+
+        A connection that failed is dropped: a late reply would be taken
+        for the next request's, and KeePassXC may have been restarted.
+        One used before may have gone bad, or the database been locked,
+        while the user was typing: the request is then made once more, on
+        a new connection (which asks to unlock); not after a timeout.
+
+        Args:
+            action: Method of :class:`~sesscred.stores.kpxc.Client`.
+            again: False for a request that must not be made twice.
+
+        Raises:
+            sesscred.stores.kpxc.KpxcError: KeePassXC's own answer.
+            sesscred.errors.StoreUnavailable: Any other failure.
+        """
+        from .kpxc import (
+            ERR_ASSOCIATION_FAILED,
+            ERR_DATABASE_NOT_OPENED,
+            KpxcError,
+            ProtocolError,
+        )
+
+        used = self._client is not None and self._assoc is not None
+        client, assoc = self._ready()
+        keys = ()
+        if action == "get_logins":
+            keys = (assoc["id"], assoc["key"])
+        try:
+            return getattr(client, action)(*args, *keys, **kw)
+        except KpxcError as e:
+            if e.code not in (ERR_DATABASE_NOT_OPENED, ERR_ASSOCIATION_FAILED):
+                raise
+            error, again = e, again and used
+        except TimeoutError as e:
+            error, again = e, False
+        except (ProtocolError, OSError) as e:
+            error, again = e, again and used
+        self._forget_client()
+        if not again:
+            raise StoreUnavailable(f"KeePassXC: {error}") from None
+        log.debug("keepassxc: %s; connecting again", error)
+        return self._call(action, *args, **kw)
 
     # Lookup -----------------------------------------------------------------
 
@@ -463,25 +511,15 @@ class KeePassXCStore(Reader, Writer):
         Raises:
             sesscred.errors.StoreUnavailable: KeePassXC cannot be used.
         """
-        from .kpxc import (
-            ERR_ACTION_CANCELLED_OR_DENIED,
-            KpxcError,
-            ProtocolError,
-        )
+        from .kpxc import ERR_ACTION_CANCELLED_OR_DENIED, KpxcError
 
-        urls = self.urls(domain, lookup)
-        if not urls:
-            return []
-        client, assoc = self._ready()
         entries = []
-        for url in urls:
+        for url in self.urls(domain, lookup):
             try:
-                entries = client.get_logins(url, assoc["id"], assoc["key"])
+                entries = self._call("get_logins", url)
             except KpxcError as e:
                 if e.code == ERR_ACTION_CANCELLED_OR_DENIED:
                     return []
-                raise StoreUnavailable(f"KeePassXC: {e}") from None
-            except (ProtocolError, TimeoutError, OSError) as e:
                 raise StoreUnavailable(f"KeePassXC: {e}") from None
             entries = [e for e in entries
                        if isinstance(e.get("password"), str)]  # fmt: skip
@@ -540,27 +578,20 @@ class KeePassXCStore(Reader, Writer):
         Raises:
             sesscred.errors.StoreUnavailable: KeePassXC cannot be used.
         """
-        from .kpxc import (
-            ERR_ACTION_CANCELLED_OR_DENIED,
-            KpxcError,
-            ProtocolError,
-        )
+        from .kpxc import ERR_ACTION_CANCELLED_OR_DENIED, KpxcError
 
         urls = self.urls(domain, lookup)
         if not urls:
             log.debug("keepassxc: %r is not a host name; no lookup", domain)
             return None
-        client, assoc = self._ready()
         for url in urls:
             log.debug("keepassxc: searching %s", url)
             try:
-                entries = client.get_logins(url, assoc["id"], assoc["key"])
+                entries = self._call("get_logins", url)
             except KpxcError as e:
                 if e.code == ERR_ACTION_CANCELLED_OR_DENIED:
                     log.debug("keepassxc: access refused in KeePassXC")
                     return None
-                raise StoreUnavailable(f"KeePassXC: {e}") from None
-            except (ProtocolError, TimeoutError, OSError) as e:
                 raise StoreUnavailable(f"KeePassXC: {e}") from None
             entry = self.select(entries, lookup, user)
             if entry is not None:
@@ -596,26 +627,33 @@ class KeePassXCStore(Reader, Writer):
             return ""
         return f"{host}:{port}" if host and port else host
 
-    def _call(self, action, *args, **kw):
-        """Run a client request, turning failures into
-        :class:`~sesscred.errors.StoreUnavailable`."""
-        from .kpxc import KpxcError, ProtocolError
+    def _do(self, action, *args, **kw):
+        """:meth:`_call`, with KeePassXC's errors as
+        :class:`~sesscred.errors.StoreUnavailable` too."""
+        from .kpxc import KpxcError
 
-        client, _ = self._ready()
         try:
-            return getattr(client, action)(*args, **kw)
-        except (KpxcError, ProtocolError, TimeoutError, OSError) as e:
+            return self._call(action, *args, **kw)
+        except KpxcError as e:
             raise StoreUnavailable(f"KeePassXC: {e}") from None
 
-    def _logins(self, url):
-        """Entries KeePassXC returns for ``url`` (may ask the user)."""
+    def _set_login(self, url, user, password, **kw):
+        """``set-login``, sent only once: a second could add the entry
+        twice. The reads before it have renewed a bad connection."""
         _, assoc = self._ready()
-        return self._call("get_logins", url, assoc["id"], assoc["key"])
+        return self._do("set_login", url, user, password, assoc["id"],
+                        again=False, **kw)  # fmt: skip
+
+    @staticmethod
+    def _login_of(user, lookup):
+        """The user name in KeePassXC: the lookup's ``login``, else the
+        user's."""
+        return (lookup or {}).get("login", user)
 
     def save_fields(self, domain, user, lookup):
         """URL (required), user (shown), group, and the title KeePassXC
         will give the entry (shown)."""
-        groups = [path for path, _ in self._call("database_groups")]
+        groups = [path for path, _ in self._do("database_groups")]
         default = self.settings.get("group") or DEFAULT_GROUP
         if default not in groups:
             groups.append(default)
@@ -623,7 +661,8 @@ class KeePassXCStore(Reader, Writer):
         title = self.title_of(url) or "(from the URL)"
         return [
             Field("url", "URL", url, required=True),
-            Field("user", "User name", user, kind=INFO),
+            Field("user", "User name", self._login_of(user, lookup),
+                  kind=INFO),
             Field("group", "Group", default, kind=CHOICE,
                   choices=tuple(groups), required=True),
             Field("title", "Title (set by KeePassXC)", title, kind=INFO),
@@ -632,12 +671,13 @@ class KeePassXCStore(Reader, Writer):
     def _group(self, path):
         """``(uuid, name)`` of the group ``path``, created if needed
         (KeePassXC asks); ``(None, None)`` for KeePassXC's default."""
-        for known, uuid in self._call("database_groups"):
+        for known, uuid in self._do("database_groups"):
             if known == path:
                 return uuid, path.rsplit("/", 1)[-1]
         if path == DEFAULT_GROUP:
             return None, None  # KeePassXC creates it on its own
-        name, uuid = self._call("create_group", path, timeout=self.timeout)
+        name, uuid = self._do("create_group", path, again=False,
+                              timeout=self.timeout)  # fmt: skip
         if not uuid:
             raise StoreUnavailable(f'KeePassXC did not create "{path}"')
         return uuid, name
@@ -648,14 +688,17 @@ class KeePassXCStore(Reader, Writer):
         Refuses (Conflict) when KeePassXC already has an entry with the
         same URL and login but another password; succeeds without a
         change when it has the same password. KeePassXC reports success
-        for every add, so the entry is looked up afterwards.
+        for every add, so the entry is looked up afterwards. With a
+        ``login`` in the lookup, that is the entry's user name: with
+        another, the lookup would not find it.
         """
+        user = self._login_of(user, lookup)
         url = values.get("url") or self.suggested_url(domain, lookup)
         if url and "://" not in url:
             url = f"https://{url}"
         if not self.title_of(url):
             raise StoreUnavailable(f"not a URL with a host: {url!r}")
-        for entry in self._logins(url):
+        for entry in self._do("get_logins", url):
             if (entry.get("login") or "") == user:
                 if entry.get("password") == password:
                     return Saved(entry.get("uuid"), entry.get("name"))
@@ -664,10 +707,9 @@ class KeePassXCStore(Reader, Writer):
                     f" in {display(entry.get('name') or url, 80)!r}; not saved"
                 )
         group_uuid, group = self._group(values.get("group") or DEFAULT_GROUP)
-        _, assoc = self._ready()
-        self._call("set_login", url, user, password, assoc["id"],
-                   group_uuid=group_uuid, group=group)  # fmt: skip
-        for entry in self._logins(url):
+        self._set_login(url, user, password, group_uuid=group_uuid,
+                        group=group)  # fmt: skip
+        for entry in self._do("get_logins", url):
             if (entry.get("login") or "") == user and (
                 entry.get("password") == password
             ):
@@ -678,23 +720,29 @@ class KeePassXCStore(Reader, Writer):
 
     def update(self, ref, domain, user, password, lookup):
         """Replace the password of the entry ``ref`` with ``set-login``
-        (KeePassXC asks to confirm, unless its settings allow it)."""
-        url = self.suggested_url(domain, lookup)
-        if not url:
+        (KeePassXC asks to confirm, unless its settings allow it). It is
+        looked for at the URLs :meth:`find` tries."""
+        urls = self.urls(domain, lookup)
+        if not urls:
             raise Conflict("no URL to find the entry with")
-        current = [e for e in self._logins(url) if e.get("uuid") == ref]
-        if not current or (current[0].get("login") or "") != user:
+        entry = None
+        for url in urls:
+            entry = next((e for e in self._do("get_logins", url)
+                          if e.get("uuid") == ref), None)  # fmt: skip
+            if entry is not None:
+                break
+        if entry is None:
             raise Conflict("the entry no longer matches the credential")
-        if not user:
+        if not entry.get("login"):
             raise Conflict("KeePassXC cannot update an entry without a user")
-        _, assoc = self._ready()
-        if not self._call("set_login", url, user, password, assoc["id"],
-                          uuid=ref, timeout=self.timeout):  # fmt: skip
+        login = self._login_of(user, lookup)
+        if entry["login"] != login:
+            raise Conflict("the entry no longer matches the credential")
+        if not self._set_login(url, login, password, uuid=ref,
+                               timeout=self.timeout):  # fmt: skip
             raise StoreUnavailable("the update was refused in KeePassXC")
-        return Saved(ref, current[0].get("name"))
+        return Saved(ref, entry.get("name"))
 
     def close(self):
         """Close the connection."""
-        if self._client is not None:
-            self._client.close()
-            self._client = None
+        self._forget_client()

@@ -33,11 +33,12 @@ D-Bus. sesscred's ``confirm`` protects only what goes through sesscred.
 
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import Dict, Optional
 
 from .. import schema as S
-from ..errors import StoreUnavailable
+from ..errors import StoreLocked, StoreUnavailable
 from ..schema import Setting
 from ..values import display
 from . import CHOICE, INFO, Conflict, Field, Found, Reader, Saved, Writer
@@ -179,11 +180,13 @@ def run_prompt(conn, path, timeout):
         (for an unlock, the unlocked object paths).
 
     Raises:
-        StoreUnavailable: Nobody answered in time.
+        StoreLocked: Nobody answered in time: the dialog may still be
+            open, and take what is typed.
+        StoreUnavailable: The service refused to show it.
     """
     from jeepney import DBusAddress, MatchRule, MessageType, new_method_call
     from jeepney.bus_messages import message_bus
-    from jeepney.wrappers import unwrap_msg
+    from jeepney.wrappers import DBusErrorResponse, unwrap_msg
 
     prompt = DBusAddress(path, BUS_NAME, PROMPT_IFACE)
     rule = MatchRule(
@@ -196,12 +199,18 @@ def run_prompt(conn, path, timeout):
     try:
         with conn.filter(rule) as signals:
             call = new_method_call(prompt, "Prompt", "s", ("",))
-            unwrap_msg(conn.send_and_get_reply(call, timeout=timeout))
+            deadline = time.monotonic() + timeout
             try:
-                message = conn.recv_until_filtered(signals, timeout=timeout)
+                unwrap_msg(conn.send_and_get_reply(call, timeout=timeout))
+                left = max(0, deadline - time.monotonic())
+                message = conn.recv_until_filtered(signals, timeout=left)
             except TimeoutError:
-                raise StoreUnavailable(
+                raise StoreLocked(
                     "the keyring's dialog was not answered in time"
+                ) from None
+            except DBusErrorResponse as e:
+                raise StoreUnavailable(
+                    f"the Secret Service refused: {e.name}"
                 ) from None
     finally:
         try:
@@ -212,11 +221,38 @@ def run_prompt(conn, path, timeout):
     return bool(dismissed), result
 
 
+class _Refused(StoreUnavailable):
+    """The service answered with a D-Bus error, :attr:`name`."""
+
+    def __init__(self, name):
+        super().__init__(f"the Secret Service refused: {name}")
+        self.name = name
+
+
+def _decrypt(key, iv, data):
+    """Decrypt a secret of the DH session (AES-128-CBC, PKCS #7).
+
+    Raises:
+        StoreUnavailable: It is malformed.
+    """
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+    from cryptography.hazmat.primitives.ciphers.modes import CBC
+
+    try:
+        decryptor = Cipher(algorithms.AES(key), CBC(iv)).decryptor()
+        unpadder = padding.PKCS7(128).unpadder()
+        padded = decryptor.update(data) + decryptor.finalize()
+        return unpadder.update(padded) + unpadder.finalize()
+    except ValueError:
+        raise StoreUnavailable("the secret cannot be decrypted") from None
+
+
 class Bus:
     """The Secret Service on the session bus, for one query.
 
-    Every call made here has a time limit; reading a secret goes
-    through secretstorage (for the encrypted session).
+    Every call to the service has a time limit; secretstorage, whose
+    calls have none, only gives the connection and the encryption.
 
     Args:
         timeout: Seconds to wait for the service's dialogs.
@@ -237,7 +273,6 @@ class Bus:
                 "secretstorage is not installed; install "
                 "sesscred[secretservice]"
             ) from None
-        self._ss = secretstorage
         self.timeout = timeout
         self._session = None
         try:
@@ -253,8 +288,9 @@ class Bus:
             raise StoreUnavailable("no Secret Service on the session bus")
 
     def _call(
-        self, path, interface, method, signature=None, *args, timeout=None
-    ):
+        self, path, interface, method, signature=None, *args, timeout=None,
+        late=StoreUnavailable,
+    ):  # fmt: skip
         from jeepney import DBusAddress, new_method_call
         from jeepney.wrappers import DBusErrorResponse, unwrap_msg
 
@@ -266,13 +302,9 @@ class Bus:
             )
             return unwrap_msg(reply)
         except TimeoutError:
-            raise StoreUnavailable(
-                "the Secret Service does not answer"
-            ) from None
+            raise late("the Secret Service does not answer") from None
         except DBusErrorResponse as e:
-            raise StoreUnavailable(
-                f"the Secret Service refused: {e.name}"
-            ) from None
+            raise _Refused(e.name) from None
 
     def search(self, attributes):
         """Return (unlocked paths, locked paths) of matching items."""
@@ -304,7 +336,7 @@ class Bus:
             list: The paths unlocked (empty if the user dismissed it).
 
         Raises:
-            StoreUnavailable: The dialog was not answered in time.
+            StoreLocked: The dialog was not answered in time.
         """
         unlocked, prompt = self._call(
             SERVICE_PATH, SERVICE_IFACE, "Unlock", "ao", paths
@@ -317,15 +349,58 @@ class Bus:
         return unlocked
 
     def secret(self, path):
-        """Return the secret of the (unlocked) item at ``path`` as text."""
-        item = self._ss.Item(self.conn, path, self._open_session())
-        return item.get_secret().decode("utf-8", errors="replace")
+        """Return the secret of the (unlocked) item at ``path`` as text.
+
+        The service may ask the user first: it gets the dialogs' time.
+
+        Raises:
+            StoreLocked: No answer in time: its dialog may still be open.
+            StoreUnavailable: It is not UTF-8 text, or cannot be read.
+        """
+        session = self._open_session()
+        ((_, iv, data, _),) = self._call(
+            path, ITEM_IFACE, "GetSecret", "o", session.object_path,
+            timeout=max(self.timeout, self.CALL_TIMEOUT), late=StoreLocked,
+        )  # fmt: skip
+        data = bytes(data)
+        if session.encrypted:
+            data = _decrypt(session.aes_key, bytes(iv), data)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise StoreUnavailable(
+                "the password found is not UTF-8 text"
+            ) from None
 
     def _open_session(self):
+        """The session secrets travel in: encrypted (Diffie-Hellman)
+        unless the service cannot."""
         if self._session is None:
-            from secretstorage.util import open_session
+            from secretstorage.defines import (
+                ALGORITHM_DH,
+                ALGORITHM_PLAIN,
+                DBUS_NOT_SUPPORTED,
+            )
+            from secretstorage.dhcrypto import Session
 
-            self._session = open_session(self.conn)
+            session = Session()
+            key = session.my_public_key.to_bytes(128, "big")
+            try:
+                (_, theirs), path = self._call(
+                    SERVICE_PATH, SERVICE_IFACE, "OpenSession", "sv",
+                    ALGORITHM_DH, ("ay", key),
+                )  # fmt: skip
+                session.set_server_public_key(int.from_bytes(theirs, "big"))
+            except _Refused as e:
+                if e.name != DBUS_NOT_SUPPORTED:
+                    raise
+                _, path = self._call(
+                    SERVICE_PATH, SERVICE_IFACE, "OpenSession", "sv",
+                    ALGORITHM_PLAIN, ("s", ""),
+                )  # fmt: skip
+                session.encrypted = False
+            session.object_path = path
+            self._session = session
         return self._session
 
     def _encode(self, password):
@@ -537,8 +612,9 @@ class SecretServiceStore(Reader, Writer):
         May show the keyring's unlock dialog (``unlock = true``).
 
         Raises:
-            StoreUnavailable: No service, secretstorage missing, or the
-                only matching items are locked and stay locked.
+            StoreLocked: The only matching items are locked and stay
+                locked.
+            StoreUnavailable: No service, or secretstorage missing.
         """
         queries = self._queries(domain, lookup)
         if not queries:
@@ -572,7 +648,8 @@ class SecretServiceStore(Reader, Writer):
                 ref=item.path,
             )
         if stayed_locked:
-            raise StoreUnavailable("the keyring is locked")
+            # No dialog is left open: it was dismissed, or not asked for.
+            raise StoreLocked("the keyring is locked", waited=False)
         return None
 
     # Writing ---------------------------------------------------------------

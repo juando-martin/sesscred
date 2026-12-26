@@ -18,7 +18,9 @@ timeout means "cancelled" or "no", never "yes".
 import abc
 import dataclasses
 import os
+import re
 import shutil
+import socket
 import textwrap
 from dataclasses import dataclass, field
 from typing import Optional
@@ -35,6 +37,11 @@ MAX_INDENT = 8
 FORM_TRIES = 3
 #: Longest value accepted in a form field, in characters.
 FIELD_MAX = 1000
+
+
+class CannotShow(Exception):
+    """A dialog could not be opened, so nothing was asked: the next way
+    in ``prompt.ui`` may be tried. Never raised once it was shown."""
 
 
 @dataclass(frozen=True)
@@ -402,9 +409,61 @@ class Prompter(abc.ABC):
         """
 
 
+#: Seconds to wait for a display on another host (``ssh -X`` uses this
+#: one).
+DISPLAY_WAIT = 2
+#: ``$DISPLAY`` as ``[unix][HOST]:N[.SCREEN]``.
+_X11 = re.compile(
+    r"(?:unix/?)?(?P<host>[^:/]*):(?P<n>[0-9]{1,4})(?:\.[0-9]+)?"
+)
+
+
+def _connects(family, address):
+    """True if something listens at a socket address."""
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.settimeout(DISPLAY_WAIT)
+            s.connect(address)
+    except (OSError, ValueError):  # ValueError: a path with NUL
+        return False
+    return True
+
+
+def _x11_answers(display):
+    """True if there is a server at ``$DISPLAY``, or its form is not
+    known (then the dialog tool finds out)."""
+    m = _X11.fullmatch(display)
+    if m is None:
+        return True
+    if not m["host"]:
+        path = f"/tmp/.X11-unix/X{int(m['n'])}"
+        for address in (path, "\0" + path):
+            if _connects(socket.AF_UNIX, address):
+                return True
+    try:
+        with socket.create_connection(
+            (m["host"] or "localhost", 6000 + int(m["n"])), DISPLAY_WAIT
+        ):
+            return True
+    except (OSError, ValueError):  # ValueError: not a host name
+        return False
+
+
+def _wayland_answers(name):
+    """True if there is a compositor at ``$WAYLAND_DISPLAY``."""
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/", name)
+    return _connects(socket.AF_UNIX, path)
+
+
 def has_display():
-    """True if ``$DISPLAY`` or ``$WAYLAND_DISPLAY`` is set."""
-    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    """True if ``$DISPLAY`` or ``$WAYLAND_DISPLAY`` names a display that
+    answers: the variable outlives its server in an old tmux session,
+    or after an ``ssh -X`` was cut."""
+    wayland = os.environ.get("WAYLAND_DISPLAY")
+    x11 = os.environ.get("DISPLAY")
+    return bool(
+        (wayland and _wayland_answers(wayland)) or (x11 and _x11_answers(x11))
+    )
 
 
 def have_program(name):
@@ -427,17 +486,21 @@ def prompter_classes():
     }
 
 
-def select(order):
+def select(order, after=None):
     """Return the first usable prompter.
 
     Args:
         order: Prompter names (``prompt.ui``) in order of preference.
+        after: Only those after this one, which could not be shown.
 
     Returns:
         Prompter or None: An instance, or None if none is usable (no
         display and no terminal); callers must then fail closed.
     """
     classes = prompter_classes()
+    order = list(order)
+    if after is not None:
+        order = order[order.index(after) + 1 :] if after in order else []
     for name in order:
         cls = classes.get(name)
         if cls is not None and cls.usable():

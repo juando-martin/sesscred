@@ -495,3 +495,90 @@ def test_real_pass(real_pass):
     assert src._run(["pass", "show", "web/nas"])[1] == more.replace(
         b"s3cret pw", b"fixed"
     )
+
+
+# Review of 0.12.2 ----------------------------------------------------------
+
+
+def shell(script, timeout=5, **extra):
+    """A store whose ``get`` is a shell script."""
+    ctx = StoreContext(timeout=timeout, state_dir=None, runtime_dir=None,
+                       name="sh")  # fmt: skip
+    return CommandStore({"get": ["sh", "-c", script], **extra}, ctx)
+
+
+def test_a_program_left_running_does_not_block(tmp_path):
+    """An agent the tool starts keeps its output open: the password was
+    printed, and the tool has ended."""
+    import time
+
+    pid = tmp_path / "pid"
+    script = f"echo pw; sleep 30 & echo $! > {pid}; echo login: bob"
+    start = time.monotonic()
+    try:
+        found = shell(script, timeout=20).find("nas", None, None)
+        assert (found.user, found.password) == ("bob", "pw")
+        assert time.monotonic() - start < 10
+    finally:
+        os.kill(int(pid.read_text()), 15)
+
+
+def test_input_and_output_of_a_slow_tool(tmp_path):
+    """Longer than one look at it, with input."""
+    got = tmp_path / "got"
+    s = shell(
+        "echo is not in >&2; exit 1",
+        save=["sh", "-c", f"sleep 0.4; cat > {got}"],
+        not_found={"exit": (1,), "message": "is not in"},
+    )
+    s.save("nas", "alice", "pw", None, {})
+    assert got.read_bytes() == b"pw\n"
+    assert shell("sleep 0.4; echo pw").find("n", None, None).password == "pw"
+
+
+def test_a_tool_that_takes_too_long_is_killed(tmp_path):
+    import time
+
+    pid = tmp_path / "pid"
+    start = time.monotonic()
+    with pytest.raises(StoreUnavailable, match="did not finish in 1s"):
+        shell(f"echo $$ > {pid}; exec sleep 30", timeout=1).find("n", "", None)
+    assert time.monotonic() - start < 10
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+
+
+def test_a_password_that_is_not_utf8_is_refused(tmp_path):
+    out = tmp_path / "out"
+
+    def printed(data, **extra):
+        out.write_bytes(data)
+        return shell(f"cat {out}", **extra).find("nas", None, None)
+
+    with pytest.raises(StoreUnavailable, match="not UTF-8"):
+        printed(b"contrase\xf1a\n")
+    with pytest.raises(StoreUnavailable, match="not UTF-8"):
+        printed(b'{"password": "a\xf1"}', format="json")
+    with pytest.raises(StoreUnavailable, match="not UTF-8"):
+        printed(rb'{"password": "a\ud800"}', format="json")
+    # Another line may be in another encoding: the password is whole.
+    assert printed(b"pw\nnota: a\xf1o\n").password == "pw"
+
+
+@pytest.mark.parametrize("password", ["one\ntwo", "pw\n", "pw\r"])
+def test_a_password_with_a_line_break_is_not_saved(fake_pass, password):
+    """It would be read back as its first line."""
+    fake_pass.put("old", "wrong\n")
+    with pytest.raises(StoreUnavailable, match="line break"):
+        store(fake_pass).save("nas", "alice", password, None, {})
+    with pytest.raises(StoreUnavailable, match="line break"):
+        store(fake_pass).update("old", "old", "alice", password, None)
+    assert fake_pass.entries() == {"old": "wrong\n"}
+
+
+def test_a_password_still_being_printed_is_not_cut():
+    """By a program the tool left running: wait for the whole line."""
+    script = "(printf se; sleep 1.2; echo cret) &"
+    assert shell(script).find("nas", None, None).password == "secret"
+    with pytest.raises(StoreUnavailable, match="did not finish"):
+        shell("(printf se; sleep 3) &", timeout=1).find("nas", None, None)

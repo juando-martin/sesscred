@@ -118,6 +118,69 @@ def test_root_origins_by_their_kernel_name(tmp_path):
     assert f.tool is None and not f.steps[0].recognized.verified
 
 
+def ssh_login(tmp_path, tty=0):
+    """What OpenSSH 10 runs for ``ssh host /home/u/bin/x`` (as seen on a
+    real one): root's processes, then the login's own, which is ours."""
+    import os
+
+    add(tmp_path, 10, 1, ["sshd: /usr/sbin/sshd [listener]"], comm="sshd")
+    add(tmp_path, 11, 10, ["sshd-session: u [priv]"], comm="sshd-session")
+    add(tmp_path, 12, 11, ["sshd-session: u@notty"], comm="sshd-session",
+        uid=os.geteuid())  # fmt: skip
+    add(tmp_path, 13, 12, ["/home/u/bin/x"], exe="/home/u/bin/x", tty_nr=tty)
+    return chain(tmp_path, 13)
+
+
+def test_a_command_run_over_ssh_has_no_step_for_sshd(tmp_path):
+    f = facts(ssh_login(tmp_path))
+    assert f.origin == "ssh"
+    assert [s.name for s in f.steps] == ["/home/u/bin/x"]
+
+
+def test_an_ssh_login_with_a_terminal_starts_from_the_terminal(tmp_path):
+    f = facts(ssh_login(tmp_path, tty=34816))
+    assert f.origin == "terminal"
+    assert [s.name for s in f.steps] == ["/home/u/bin/x"]
+
+
+def test_only_what_root_sshd_started_is_part_of_the_login(tmp_path):
+    """A program of ours that hides its executable is still a step."""
+    import os
+
+    me = os.geteuid()
+    add(tmp_path, 9, 1, ["/usr/sbin/CRON", "-f"], comm="cron")
+    add(tmp_path, 12, 9, ["sshd-session: u@notty"], uid=me)
+    add(tmp_path, 13, 12, ["/home/u/bin/x"], exe="/home/u/bin/x")
+    f = facts(chain(tmp_path, 13))
+    assert f.origin == "cron" and len(f.steps) == 2
+
+
+def test_sudoedit_is_sudo_with_e(tmp_path):
+    from sesscred import wording
+
+    add(tmp_path, 6, 1, ["sudoedit", "-u", "bob", "/etc/fstab"])
+    add(tmp_path, 7, 1, ["sudo", "-e", "-u", "bob", "/etc/fstab"])
+    edit, sudo = (facts(chain(tmp_path, n)) for n in (6, 7))
+    assert edit.tool == sudo.tool == "sudo"
+    # A rule for a command to run must not fit editing that file.
+    assert edit.command == sudo.command == ("-e", "-u", "bob", "/etc/fstab")
+    assert (
+        wording.agent_command(edit.tool_step.process)
+        == wording.agent_command(sudo.tool_step.process)
+        == "to run: edit /etc/fstab, as bob"
+    )
+    # Read by root, its executable is sudo's.
+    add(tmp_path, 9, 1, ["sudoedit", "/etc/fstab"], exe="/usr/bin/sudo")
+    root = facts(chain(tmp_path, 9))
+    assert root.tool == "sudo" and root.command == ("-e", "/etc/fstab")
+    assert (
+        wording.agent_command(root.tool_step.process)
+        == "to run: edit /etc/fstab"
+    )
+    add(tmp_path, 8, 1, ["sudoedit", "x"], exe="/home/u/bin/sudoedit")
+    assert facts(chain(tmp_path, 8)).tool is None
+
+
 def test_a_fake_user_systemd(tmp_path):
     add(tmp_path, 5, 1, ["systemd", "--user"], exe="/home/u/evil")
     add(tmp_path, 6, 5, ["/home/u/bin/x"], exe="/home/u/bin/x")
@@ -211,7 +274,9 @@ def test_the_shipped_entries():
         files("sesscred").joinpath(SHIPPED).read_text("utf-8")
     )["recognize"]
     assert [e.name for e in BUILTIN] == [f"builtin:{n}" for n in tables]
-    assert TOOLS == ("sudo", "su", "doas", "pkexec", "ssh", "git")
+    assert TOOLS == (
+        "sudo", "sudoedit", "su", "doas", "pkexec", "ssh", "git",
+    )  # fmt: skip
     python = next(e for e in BUILTIN if e.name == "builtin:python")
     for name in ("python", "python3", "python3.13", "pypy3"):
         assert python.matches_name(name), name

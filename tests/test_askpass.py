@@ -190,3 +190,33 @@ def test_two_sudos_with_the_same_wrong_password(
     assert [ask(60), ask(61)] == ["new\n", "new\n"]
     assert typed == ["old"]
     assert ask(61) == "new\n" and typed == ["old", "new"]  # that is wrong too
+
+
+def test_sudoedit_asks_for_sudos_password(me, tmp_path):
+    parent = proc(tmp_path, ["sudoedit", "/etc/fstab"], comm="sudoedit")
+    assert classify("[sudo] password for me: ", parent, {}) == Kind(
+        "password", "box[sudo]", "me"
+    )
+
+
+@pytest.mark.parametrize("password", ["one\ntwo", "pw\n", "pw\r", "a\0b"])
+def test_a_password_with_a_line_break_is_not_given(
+    tmp_path, monkeypatch, write_config, password, caplog
+):
+    """sudo and ssh would take its first line for the password."""
+    from sesscred import engine, process
+
+    parent = proc(tmp_path, ["sudo", "-A", "ls"], comm="sudo")
+    monkeypatch.setattr(process, "process_chain", lambda pid: [parent])
+    monkeypatch.setattr(
+        engine.Engine, "get",
+        lambda self, domain, user, retry=False: engine.Result(
+            engine.Status.OK, engine.Credential(user, password)
+        ),
+    )  # fmt: skip
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    assert askpass.run("[sudo] password: ", config=write_config("")) == 1
+    assert out.getvalue() == "" and "line break" in caplog.text
+    assert "one" not in caplog.text
+    assert not list(runtime_dir().glob("askpass-*.json"))  # no attempt

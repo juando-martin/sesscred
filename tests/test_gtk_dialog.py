@@ -17,6 +17,7 @@ from sesscred.prompt import (
     MORE,
     NO,
     YES,
+    CannotShow,
     Field,
     Request,
 )
@@ -158,7 +159,7 @@ DRIVE = r"""
 import json, sys
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
+from gi.repository import Gdk, Gtk
 from sesscred.prompt import gtkdialog as D
 
 script = json.loads(sys.argv[1])
@@ -192,7 +193,14 @@ def run(self):
         return w.get_parent().child_get_property(w, "top-attach")
     entries = [w for w in walk(self) if isinstance(w, Gtk.Entry)]
     for w, text in zip(sorted(entries, key=row), step.get("type", [])):
-        w.set_text(text)
+        if step.get("paste"):
+            board = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            board.set_text(text, -1)
+            w.emit("paste-clipboard")
+            while Gtk.events_pending():
+                Gtk.main_iteration()
+        else:
+            w.set_text(text)
     return step["response"]
 Gtk.Dialog.run = run
 requests = json.loads(sys.stdin.read())
@@ -246,6 +254,9 @@ def test_the_dialogs_under_xvfb():
          "Guest (guest)"], "blocks": [["[[credential]]", "a = 1"],
                                       ["[[credential]]", "b = 2"]],
          "affects": ["", ""]},
+        {"kind": "credentials", "req": {**REQUEST, "user": "alice",
+                                        "offer_session": False}},
+        {"kind": "text", "req": REQUEST, "secret": True},
     ]  # fmt: skip
     script = [
         {"response": 1},  # Allow
@@ -266,6 +277,9 @@ def test_the_dialogs_under_xvfb():
         {"response": -5, "check": True},  # nothing to remember
         # Remember unticked, then another entry: it stays unticked.
         {"response": -5, "uncheck_then_radio": "Guest (guest)"},
+        # Pasted with the end of its line.
+        {"response": -5, "type": ["secret\n"], "paste": True},
+        {"response": -5, "type": ["code\nmore"], "paste": True},
     ]
     display = f":{120 + os.getpid() % 100}"
     server = subprocess.Popen(["Xvfb", display, "-nolisten", "tcp"],
@@ -301,6 +315,8 @@ def test_the_dialogs_under_xvfb():
         {"index": 1, "remember": True},
         {"index": 0, "remember": False},
         {"index": 1, "remember": False},
+        {"user": "alice", "password": "secret", "session": False},
+        "code",
     ]
 
 
@@ -362,7 +378,7 @@ DETAILS_DRIVE = r"""
 import json, sys
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
+from gi.repository import Gdk, Gtk
 from sesscred.prompt import gtkdialog as D
 
 seen = []
@@ -416,3 +432,14 @@ def test_details_are_behind_a_button():
     # Closed at first, opened by a click; with prompt.details, the other
     # way round.
     assert json.loads(out.stdout) == [[False, True], [True, False]]
+
+
+def test_a_display_that_cannot_be_opened_is_told_apart(monkeypatch):
+    """Nothing was asked: not the same as no answer."""
+    pytest.importorskip("gi")
+    monkeypatch.setenv("DISPLAY", ":4999")  # nobody there
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    with pytest.raises(CannotShow):
+        G.GtkPrompter().choose(REQ)
+    with pytest.raises(CannotShow):
+        G.GtkPrompter().ask_credentials(REQ)

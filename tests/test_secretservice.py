@@ -15,7 +15,7 @@ from helpers import allowing, requester
 from sesscred.cache.memory import MemoryCache
 from sesscred.config import parse
 from sesscred.engine import Engine
-from sesscred.errors import ConfigError, StoreUnavailable
+from sesscred.errors import ConfigError, StoreLocked, StoreUnavailable
 from sesscred.stores import Conflict
 from sesscred.stores import StoreContext, registry
 from sesscred.stores.secretservice import (
@@ -642,3 +642,163 @@ def test_real_engine_saves_what_was_typed(keyring, real_bus):
     assert item.get_secret() == b"typed-pw"
     assert item.get_label() == "sesscred: alice@nas.example.com"
     assert e.cache.get("nas.example.com").source == "secretservice"
+
+
+# Review of 0.12.2 ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("settings, answer", [
+    ({"unlock": False}, "ok"), ({}, "dismiss"),
+])  # fmt: skip
+def test_a_locked_keyring_is_said_to_be_locked(settings, answer):
+    """So what is typed is not offered to be saved in it; no dialog of
+    its own is open."""
+    add("1", "NAS", "pw", locked=True, service="nas", username="bob")
+    FakeBus.on_unlock = answer
+    with pytest.raises(StoreLocked) as caught:
+        find("nas", "bob", **settings)
+    assert caught.value.waited is False
+
+
+class Service:
+    """A Secret Service on the private bus that answers what it is told
+    to, and nothing else: ``answers`` is member to a function of the
+    message giving (signature, body), or an error name."""
+
+    def __init__(self, answers):
+        import threading
+
+        from jeepney import DBus
+        from jeepney.io.blocking import open_dbus_connection
+
+        self.answers = answers
+        self.asked = []
+        self.conn = open_dbus_connection()
+        self.conn.send_and_get_reply(
+            DBus().RequestName("org.freedesktop.secrets")
+        )
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        from jeepney import HeaderFields, new_error, new_method_return
+
+        while True:
+            try:
+                msg = self.conn.receive()
+            except Exception:  # closed
+                return
+            member = msg.header.fields.get(HeaderFields.member)
+            self.asked.append(member)
+            answer = self.answers.get(member)
+            if answer is None:
+                continue
+            if isinstance(answer, str):
+                self.conn.send(new_error(msg, answer))
+            else:
+                self.conn.send(new_method_return(msg, *answer(msg)))
+
+
+@pytest.fixture
+def bus(private_bus, monkeypatch):
+    """Makes a :class:`Bus` talking to a :class:`Service`."""
+    from sesscred.stores import secretservice
+
+    made = []
+
+    def make(timeout=1, **answers):
+        service = Service(answers)
+        monkeypatch.setattr(secretservice.Bus, "CALL_TIMEOUT", 1)
+        made.append(secretservice.Bus(timeout))
+        return made[-1], service
+
+    yield make
+    for b in made:
+        b.close()
+
+
+PLAIN = "org.freedesktop.DBus.Error.NotSupported"
+
+
+def plain_session(msg):
+    return "vo", (("s", ""), "/session")
+
+
+def quick(call):
+    start = time.monotonic()
+    try:
+        return call()
+    finally:
+        assert time.monotonic() - start < 8
+
+
+def test_a_keyring_that_does_not_open_a_session(bus):
+    b, service = bus()
+    with pytest.raises(StoreUnavailable, match="does not answer"):
+        quick(lambda: b.secret("/item"))
+    assert "OpenSession" in service.asked
+
+
+def test_a_keyring_that_does_not_give_the_secret(bus):
+    b, service = bus(OpenSession=plain_session)
+    b._session = plain()
+    # It may be asking the user, in a dialog that stays open.
+    with pytest.raises(StoreLocked, match="does not answer") as caught:
+        quick(lambda: b.secret("/item"))
+    assert caught.value.waited is True
+    assert service.asked[-1] == "GetSecret"
+
+
+def plain():
+    """A session without encryption."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(object_path="/session", encrypted=False)
+
+
+def test_a_password_that_is_not_utf8_is_refused(bus):
+    b, _ = bus(GetSecret=lambda msg: (
+        "(oayays)", (("/session", b"", b"contrase\xf1a", "text/plain"),)
+    ))  # fmt: skip
+    b._session = plain()
+    with pytest.raises(StoreUnavailable, match="not UTF-8"):
+        b.secret("/item")
+
+
+def test_a_service_without_encryption(bus):
+    """It refuses the encrypted session, then opens a plain one."""
+    b, service = bus()
+
+    class Answers(dict):
+        def get(self, member):
+            if member == "GetSecret":
+                return lambda msg: (
+                    "(oayays)", (("/session", b"", b"pw", "text/plain"),)
+                )  # fmt: skip
+            if service.asked.count("OpenSession") == 1:
+                return PLAIN
+            return plain_session
+
+    service.answers = Answers()
+    assert b.secret("/item") == "pw"
+    assert service.asked.count("OpenSession") == 2
+
+
+def test_an_unlock_dialog_not_answered_may_still_be_open(bus):
+    """Then sesscred asks before it opens a dialog of its own, which
+    would take the keyring's password."""
+    b, _ = bus(
+        Unlock=lambda msg: ("aoo", ([], "/prompt")),
+        Prompt=lambda msg: ("", ()),
+    )
+    with pytest.raises(StoreLocked, match="not answered") as caught:
+        quick(lambda: b.unlock(["/item"]))
+    assert caught.value.waited is True
+
+
+def test_real_secrets_of_any_length(keyring, real_bus):
+    """Read with sesscred's own decryption, of what others stored."""
+    for n in (0, 1, 15, 16, 17, 200):
+        secret = "ñ" * n
+        keyring.create_item(f"i{n}", {"service": f"s{n}"}, secret.encode())
+        assert find(f"s{n}").password == secret

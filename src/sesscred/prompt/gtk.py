@@ -29,9 +29,11 @@ from . import (
     NO,
     YES,
     Answer,
+    CannotShow,
     Prompter,
     has_display,
 )
+from .gtkdialog import NO_DISPLAY
 from .gui import GRACE, Focus, tool_environment
 
 log = logging.getLogger("sesscred")
@@ -110,7 +112,11 @@ class GtkPrompter(Prompter):
 
     def run(self, request, timeout):
         """Show a dialog; return its answer, or ``"abort"`` if there
-        is none (it failed, was killed, or said something unclear)."""
+        is none (it failed, was killed, or said something unclear).
+
+        Raises:
+            CannotShow: The display could not be opened.
+        """
         package = os.path.dirname(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))))  # fmt: skip
         try:
@@ -137,6 +143,8 @@ class GtkPrompter(Prompter):
                 raise
             finally:
                 focus.stop()
+        if proc.returncode == NO_DISPLAY:
+            raise CannotShow("the display cannot be opened")
         if proc.returncode != 0:
             log.debug("gtk dialog: exit status %s", proc.returncode)
             return ABORT

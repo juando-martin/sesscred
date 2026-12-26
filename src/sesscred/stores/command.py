@@ -57,13 +57,14 @@ import json
 import logging
 import re
 import subprocess
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
 from .. import schema as S
 from ..errors import StoreUnavailable
 from ..schema import Setting
-from ..values import _has_control, display
+from ..values import _has_control, display, has_line_break
 from . import INFO, Conflict, Field, Found, Reader, Saved, Writer
 
 log = logging.getLogger("sesscred")
@@ -76,6 +77,9 @@ _TOKEN = re.compile(r"\{\{|\}\}|\{([^{}]*)\}")
 _LOGIN = re.compile(r"(?i)^(login|user|username)\s*:\s*(.*)$")
 #: Largest output read from the tool, in bytes.
 MAX_OUTPUT = 64 * 1024
+#: Seconds between looks at whether a tool whose output is still open
+#: has ended, and those given to its last output once it has.
+POLL, AFTER_EXIT = 0.1, 0.5
 
 
 def _template(value):
@@ -193,6 +197,38 @@ def expand(argv, values):
             )
         out.append(result)
     return out
+
+
+def _communicate(proc, data, timeout, whole=False):
+    """Give a tool its input; return its (output, error output).
+
+    As ``Popen.communicate``, but until the tool ends, not until its
+    output is closed: a program it leaves running (an agent it started)
+    may keep that open.
+
+    Args:
+        whole: If it succeeded, its output must end with a whole line;
+            else what is left running may still be printing it: wait for
+            that too.
+
+    Raises:
+        subprocess.TimeoutExpired: It did not end in time.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        ended = proc.poll() is not None
+        try:
+            return proc.communicate(
+                data, timeout=AFTER_EXIT if ended else max(0, min(POLL, left))
+            )
+        except subprocess.TimeoutExpired as e:
+            out = e.output or b""
+            if ended and (not whole or proc.returncode or out.endswith(b"\n")):
+                return out, e.stderr or b""
+            if left <= 0:
+                raise
+            data = None  # it goes on with what it was given
 
 
 def _dig(data, path):
@@ -323,14 +359,19 @@ class CommandStore(Reader, Writer):
                 not finish in time.
         """
         try:
-            proc = subprocess.run(
+            with subprocess.Popen(
                 argv,
-                input=stdin,
-                stdin=None if stdin is not None else subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=self.timeout,
-            )
+            ) as proc:
+                try:
+                    out, err = _communicate(
+                        proc, stdin, self.timeout, whole=stdin is None
+                    )
+                except BaseException:  # too late, SIGTERM, Ctrl-C
+                    proc.kill()
+                    raise
         except FileNotFoundError:
             raise StoreUnavailable(
                 f"{display(argv[0], 60)}: not found"
@@ -344,8 +385,7 @@ class CommandStore(Reader, Writer):
                 f"{display(argv[0], 60)}: {e.strerror or e}"
             ) from None
         # One byte more shows that there was more (see update()).
-        return (proc.returncode, proc.stdout[:MAX_OUTPUT + 1],
-                proc.stderr[:MAX_OUTPUT])  # fmt: skip
+        return proc.returncode, out[: MAX_OUTPUT + 1], err[:MAX_OUTPUT]
 
     def _values(self, domain, user, entry):
         return {"domain": domain, "user": user, "lookup": entry or domain}
@@ -361,8 +401,17 @@ class CommandStore(Reader, Writer):
             raise StoreUnavailable(
                 f"{display(argv[0], 60)} failed (exit {status})"
             )
+        as_json = self.settings.get("format") == "json"
+        try:  # the password's part: any other may be in another encoding
+            (out if as_json else out.partition(b"\n")[0]).decode("utf-8")
+        except UnicodeDecodeError:
+            raise StoreUnavailable(
+                f"what {display(argv[0], 60)} printed is not UTF-8 text"
+                if as_json
+                else "the password found is not UTF-8 text"
+            ) from None
         text = out.decode("utf-8", errors="replace")
-        if self.settings.get("format") == "json":
+        if as_json:
             try:
                 data = json.loads(text)
             except ValueError:
@@ -375,6 +424,12 @@ class CommandStore(Reader, Writer):
                 data, self.settings.get("json_password", "password")
             )
             login = _dig(data, self.settings.get("json_user", "username"))
+            try:  # JSON can escape what is not a character ("\\ud800")
+                str(password).encode("utf-8")
+            except UnicodeEncodeError:
+                raise StoreUnavailable(
+                    "the password found is not UTF-8 text"
+                ) from None
             return _Entry(
                 password if isinstance(password, str) and password else None,
                 login if isinstance(login, str) else None,
@@ -435,7 +490,14 @@ class CommandStore(Reader, Writer):
 
     def _store(self, domain, user, password, entry, others=None):
         """Run ``save`` with the password line and ``others``, the bytes
-        after it (default: those of a new entry)."""
+        after it (default: those of a new entry).
+
+        Raises:
+            StoreUnavailable: It failed, or the password has a line
+                break: only its first line would be read back.
+        """
+        if has_line_break(password):
+            raise StoreUnavailable("the password has a line break")
         argv = expand(self.settings["save"], self._values(domain, user, entry))
         if others is None:
             others = self._new_lines(user)

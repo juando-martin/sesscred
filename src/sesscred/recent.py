@@ -229,7 +229,7 @@ def _tool(item, processes):
     """The tool of a record. 0.10 did not record it (no ``tool`` key):
     its first process is taken for one as recognition would, by name
     when its file could not be read, else in a system directory."""
-    from .recognize import TOOL_DIRS, TOOLS
+    from .recognize import TOOL_DIRS, TOOLS, tool_name
 
     if "tool" in item:
         return None if item["tool"] is None else str(item["tool"])
@@ -240,7 +240,7 @@ def _tool(item, processes):
     if name in TOOLS and (
         not first.verified or first.path.startswith(TOOL_DIRS)
     ):
-        return name
+        return tool_name(name)
     return None
 
 

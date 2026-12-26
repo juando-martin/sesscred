@@ -283,7 +283,7 @@ role = "wrapper"
 # system directory, or as another user's process.
 
 [recognize.sudo]
-path = "sudo"
+path = ["sudo", "sudoedit"]
 role = "tool"
 
 [recognize.su]

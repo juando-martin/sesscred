@@ -423,3 +423,136 @@ def test_engine_saves_then_updates_in_keepassxc(server):
     assert r.credential == ("alice", "second")
     assert entry["password"] == "second"
     assert server.set_logins[-1]["uuid"] == entry["uuid"]
+
+
+# Review of 0.12.2 ----------------------------------------------------------
+
+CORP = {"login": "alice@corp", "name": "NAS", "password": "old", "uuid": "1"}
+MAPPED = {"url": "nas", "login": "alice@corp"}
+
+
+def test_update_uses_the_login_of_the_lookup(server):
+    server.entries["https://nas"] = [dict(CORP)]
+
+    def update(s):
+        found = s.find("nas", "alice", MAPPED)
+        s.update(found.ref, "nas", "alice", "new", MAPPED)
+        return s.find("nas", "alice", MAPPED)
+
+    found = with_store(server, update)
+    assert (found.user, found.password) == ("alice", "new")
+    assert server.entries["https://nas"][0]["login"] == "alice@corp"
+
+
+def test_save_uses_the_login_of_the_lookup(server):
+    def save(s):
+        fields = {f.key: f.default for f in s.save_fields(
+            "nas", "alice", MAPPED)}  # fmt: skip
+        assert fields["user"] == "alice@corp"  # as the form shows it
+        s.save("nas", "alice", "pw", MAPPED, fields)
+        return s.find("nas", "alice", MAPPED)
+
+    assert with_store(server, save).password == "pw"
+
+
+def test_update_an_entry_found_at_http(server):
+    server.entries["http://nas"] = [{**CORP, "login": "alice"}]
+
+    def update(s):
+        found = s.find("nas", "alice", None)
+        s.update(found.ref, "nas", "alice", "new", None)
+
+    with_store(server, update)
+    assert server.entries == {
+        "http://nas": [{**CORP, "login": "alice", "password": "new"}]
+    }
+
+
+def test_an_entry_of_another_user_is_still_not_updated(server):
+    from sesscred.stores import Conflict
+
+    server.entries["https://nas"] = [dict(CORP)]
+    with pytest.raises(Conflict, match="no longer matches"):
+        with_store(
+            server, lambda s: s.update("1", "nas", "alice", "new", None)
+        )
+    assert server.set_logins == []
+
+
+def slow_once(server, action, seconds):
+    """Answer the next ``action`` only after ``seconds``."""
+    import time
+
+    process, slow = server._process, [True]
+
+    def late(conn, state, msg):
+        if msg.get("action") == action and slow and slow.pop():
+            time.sleep(seconds)
+        try:
+            process(conn, state, msg)
+        except OSError:
+            pass  # it did not wait
+
+    server._process = late
+
+
+def test_a_late_answer_does_not_spoil_the_next_request(server):
+    import time
+
+    server.entries["https://nas"] = [{**CORP, "login": "alice"}]
+
+    def twice(s):
+        s._ready()
+        s._client.timeout = 0.3
+        slow_once(server, "get-logins", 0.6)
+        with pytest.raises(StoreUnavailable, match="in time"):
+            s.find("nas", "alice", None)
+        time.sleep(0.5)  # the late answer is there
+        return s.find("nas", "alice", None).password
+
+    assert with_store(server, twice) == "old"
+
+
+@pytest.mark.parametrize("trouble", ["restarted", "locked"])
+def test_what_changed_while_the_user_typed(server, trouble):
+    """KeePassXC restarted, or its database locked: connect again (it
+    asks to unlock), and save once."""
+    server.entries["https://nas"] = [{**CORP, "login": "alice"}]
+
+    def spoil(s):
+        if trouble == "locked":
+            server.locked = True
+        else:
+            s._client.sock.shutdown(2)
+
+    def run(s):
+        found = s.find("nas", "alice", None)
+        spoil(s)
+        assert s.save_fields("nas", "bob", None)
+        spoil(s)
+        s.save("nas", "bob", "pw", None, {})
+        spoil(s)
+        s.update(found.ref, "nas", "alice", "new", None)
+
+    with_store(server, run)
+    logins = [(e["login"], e["password"])
+              for e in server.entries["https://nas"]]  # fmt: skip
+    assert logins == [("alice", "new"), ("bob", "pw")]
+    assert len(server.set_logins) == 2
+
+
+def test_an_entry_is_never_sent_twice(server):
+    """The connection fails as the entry is sent: it may be there."""
+    process = server._process
+
+    def cut(conn, state, msg):
+        if msg.get("action") == "set-login":
+            server.set_logins.append(msg)
+            conn.shutdown(2)
+        else:
+            process(conn, state, msg)
+
+    server._process = cut
+    with pytest.raises(StoreUnavailable):
+        with_store(server, lambda s: s.save("nas", "bob", "pw", None, {}))
+    assert len(server.set_logins) == 1

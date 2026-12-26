@@ -23,6 +23,8 @@ import warnings
 
 #: Answers written for :func:`choose`, besides yes, no, extra, more.
 ABORT = "abort"
+#: The exit status when the display cannot be opened (nothing was shown).
+NO_DISPLAY = 3
 #: Width of a dialog's text, in characters.
 CHARS = 72
 #: Most pixels the details take before they scroll.
@@ -37,7 +39,7 @@ def main():
     from gi.repository import Gtk
 
     if not Gtk.init_check(sys.argv)[0]:
-        return 3
+        return NO_DISPLAY
     kind = request.get("kind")
     shown = {
         "choose": choose, "credentials": credentials, "text": text,
@@ -232,6 +234,8 @@ def credentials(Gtk, request):  # noqa: N803
         row += 1
     password = Gtk.Entry(visibility=False, activates_default=True)
     password.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+    # Pasted with its line's end, which the dots would not show.
+    password.set_property("truncate-multiline", True)
     password.set_hexpand(True)
     grid.attach(_label(Gtk, req.get("secret") or "Password"), 0, row, 1, 1)
     grid.attach(password, 1, row, 1, 1)
@@ -271,7 +275,8 @@ def text(Gtk, request):  # noqa: N803
     req = request["req"]
     dialog, box, _ = _dialog(Gtk, req)
     entry = Gtk.Entry(visibility=not request.get("secret", True),
-                      activates_default=True)  # fmt: skip
+                      activates_default=True,
+                      truncate_multiline=True)  # fmt: skip
     box.pack_start(entry, False, False, 6)
     dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
     dialog.add_button("OK", Gtk.ResponseType.OK)

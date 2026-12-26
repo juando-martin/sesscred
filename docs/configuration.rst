@@ -483,7 +483,8 @@ item without a login serves any user when none has it), preferring
 unlocked and recently changed items. A locked collection is unlocked
 with the keyring's own dialog when ``unlock`` is true; if that dialog is
 not answered within ``timeout``, sesscred stops waiting and asks the
-next store, leaving the dialog open.
+next store, leaving the dialog open; if no store has the password, it
+asks whether to try again before you type it.
 
 The keyring has no access control of its own: once it is unlocked, any
 program running as you can read all of it. Permissions only cover what

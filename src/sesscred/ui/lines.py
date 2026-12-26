@@ -15,7 +15,8 @@ import time
 
 from .. import prompt as prompts
 from ..errors import SesscredError
-from ..prompt import ALWAYS, EXTRA, FORM_TRIES, INFO, MORE, YES, Request
+from ..prompt import ALWAYS, EXTRA, FORM_TRIES, INFO, MORE, YES
+from ..prompt import CannotShow, Request
 from ..values import display
 from ..prompt.gui import GRACE
 from ..wording import lines
@@ -78,6 +79,23 @@ class LineUI(UI):
         return further + super().seconds(question)
 
     def ask(self, question):
+        """Ask through the prompter; if it cannot be shown, through the
+        next usable one of ``prompt.ui``, from then on."""
+        while True:
+            try:
+                return self._ask(question)
+            except CannotShow as e:
+                failed = self.prompter.name
+                following = prompts.select(self.order, after=failed)
+                if following is None:
+                    log.warning("%s: %s; no other dialog is usable: refused",
+                                failed, e)  # fmt: skip
+                    return None
+                log.warning("%s: %s; asking with %s", failed, e,
+                            following.name)  # fmt: skip
+                self.prompter, self.name = following, following.name
+
+    def _ask(self, question):
         if isinstance(question, Confirm):
             return self._confirm(question)
         if isinstance(question, Type):
