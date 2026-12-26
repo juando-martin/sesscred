@@ -23,8 +23,10 @@ wrong, so the query is a retry (:func:`answered`, :func:`remember`).
 When standard output is a terminal (the helper run by hand: sudo and
 ssh always read it through a pipe), secrets are printed masked.
 
-The helper takes no options; ``$SESSCRED_CONFIG`` selects the
-configuration and ``SESSCRED_VERBOSE=1`` explains on stderr.
+``--help`` (``-h``) and ``--version`` (``-V``) count only as the whole
+and only argument; any other text is a question, also one that begins
+with ``-``. ``$SESSCRED_CONFIG`` selects the configuration and
+``SESSCRED_VERBOSE=1`` explains on stderr.
 """
 
 import json
@@ -523,6 +525,24 @@ def run(prompt, *, config=None, name=None):
         return 1
 
 
+#: What ``--help`` prints.
+USAGE = """\
+usage: sesscred-askpass PROMPT
+       sesscred-askpass --help | --version
+
+Answers one question of sudo, ssh or another program that uses an askpass
+helper: sudo and ssh run it with the question, and read the answer from its
+standard output. To use it:
+
+  export SUDO_ASKPASS="$(command -v sesscred-askpass)"     # for sudo -A
+  export SSH_ASKPASS="$(command -v sesscred-askpass)"
+  export SSH_ASKPASS_REQUIRE=prefer
+
+$SESSCRED_CONFIG names another configuration file; SESSCRED_VERBOSE=1
+explains on stderr what happens. Exit status: 0 answered, 1 no answer.
+"""
+
+
 def main(argv=None):
     """Entry point of ``sesscred-askpass PROMPT``; return the exit status.
 
@@ -533,11 +553,13 @@ def main(argv=None):
         argv: Arguments without the program name; default
             ``sys.argv[1:]``.
     """
-    from .cli import env_flag, setup_logging
+    from .cli import env_flag, print_information, setup_logging
     from .hardening import Terminated, harden
 
-    harden()
     argv = sys.argv[1:] if argv is None else argv
+    if print_information(argv, "sesscred-askpass", USAGE):
+        return 0
+    harden()
     setup_logging(env_flag(os.environ.get("SESSCRED_VERBOSE")))
     prompt = argv[0] if argv else ""
     try:

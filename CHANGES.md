@@ -21,6 +21,13 @@ Questions of other programs:
 - A confirmation asked only because a file of `rules.d` is not approved now
   says so in the dialog itself, with the command that approves it.
 
+Helpers:
+
+- `sesscred-askpass --help` and `--version` (`-h`, `-V`) print the usage
+  and the version. Before, they were taken for a question, and opened a
+  window. Any other text is still a question, also one that begins with
+  `-`. `git-credential-sesscred` has the same options.
+
 Wrong passwords:
 
 - `sesscred-askpass` records an answer before it prints it: a program that

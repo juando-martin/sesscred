@@ -203,11 +203,29 @@ def run(action, text, out):
     return 0
 
 
+#: What ``--help`` prints.
+USAGE = """\
+usage: git-credential-sesscred get|store|erase
+       git-credential-sesscred --help | --version
+
+git's credential helper: git runs it, and writes the request on its standard
+input. To use it for a host, or for every host:
+
+  git config --global credential.https://git.example.com.helper sesscred
+  git config --global credential.helper sesscred
+
+$SESSCRED_CONFIG names another configuration file; SESSCRED_VERBOSE=1
+explains on stderr what happens. Exit status: 0 also without a credential
+(git then asks itself), 1 interrupted, 2 no action given.
+"""
+
+
 def main(argv=None):
     """Entry point of ``git-credential-sesscred ACTION``.
 
     Hardens the process like the command does. Unknown actions are
-    ignored, as git requires of helpers.
+    ignored, as git requires of helpers; ``--help`` (``-h``) and
+    ``--version`` (``-V``) are answered when they are the only argument.
 
     Args:
         argv: Arguments without the program name; default
@@ -216,12 +234,14 @@ def main(argv=None):
     Returns:
         int: 0, or 2 without an action.
     """
-    from .cli import env_flag, setup_logging
+    from .cli import env_flag, print_information, setup_logging
     from .errors import SesscredError
     from .hardening import Terminated, harden
 
-    harden()
     argv = sys.argv[1:] if argv is None else argv
+    if print_information(argv, "git-credential-sesscred", USAGE):
+        return 0
+    harden()
     setup_logging(env_flag(os.environ.get("SESSCRED_VERBOSE")))
     if not argv:
         sys.stderr.write("usage: git-credential-sesscred get|store|erase\n")

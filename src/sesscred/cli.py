@@ -86,6 +86,29 @@ def setup_logging(verbose):
     logger.propagate = False
 
 
+def print_information(argv, program, usage):
+    """Print the usage or the version of a helper that has no options of
+    its own (``sesscred-askpass``, ``git-credential-sesscred``).
+
+    Args:
+        argv: The arguments. Only ``--help``, ``-h``, ``--version`` or
+            ``-V`` as the whole and only one counts: the helpers get
+            texts of other programs, which may begin with ``-``.
+        program: The helper's name.
+        usage: What ``--help`` prints.
+
+    Returns:
+        bool: True if it printed something: the helper then ends.
+    """
+    if argv in (["--help"], ["-h"]):
+        sys.stdout.write(usage)
+    elif argv in (["--version"], ["-V"]):
+        sys.stdout.write(f"{program} {__version__}\n")
+    else:
+        return False
+    return True
+
+
 class _Parser(argparse.ArgumentParser):
     """ArgumentParser whose usage errors exit with status 2 (EXIT_USAGE)."""
 
