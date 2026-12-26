@@ -31,7 +31,8 @@ Questions
 The question says which password is meant:
 
 sudo's question for a password
-   The domain ``HOST[sudo]``.
+   The domain ``HOST[sudo]``. ``HOST`` is the name of this computer up to
+   the first dot: ``myhost``, not ``myhost.example.com``.
 ``user@host's password:`` and ``(user@host) Password:``, from ssh
    The domain ``host[ssh]`` and the user in the question.
 The passphrase of a key, from ssh and ssh-add

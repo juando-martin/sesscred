@@ -221,8 +221,9 @@ def build_parser():
     from .completion import writer_completer
 
     p.add_argument("--to", metavar="STORE",
-                   help="the store to save it in (default: the first "
-                   "of the policy's save setting)",
+                   help="the store to save it in (default: the save "
+                   "stores of the configuration, or any that can save; "
+                   "with several, you are asked)",
                    ).completer = writer_completer  # fmt: skip
 
     p = sub.add_parser(

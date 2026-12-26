@@ -143,7 +143,8 @@ PROMPT = {
     "timeout": Setting(
         S.integer(5, 3600),
         120,
-        "Seconds before an unanswered dialog counts as cancelled.",
+        "Seconds (5 to 3600) before an unanswered dialog counts as "
+        "cancelled.",
     ),
     "details": Setting(
         S.boolean,
@@ -228,7 +229,9 @@ _font.kind = "text"
 #: ``[look]``, settings of the editor (GTK3).
 LOOK = {
     "font": Setting(
-        _font, None, 'Font family and point size, such as "Ubuntu 12".'
+        _font,
+        None,
+        'Font family and point size (8 to 24), such as "Ubuntu 12".',
     )
 }
 

@@ -77,8 +77,8 @@ def get_credentials(
     """Obtain a credential, asking the user at most once per session.
 
     Looks in the session cache, then the configured password stores,
-    then asks the user, applying the configured policy (confirmation,
-    trusted and blocked requesters, caching).
+    then asks the user, applying the configured policy (rules,
+    confirmation, caching).
 
     Args:
         domain: What the credential is for (``str`` or UTF-8 ``bytes``),
@@ -177,7 +177,9 @@ def save_credential(domain, user=None, *, to=None, config=None, name=None):
         domain: The domain of the cached credential.
         user: The user, or None for the domain's cached entry.
         to: The store to save it in, e.g. ``"secretservice"``;
-            default the first ``save`` store of the domain's policy.
+            default the ``save`` stores of the domain's policy, or any
+            that can save if it has none. With several, the user is
+            asked which.
         config: Configuration file, as for :func:`get_credentials`.
         name: Cache name instead of ``session.name``.
 

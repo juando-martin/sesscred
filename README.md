@@ -52,7 +52,7 @@ display is available, otherwise the terminal. PyGObject comes from your
 system (`python3-gi`, `gir1.2-gtk-3.0`), so install sesscred where it
 can see it (`pipx install --system-site-packages`, or a virtual
 environment made with `--system-site-packages`); without it, sesscred
-uses zenity and the editor does not open. For KeePassXC,
+uses zenity, kdialog, yad or the terminal, and the editor does not open. For KeePassXC,
 enable *Browser Integration* in its settings; the first time, KeePassXC
 asks you to approve the connection. The `secretservice` store reads
 the desktop keyring (gnome-keyring, KWallet 6, KeePassXC's Secret
@@ -77,8 +77,10 @@ are only printed when the output goes to a pipe or a file. When the
 same script asks again for a credential it got less than a minute
 before, sesscred asks you whether the last password was wrong.
 
-Exit status: 0 success, 1 no credential (not found, cancelled or
-refused), 2 usage or configuration error, 3 other errors.
+Exit status: 0 success, 1 no credential (not found, cancelled or refused)
+or nothing to forget, 2 usage or configuration error, 3 other errors; the
+[command reference](https://sesscred.readthedocs.io/en/latest/cli.html)
+has the whole list.
 
 ### sudo and ssh
 
@@ -88,19 +90,16 @@ export SSH_ASKPASS="$(command -v sesscred-askpass)"
 export SSH_ASKPASS_REQUIRE=prefer   # "force" where DISPLAY is not set
 ```
 
-With `prefer`, ssh uses the helper only when `DISPLAY` or
-`WAYLAND_DISPLAY` is set; on a console or an ssh login use `force`
-(sesscred then asks on the terminal).
-
 | Prompt | Domain | User |
 | --- | --- | --- |
-| sudo (any language) | `HOST[sudo]` | the account sudo asks about |
-| `user@host's password:` | `host[ssh]` | `user` |
+| sudo (any language) | `HOST[sudo]`, `HOST` up to the first dot | the account sudo asks about |
+| `user@host's password:`, `(user@host) Password:` | `host[ssh]` | `user` |
 | `Enter passphrase for key '/path':` (ssh, ssh-add) | `/path[ssh]` | you |
 | host-key and confirmation questions | — | yes/no dialog |
 
 When sudo or ssh asks again because the password was wrong, the helper
-forgets it and asks you to type it.
+forgets it and asks you to type it. More in [Getting
+started](https://sesscred.readthedocs.io/en/latest/getting-started.html#sudo-and-ssh).
 
 ### From Python
 
@@ -174,59 +173,27 @@ domain = "myhost[sudo]"
 action = "allow"
 ```
 
-A rule can also want the program's arguments (`args`), the program that
-started it (`under`) and the user. Run `sesscred requester` from your
-script to see how sesscred sees it, and `sesscred rule explain DOMAIN`
-to see which rule decides. Packages can add rules for their own programs
-in `rules.d`, which ask until you approve them.
+You need not write rules by hand: choose *always…* in a dialog, or run
+`sesscred edit`, a window to review and change the rules and the
+configuration. `sesscred rule explain DOMAIN` shows which rule decides.
 
-Rules come mostly from dialogs: choose *always…* in a confirmation (an
-**Always…** button in zenity, yad and the terminal) and sesscred shows
-the narrowest rule for that request, which **Always allow** or **Always
-deny** adds to `rules.toml`. `sesscred edit` opens a window to review
-and change the rules, see recent requests and make rules from them,
-change the configuration, and forget cached passwords; every change is
-shown in words before it is written, and comments are kept.
+More, each explained in the [manual](https://sesscred.readthedocs.io/en/latest/configuration.html):
 
-**Saving what you type.** `save = ["secretservice"]` (or `"keepassxc"`,
-several, or `"*"` for any) offers, after you type a credential, to keep
-it there: a form shows what will be stored (label and collection, or
-URL and group), and by default it is stored only once the password has
-worked (sudo or ssh did not ask again). A wrong stored password is
-updated in place after a retry, when you agree; until then it is not
-handed out again in this session. `sesscred save DOMAIN`
-stores a cached credential at any time.
-
-**Password-manager tools.** A `[store.NAME]` with `type = "command"`
-runs a tool such as `pass`, `rbw` or `op` (`get = ["pass", "show",
-"{lookup}"]`, optionally a `save` command), without a shell and with
-passwords only on its standard input and output. For `pass`, set
-`save_input = "entry"` too, so that correcting a password keeps the
-entry's other lines.
-
-**git and Python programs.** `git config --global credential.helper
-sesscred` makes git ask sesscred (and tell it when a password worked or
-was refused). With the `keyring` extra, programs using python-keyring
-can select `sesscred.pykeyring.SesscredKeyring` as their backend.
-
-**KeePassXC lookups.** `keepassxc = "URL"`, or `{ url, title, login }`:
-`url` is searched in KeePassXC (`https://`, then `http://`, when no
-scheme is given), `title` picks the entry by title, and `login` is the
-KeePassXC user name when it differs from the one asked for. A domain
-that looks like a host name is searched even without a lookup.
-
-Other tables: `[prompt]` (`ui = ["gtk", "zenity", "kdialog", "yad", "tty"]`,
-`timeout = 120`), `[session]` (`name`, for independent caches like
-`-n NAME`), `[store.keepassxc]` (`unlock = true` to show KeePassXC's
-unlock dialog, `unlock_wait` seconds for it, `socket`, `timeout`;
-any store may have `start`, the command that opens it),
-`[store.secretservice]`
-(`unlock`, `timeout`, `search`, `collection` for saved items; lookups
-`secretservice = "SERVICE"` or `{ ATTR = "VALUE" }`), `[store.NAME]`
-with `type = "..."` for a second instance of a store, and
-`[recognize.NAME]` (what a process is when sesscred cannot tell: an
-interpreter and which argument is its program, a wrapper to look
-through, a tool, or where requests start).
+- `save = ["secretservice"]` offers to [keep what you
+  type](https://sesscred.readthedocs.io/en/latest/configuration.html#saving-what-you-type-save) in a password store.
+- `keepassxc = { url, title, login }` says [which KeePassXC
+  entry](https://sesscred.readthedocs.io/en/latest/configuration.html#keepassxc-store-keepassxc) to use.
+- A store with `type = "command"` runs [a tool such as `pass`, `rbw` or
+  `op`](https://sesscred.readthedocs.io/en/latest/configuration.html#password-manager-commands-type-command).
+- `[[question]]` tells which password [another program's
+  question](https://sesscred.readthedocs.io/en/latest/configuration.html#questions-of-other-programs-question) means.
+- `rules.d` and `credentials.d` hold [further
+  files](https://sesscred.readthedocs.io/en/latest/configuration.html#further-credentials-credentials-d), of packages
+  or your own. They count once you approve them, and again after each edit.
+- `git config --global credential.helper sesscred` makes [git ask
+  sesscred](https://sesscred.readthedocs.io/en/latest/git-credential-sesscred.html).
+- Python programs that use `keyring` can [use sesscred as its
+  backend](https://sesscred.readthedocs.io/en/latest/integration.html#python-programs-the-keyring-backend).
 
 ```sh
 sesscred config check               # every problem, with suggestions

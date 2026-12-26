@@ -34,8 +34,8 @@ never gets the ``https://`` password, and rules and ``[[credential]]``
 blocks for ``HOST`` do not cover it. git tells sesscred what
 happened, which makes saving reliable: when the server accepted the
 credential, a save you approved (*when it works*) is written at once;
-when it refused it, the next attempt asks you again and offers to update
-the stored item. ``SESSCRED_VERBOSE=1 git fetch`` shows what sesscred
+when it refused it, the next attempt within ten minutes asks you again and
+offers to update the stored item. ``SESSCRED_VERBOSE=1 git fetch`` shows what sesscred
 does.
 
 Actions

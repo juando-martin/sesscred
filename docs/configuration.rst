@@ -15,6 +15,7 @@ sesscred refuses to run until it is fixed. ``sesscred config check``
 reports every problem at once.
 
 The settings below are generated from the same schema the checker uses.
+A configuration of sesscred 0.10 must be converted: see :doc:`upgrading`.
 
 How a request is resolved
 -------------------------
@@ -63,7 +64,7 @@ cannot be kept, the file as it was stays beside it as
 ``rules.toml.bak`` (``.bak2`` and so on if there is one already), and
 sesscred says so. A ``note`` in a rule is always kept, and dialogs show
 it. ``sesscred rule example`` prints a commented file. Without
-``rules.toml``, every request asks.
+``rules.toml`` and ``rules.d``, every request asks.
 
 The rules are one list, tried in order: **the first rule that fits a
 request decides**, and when none does, ``otherwise`` does (``"ask"``
@@ -238,12 +239,14 @@ again. The directory and its files must be yours and not writable by
 group or others, and a file with any problem stops sesscred, as the
 main one does: leaving it out could lose a ``deny``. Files starting with
 ``.`` are ignored. ``sesscred config check`` lists the files in use.
+``rules.toml`` and each file of ``rules.d`` and ``credentials.d`` may have
+at most 256 KiB, and each directory at most 256 files.
 
 A configuration file given with ``-c`` or ``$SESSCRED_CONFIG`` uses the
 ``rules.toml`` and ``rules.d`` beside it.
 
 Questions of other programs: ``[[question]]``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+---------------------------------------------
 
 ``sesscred-askpass`` knows the questions of ``sudo`` and ``ssh``. Any
 other program that asks through an askpass helper gets a plain window: no
@@ -263,7 +266,8 @@ store is asked, and nothing is kept. A ``[[question]]`` in
 ``text``
    A regular expression (Python's) that the whole question must match,
    without the spaces around it. ``(?P<path>/.+)`` is a group named
-   ``path``. Write it between ``'''``, so that ``\`` needs no doubling.
+   ``path``. Write it between ``'''``, so that ``\`` needs no doubling. At
+   most 1000 characters.
 ``domain``
    The domain of the password; ``{path}`` is what the group captured. It
    must end with a word of your own in brackets, other than ``[sudo]``,
@@ -301,7 +305,7 @@ again. Correct it in its store, then forget the cached one, if any::
    sesscred forget '/srv/data[backup]' alice
 
 Further credentials: ``credentials.d``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+--------------------------------------
 
 ``~/.config/sesscred/credentials.d/*.toml`` hold more ``[[credential]]``
 and ``[[question]]`` tables, and nothing else: one file per package, or
@@ -318,22 +322,23 @@ that waits. Approval is kept in ``rules.toml`` with the file's checksum: a
 changed file must be approved again. ``sesscred config check`` lists the
 files and those that wait.
 
-**Any edit counts**, your own too, even of a comment: approve the file
-again after it, or what depends on it stops. Until then its questions get
-the plain window, and a password that one of its ``[[credential]]`` tables
-is for can only be typed: it is not looked up, kept or saved. A script with
-nobody there to type gets no password. The dialogs say which file is not
-approved and how to approve it; without a dialog, the warnings do. The
-editor shows it above its pages. Tables in ``config.toml`` never need
-approval. Ignoring the file would be
-worse: ``[defaults]`` could look the password up, or offer to save it,
-where the file says not to. So a file that waits with ``domain = "*"``
-stops the stores for every domain that ``config.toml`` has no table for.
+**After any edit, even of a comment, approve the file again.** Until then:
+
+* its questions get the plain window;
+* a password that one of its ``[[credential]]`` tables is for can only be
+  typed: it is not looked up, kept or saved, even if ``[defaults]`` says so.
+  A script with nobody there to type gets no password.
+
+You are told: the dialogs, or without one the warnings, say which file is
+not approved and how to approve it, and the editor shows it above its pages.
+A file with ``domain = "*"`` stops the stores for every domain that
+``config.toml`` has no table for. Tables in ``config.toml`` never need
+approval.
 
 The editor shows these tables, but does not change them.
 
 Recognizing programs: ``[recognize.NAME]``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+------------------------------------------
 
 In ``config.toml``, tables of ``[recognize.NAME]`` say what processes
 are, when sesscred cannot tell by itself. ``path`` is a pattern as in
@@ -398,70 +403,6 @@ the request, so a rule that matched may no longer match. Copy the
 shipped entry when you change it, and check your rules with ``sesscred
 requester`` afterwards.
 
-Upgrading from 0.10
-~~~~~~~~~~~~~~~~~~~
-
-``[requester.NAME]``, ``requesters.d``, ``requester_dir``,
-``trusted``, ``blocked``, ``otherwise`` and ``confirm`` in
-``config.toml``, ``wrappers`` and ``scope_limits`` are gone: sesscred
-refuses to run while the configuration has any of them, and says so.
-Nothing is handed out meanwhile, but ``sudo -A``, ssh and git fail
-through sesscred until the configuration is converted, so convert it
-first, then upgrade.
-
-``tools/convert-rules.py`` writes the rules that decide as 0.10 did. It
-is in sesscred's sources, not in the installed package, and it needs a
-git clone of them: it takes 0.10.0's own code from the ``v0.10.0`` tag
-and runs it in a separate process to get the old decisions (or give
-``--old-src DIR``, a directory holding 0.10's ``sesscred`` package). It
-needs Python 3.11 or later and nothing else.
-
-1. With 0.10 still installed, in your desktop session (it also compares
-   the requests recorded in it), convert into a new directory::
-
-      git clone https://github.com/juando-martin/sesscred.git
-      cd sesscred
-      python3 tools/convert-rules.py --out ~/sesscred-converted
-
-   It reads ``~/.config/sesscred/config.toml`` and its
-   ``requesters.d`` (give another file as an argument) and never
-   changes them. It writes:
-
-   - ``rules.toml``: the rules, in an order that gives 0.10's decisions
-     (``blocked`` and ``final`` denies first, then ``trusted``, then
-     each requester's lists by descending priority), leaving out those
-     that decide nothing the others do not;
-   - ``config.toml``: your file without the removed settings, comments
-     kept, with ``[recognize.NAME]`` tables for the old ``wrappers`` and
-     ``scope_limits``;
-   - ``report.txt``: what could not be converted (a chain naming three
-     or more programs, which a rule cannot say), what is wider than
-     before, and every request on which the old and the new rules
-     decide differently, among sample requests for each old requester
-     and domain and the requests recorded this session.
-
-2. Read ``report.txt``. Fix ``rules.toml`` there by hand if something is
-   wider than you want; ``sesscred rule example`` shows the format.
-
-3. Keep a copy of your configuration, upgrade, and put the two files in
-   place::
-
-      cp -a ~/.config/sesscred ~/.config/sesscred.bak-0.10
-      pipx upgrade sesscred          # or however you installed it
-      cp ~/sesscred-converted/rules.toml ~/sesscred-converted/config.toml ~/.config/sesscred/
-      sesscred config check
-
-4. See what decides a request: ``sesscred rule explain 'myhost[sudo]'``
-   from where it is made, and ``sesscred requester recent`` for the
-   recent ones. ``sesscred edit`` shows the rules as sentences.
-
-The old ``requesters.d`` is no longer read; delete it when you are
-satisfied. If ``[prompt] ui`` lists dialogs, sesscred's own (``gtk``)
-are used only if you add it there. To go back, reinstall 0.10.0 and
-restore the copy::
-
-   rm -rf ~/.config/sesscred && cp -a ~/.config/sesscred.bak-0.10 ~/.config/sesscred
-
 Dialogs: ``[prompt]``
 ---------------------
 
@@ -479,25 +420,27 @@ KeePassXC: ``[store.keepassxc]``
 
 The default ``timeout`` is ``[prompt]``'s.
 
-When KeePassXC is closed, or its database stays locked for
-``unlock_wait`` seconds, and no other store gives the password,
-sesscred asks before showing a typing dialog: **Try again** (the
-default: open or unlock it first), **Cancel** or **Type it**. If
-nobody answers before the dialog's timeout, the request is cancelled.
-Any store may have a ``start`` command, for example
-``start = ["keepassxc"]``, or the script you start it with (a list of
-words); when KeePassXC is closed, sesscred first asks **Open
-KeePassXC** or **Not now** (the default). Only a click on **Open
-KeePassXC** runs the command, never Enter or the timeout; sesscred
-then waits for KeePassXC. If the command cannot run, or fails and
-KeePassXC does not come, the next question says so. A typing dialog never opens unless you
-choose it: KeePassXC's unlock dialog may still be open, and what you
-type there could land in it. After three tries, the request fails.
-``start`` runs a program, so the editor counts it as a dangerous
-change. With ``unlock = false``, a locked database is not waited for
-nor asked about: the typing dialog opens at once (unless KeePassXC
-was just started from that question), and KeePassXC is not offered
-to save what you type.
+**When KeePassXC is closed or locked**, and no other store gives the
+password:
+
+* *Locked:* sesscred waits ``unlock_wait`` seconds for you to unlock it.
+* *Then, or when it is closed,* it asks: **Try again** (the default: open or
+  unlock it first), **Cancel** or **Type it**. Without an answer the request
+  is cancelled, and after three tries it fails. The dialog to type the
+  password opens only if you choose it, because what you type could land in
+  KeePassXC's own unlock dialog.
+* *Closed, with a* ``start`` *command:* it first asks **Open KeePassXC** or
+  **Not now** (the default). Only a click on **Open KeePassXC** runs the
+  command, never Enter or the timeout; sesscred then waits for KeePassXC. If
+  the command fails, the next question says so.
+* *With* ``unlock = false``\ *:* a locked database is neither waited for nor
+  asked about. The dialog to type the password opens at once (unless
+  KeePassXC was just started from that question), and saving to KeePassXC is
+  not offered.
+
+``start`` is a list of words, such as ``start = ["keepassxc"]`` or a script
+of yours. Any store may have one. It runs a program, so the editor counts it
+as a dangerous change.
 
 A ``[[credential]]`` block
 selects KeePassXC entries with ``keepassxc = "URL"`` or
@@ -671,8 +614,8 @@ or its ``cache`` time). "The same program" is judged from what sesscred made of 
 arguments, and the origin. A program started from a terminal and the
 same one started from a launcher are asked separately.
 
-The dialog where you type a password offers the same choice, except with
-kdialog. A deny always wins, and saving always asks. ``allow_session =
+The dialog where you type a password offers the same choice. kdialog has no
+room for it in either dialog. A deny always wins, and saving always asks. ``allow_session =
 false`` in a block removes the choice for that credential;
 ``sesscred list`` shows how many programs an entry is allowed for.
 
@@ -728,6 +671,25 @@ When a password is asked again because the last one was wrong, the
 dialog where you type it says so: *The last password was refused.* For
 an ssh key it asks for *the passphrase of the ssh key PATH*.
 
+Who is the ``label`` of the program the deciding rule names; without
+one, words such as *the script ~/bin/mount-nas.sh, through sudo (run
+from a terminal)*. What for is what the tool does: the command of
+``sudo``, ``su``, ``doas`` or ``pkexec``, or where ``ssh`` connects;
+without a tool, the program's arguments. A program's ``text`` replaces
+it; ``{command}`` in it becomes what the tool, or the program, does::
+
+   [program.admin]
+   label = "Administration"
+   path = "/usr/local/bin/admin"
+   text = "It will run: {command}"
+
+If an option of ``sudo`` or the like is not known to sesscred, all its
+arguments are shown. So are those of ``sudo --preserve-env=LIST``, even of
+one variable, unless the next argument contains ``=``, as sudo rewrites the
+list in a way that cannot be told from a command: keep variables as said in
+:ref:`sudo-variables` instead. The line
+*started by* and the mark *(name not verified)* are always shown.
+
 .. _stored-entry:
 
 Using a password already in a store
@@ -776,29 +738,11 @@ changes the store. Remembering needs ``tomlkit`` (``sesscred[edit]``)
 and a configuration file; without them the entry is used once. Other
 dialogs and the terminal type the password as before.
 
-Who is the ``label`` of the program the deciding rule names; without
-one, words such as *the script ~/bin/mount-nas.sh, through sudo (run
-from a terminal)*. What for is what the tool does: the command of
-``sudo``, ``su``, ``doas`` or ``pkexec``, or where ``ssh`` connects;
-without a tool, the program's arguments. A program's ``text`` replaces
-it; ``{command}`` in it becomes what the tool, or the program, does::
-
-   [program.admin]
-   label = "Administration"
-   path = "/usr/local/bin/admin"
-   text = "It will run: {command}"
-
-If an option of ``sudo`` or the like is not known to sesscred, all its
-arguments are shown. So are those of ``sudo --preserve-env=LIST``, even of
-one variable, unless the next argument contains ``=``, as sudo rewrites the
-list in a way that cannot be told from a command: keep variables as said in
-:ref:`sudo-variables` instead. The line
-*started by* and the mark *(name not verified)* are always shown.
-
 Recorded requests
 -----------------
 
-In a confirmation, press *More…* and then **Save request**: sesscred
+In a confirmation, press **Save request** (in zenity, yad and the terminal,
+*More…* first): sesscred
 records the request and asks again, so that you can still allow or deny
 it. In a script of yours, ``sesscred requester mark [DOMAIN [USER]]``
 saves the script itself, without a dialog. Use it with kdialog, which
@@ -843,101 +787,50 @@ The editor
 ----------
 
 ``sesscred edit`` opens the editor, a GTK3 window (it needs PyGObject:
-``python3-gi`` and ``gir1.2-gtk-3.0`` in Debian). Its pages are on the
-left: three for ``rules.toml``, five for ``config.toml``.
+``python3-gi`` and ``gir1.2-gtk-3.0`` in Debian). Rest the pointer on a field
+or button to see what it is for, and the key it sets in the file. Its pages:
 
-The rules pages keep their changes until **Save…** at the bottom,
-which lists what they do in words: the rules added, removed,
-moved and changed, and which recent requests would now be decided
-otherwise. A warning in red says when a password may now be given
-without asking: a recent request would get one, or an allow rule was
-added or changed, or, while something allows (an allow rule, *anything
-else*, or an approved package's rule), a rule that asks or denies was
-removed, changed or moved below an allow rule, or a program a rule
-names was changed. **Show the file change** there shows exactly what will be
-written. Comments are kept (:ref:`rules`), and a change that would
-make the rules invalid is refused, saying why, in the line at the
-bottom. If ``rules.toml`` changed on disk meanwhile, nothing is saved:
-**Revert** reads it again, and you make your change anew. In a rule,
-``[]`` for the arguments means none at all; an empty field means any.
+**Rules**
+   The rules in order, as sentences; the last one, *anything else*, is
+   ``otherwise``. Those of ``rules.d`` can only be read, and a ⚠ marks a rule
+   that earlier ones hide. **Test a request…** shows which rule decides,
+   counting your changes not saved yet.
+**Requests**
+   The recent requests, and what the rules decide for each now. **Make a
+   rule…** proposes the narrowest rule for one, and **Recognize…** says what
+   one of its processes is.
+**Programs**
+   The ``[program.NAME]`` tables. One that a rule names cannot be deleted.
+**Recognize**
+   Your ``[recognize.NAME]`` tables, then sesscred's own in grey. Saving one
+   of those writes your copy, which replaces it; **Turn off…** disables it.
+**Passwords**
+   ``[defaults]`` and the ``[[credential]]`` tables, in the order they are
+   tried; in grey, those that can never match. An empty field is not set, and
+   says what applies then. **Try a domain** shows what a request would get.
+**Stores**
+   The ``[store.NAME]`` tables.
+**Dialogs**
+   ``[prompt]`` and ``[look]``.
+**Cached**
+   ``[session]``, and what is cached now, without the passwords, to forget
+   it. ``sesscred edit -n NAME`` shows another cache.
 
-A form you changed is also applied by itself, without **Apply**, when you
-choose another row, change something else, press **Save…** or close the
-window. If it is not valid, the editor stays on that row and says why;
-**Revert** forgets it, with every other change not saved.
+**Saving.** The first three pages change ``rules.toml`` and keep your changes
+until **Save…**, which lists them in words, and the recent requests that would
+now be decided otherwise. The other pages change ``config.toml``, one change at
+a time: **Save…** writes it after showing it again, and **Discard** forgets it.
+Both warn in red when a password may be given, kept or saved more freely than
+now, and both keep the comments (:ref:`rules`).
 
-- **Rules** lists the rules in order, as sentences: who (the program,
-  what runs it, where it started), how (the tool and its command), which
-  password, and the action. Rules from packages in ``rules.d`` are
-  shown in a read-only group, and the last row, *anything else*, is
-  ``otherwise``. A ⚠ marks a rule that earlier ones hide. Select a rule
-  to change it in the form below the list and **Apply**; the buttons
-  move, duplicate and delete it. **Test a request…** walks the rules,
-  with the changes not saved, for a recorded request (optionally with
-  another password or user), as ``sesscred rule explain``.
-- **Requests** lists the recent requests (as ``sesscred requester
-  recent``) and what the rules decide for each now. **Read again** reads
-  them again, and ``config.toml`` with them. **Show its rule**
-  selects the rule that decides it; **Make a rule…** proposes the
-  narrowest rule for it, as *Always…* does, placed above the rule that
-  decides it now, and adds it with the action you choose. Below the
-  list are the processes of the selected request, nearest first, up to
-  where the system begins: each with its arguments, whether it runs as
-  you or as another user, what it is taken for (the tool, a program of
-  the request, looked through, where it started, outside the request:
-  grey), and the entry that says so. **Recognize…** opens the Recognize
-  page on the entry for the selected process: the one that decides it
-  now, or a new one to start from. Requests recorded by sesscred 0.11
-  or earlier show only their programs.
-- **Programs** lists the ``[program.NAME]`` tables: name, label, path,
-  arguments and what dialogs say it does, and how many rules name each.
-  A program that rules name cannot be deleted, and **New** does not take
-  a name already used: select that program to change it.
+A change that would make a file invalid is refused, saying why. If
+``rules.toml`` changed on disk meanwhile, nothing is saved: **Revert** reads it
+again, and you make your change anew. In a rule, ``[]`` for the arguments means
+none at all; an empty field means any.
 
-The ``config.toml`` pages make one change at a time: change a form, read
-below it what the change means, and **Save…** writes it at once, after
-showing it again and asking. **Discard** forgets it; leaving the page
-with a change asks first. As you type, the page says why the change
-cannot be saved, if it cannot, and what it would give that is not given
-now (in red: caching for longer, saving what you type, dialogs offering
-*Allow for this session*...). The file's comments are kept.
-
-- **Passwords** lists **Defaults for every password** (``[defaults]``)
-  and your ``[[credential]]`` blocks, in the order they are tried (those
-  that can never match in grey). Select one to change it; **Add**,
-  **Remove…**, **Up** and **Down** change the blocks. An empty field is
-  not set: beside it is what applies then, and whether it comes from
-  ``[defaults]``. Store names are checklists (ordered ones have Up and
-  Down); in a block that does not set them, the default's names are
-  shown ticked and greyed: **Change…** sets them in the block, to edit,
-  and **Use the default** unsets them again. A user is Any / This / No
-  user. A known lookup, such as KeePassXC's, has separate URL, title and
-  login fields; those of unknown plug-ins are typed as TOML. The uncommon **input** and
-  **allow_session** settings are under **Advanced**, open by itself when
-  the file sets one. **Try a domain** shows which block, and what
-  policy, a request would get, as ``sesscred config explain``.
-- **Stores** has each store's ``[store.NAME]``: add one with a name and a
-  type, or remove it.
-- **Dialogs** has ``[prompt]``, and ``[look] font``, the editor's font
-  (``"Family 12"``; empty: the desktop's).
-- **Cached** has ``[session]``, and lists what is cached in the session,
-  by domain and user (no password is read), to forget the selected
-  entries, or all. ``sesscred edit -n NAME`` shows another cache.
-- **Recognize** lists your ``[recognize.NAME]`` entries, then the
-  shipped ones in grey, in the order they are tried. Select one to see
-  or change it; saving a shipped one writes your copy, which replaces
-  it. **New** starts an entry, with a name not in the list, **Turn off…** writes ``off = true`` for
-  a shipped one, and **Remove…** takes yours out (a shipped entry of
-  that name is used again). Below the form, the recorded requests the
-  change would treat differently: their programs, and their decision
-  (in red if it gives more). Changing or turning off a shipped entry,
-  and making something looked through or a tool, are dangerous changes.
-
-Settings marked (!) can run programs or decide who gets or keeps
-secrets: tick **Allow dangerous changes** at the bottom to change them.
-It is off each time the window opens. Rest the pointer on a field or
-button to see what it is for, and the key it sets in the file. The mouse
-wheel never changes a choice it passes over.
+Settings marked (!) can run programs or decide who gets or keeps secrets: tick
+**Allow dangerous changes** at the bottom to change them. It is off each time
+the window opens.
 
 Saving what you type: ``save``
 ------------------------------

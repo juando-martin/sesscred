@@ -169,8 +169,13 @@ def test_html_build_is_offline_and_side_effect_free(tmp_path):
         ROOT / "docs" / "_static" / "layout.css"
     ).read_bytes()
     config = (html / "configuration.html").read_text()
-    for key in ("confirm", "trusted", "blocked", "timeout", "unlock"):
-        assert f'<span class="pre">{key}</span>' in config
+    upgrading = (html / "upgrading.html").read_text()
+    for page, keys in (
+        (config, ("timeout", "unlock", "allow_session")),
+        (upgrading, ("confirm", "trusted", "blocked")),
+    ):
+        for key in keys:
+            assert f'<span class="pre">{key}</span>' in page
     modules = (html / "modules.html").read_text()
     assert "sesscred.values" in modules
     assert 'id="module-sesscred.values"' in modules

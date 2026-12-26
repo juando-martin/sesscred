@@ -27,6 +27,14 @@ Man pages:
   `sesscred(5)`, the configuration. They are made from the manual, which now
   has a chapter for each helper.
 
+Manual:
+
+- Corrected and shortened. The curl example asks for the password again
+  only when the server says that it is wrong; before, it did so after any
+  failure, also of the network. The commands that write an example
+  configuration do not replace a file that is there. The command reference
+  has all exit statuses.
+
 Helpers:
 
 - `sesscred-askpass --help` and `--version` (`-h`, `-V`) print the usage

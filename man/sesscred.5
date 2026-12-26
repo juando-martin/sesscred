@@ -50,6 +50,7 @@ sesscred refuses to run until it is fixed. \fBsesscred config check\fP
 reports every problem at once.
 .sp
 The settings below are generated from the same schema the checker uses.
+A configuration of sesscred 0.10 must be converted: see Upgrading from 0.10 \%<>\&.
 .SH HOW A REQUEST IS RESOLVED
 .INDENT 0.0
 .IP 1. 3
@@ -109,7 +110,7 @@ cannot be kept, the file as it was stays beside it as
 \fBrules.toml.bak\fP (\fB\&.bak2\fP and so on if there is one already), and
 sesscred says so. A \fBnote\fP in a rule is always kept, and dialogs show
 it. \fBsesscred rule example\fP prints a commented file. Without
-\fBrules.toml\fP, every request asks.
+\fBrules.toml\fP and \fBrules.d\fP, every request asks.
 .sp
 The rules are one list, tried in order: \fBthe first rule that fits a
 request decides\fP, and when none does, \fBotherwise\fP does (\fB\(dqask\(dq\fP
@@ -319,10 +320,12 @@ again. The directory and its files must be yours and not writable by
 group or others, and a file with any problem stops sesscred, as the
 main one does: leaving it out could lose a \fBdeny\fP\&. Files starting with
 \fB\&.\fP are ignored. \fBsesscred config check\fP lists the files in use.
+\fBrules.toml\fP and each file of \fBrules.d\fP and \fBcredentials.d\fP may have
+at most 256 KiB, and each directory at most 256 files.
 .sp
 A configuration file given with \fB\-c\fP or \fB$SESSCRED_CONFIG\fP uses the
 \fBrules.toml\fP and \fBrules.d\fP beside it.
-.SS Questions of other programs: \fB[[question]]\fP
+.SH Questions of other programs: [[question]]
 .sp
 \fBsesscred\-askpass\fP knows the questions of \fBsudo\fP and \fBssh\fP\&. Any
 other program that asks through an askpass helper gets a plain window: no
@@ -349,7 +352,8 @@ cache = false
 .B \fBtext\fP
 A regular expression (Python\(aqs) that the whole question must match,
 without the spaces around it. \fB(?P<path>/.+)\fP is a group named
-\fBpath\fP\&. Write it between \fB\(aq\(aq\(aq\fP, so that \fB\e\fP needs no doubling.
+\fBpath\fP\&. Write it between \fB\(aq\(aq\(aq\fP, so that \fB\e\fP needs no doubling. At
+most 1000 characters.
 .TP
 .B \fBdomain\fP
 The domain of the password; \fB{path}\fP is what the group captured. It
@@ -400,7 +404,7 @@ sesscred forget \(aq/srv/data[backup]\(aq alice
 .EE
 .UNINDENT
 .UNINDENT
-.SS Further credentials: \fBcredentials.d\fP
+.SH Further credentials: credentials.d
 .sp
 \fB~/.config/sesscred/credentials.d/*.toml\fP hold more \fB[[credential]]\fP
 and \fB[[question]]\fP tables, and nothing else: one file per package, or
@@ -423,20 +427,24 @@ that waits. Approval is kept in \fBrules.toml\fP with the file\(aqs checksum: a
 changed file must be approved again. \fBsesscred config check\fP lists the
 files and those that wait.
 .sp
-\fBAny edit counts\fP, your own too, even of a comment: approve the file
-again after it, or what depends on it stops. Until then its questions get
-the plain window, and a password that one of its \fB[[credential]]\fP tables
-is for can only be typed: it is not looked up, kept or saved. A script with
-nobody there to type gets no password. The dialogs say which file is not
-approved and how to approve it; without a dialog, the warnings do. The
-editor shows it above its pages. Tables in \fBconfig.toml\fP never need
-approval. Ignoring the file would be
-worse: \fB[defaults]\fP could look the password up, or offer to save it,
-where the file says not to. So a file that waits with \fBdomain = \(dq*\(dq\fP
-stops the stores for every domain that \fBconfig.toml\fP has no table for.
+\fBAfter any edit, even of a comment, approve the file again.\fP Until then:
+.INDENT 0.0
+.IP \(bu 2
+its questions get the plain window;
+.IP \(bu 2
+a password that one of its \fB[[credential]]\fP tables is for can only be
+typed: it is not looked up, kept or saved, even if \fB[defaults]\fP says so.
+A script with nobody there to type gets no password.
+.UNINDENT
+.sp
+You are told: the dialogs, or without one the warnings, say which file is
+not approved and how to approve it, and the editor shows it above its pages.
+A file with \fBdomain = \(dq*\(dq\fP stops the stores for every domain that
+\fBconfig.toml\fP has no table for. Tables in \fBconfig.toml\fP never need
+approval.
 .sp
 The editor shows these tables, but does not change them.
-.SS Recognizing programs: \fB[recognize.NAME]\fP
+.SH Recognizing programs: [recognize.NAME]
 .sp
 In \fBconfig.toml\fP, tables of \fB[recognize.NAME]\fP say what processes
 are, when sesscred cannot tell by itself. \fBpath\fP is a pattern as in
@@ -517,92 +525,6 @@ it looked through, or the desktop it stopped at, becomes a program of
 the request, so a rule that matched may no longer match. Copy the
 shipped entry when you change it, and check your rules with \fBsesscred
 requester\fP afterwards.
-.SS Upgrading from 0.10
-.sp
-\fB[requester.NAME]\fP, \fBrequesters.d\fP, \fBrequester_dir\fP,
-\fBtrusted\fP, \fBblocked\fP, \fBotherwise\fP and \fBconfirm\fP in
-\fBconfig.toml\fP, \fBwrappers\fP and \fBscope_limits\fP are gone: sesscred
-refuses to run while the configuration has any of them, and says so.
-Nothing is handed out meanwhile, but \fBsudo \-A\fP, ssh and git fail
-through sesscred until the configuration is converted, so convert it
-first, then upgrade.
-.sp
-\fBtools/convert\-rules.py\fP writes the rules that decide as 0.10 did. It
-is in sesscred\(aqs sources, not in the installed package, and it needs a
-git clone of them: it takes 0.10.0\(aqs own code from the \fBv0.10.0\fP tag
-and runs it in a separate process to get the old decisions (or give
-\fB\-\-old\-src DIR\fP, a directory holding 0.10\(aqs \fBsesscred\fP package). It
-needs Python 3.11 or later and nothing else.
-.INDENT 0.0
-.IP 1. 3
-With 0.10 still installed, in your desktop session (it also compares
-the requests recorded in it), convert into a new directory:
-.INDENT 3.0
-.INDENT 3.5
-.sp
-.EX
-git clone https://github.com/juando\-martin/sesscred.git
-cd sesscred
-python3 tools/convert\-rules.py \-\-out ~/sesscred\-converted
-.EE
-.UNINDENT
-.UNINDENT
-.sp
-It reads \fB~/.config/sesscred/config.toml\fP and its
-\fBrequesters.d\fP (give another file as an argument) and never
-changes them. It writes:
-.INDENT 3.0
-.IP \(bu 2
-\fBrules.toml\fP: the rules, in an order that gives 0.10\(aqs decisions
-(\fBblocked\fP and \fBfinal\fP denies first, then \fBtrusted\fP, then
-each requester\(aqs lists by descending priority), leaving out those
-that decide nothing the others do not;
-.IP \(bu 2
-\fBconfig.toml\fP: your file without the removed settings, comments
-kept, with \fB[recognize.NAME]\fP tables for the old \fBwrappers\fP and
-\fBscope_limits\fP;
-.IP \(bu 2
-\fBreport.txt\fP: what could not be converted (a chain naming three
-or more programs, which a rule cannot say), what is wider than
-before, and every request on which the old and the new rules
-decide differently, among sample requests for each old requester
-and domain and the requests recorded this session.
-.UNINDENT
-.IP 2. 3
-Read \fBreport.txt\fP\&. Fix \fBrules.toml\fP there by hand if something is
-wider than you want; \fBsesscred rule example\fP shows the format.
-.IP 3. 3
-Keep a copy of your configuration, upgrade, and put the two files in
-place:
-.INDENT 3.0
-.INDENT 3.5
-.sp
-.EX
-cp \-a ~/.config/sesscred ~/.config/sesscred.bak\-0.10
-pipx upgrade sesscred          # or however you installed it
-cp ~/sesscred\-converted/rules.toml ~/sesscred\-converted/config.toml ~/.config/sesscred/
-sesscred config check
-.EE
-.UNINDENT
-.UNINDENT
-.IP 4. 3
-See what decides a request: \fBsesscred rule explain \(aqmyhost[sudo]\(aq\fP
-from where it is made, and \fBsesscred requester recent\fP for the
-recent ones. \fBsesscred edit\fP shows the rules as sentences.
-.UNINDENT
-.sp
-The old \fBrequesters.d\fP is no longer read; delete it when you are
-satisfied. If \fB[prompt] ui\fP lists dialogs, sesscred\(aqs own (\fBgtk\fP)
-are used only if you add it there. To go back, reinstall 0.10.0 and
-restore the copy:
-.INDENT 0.0
-.INDENT 3.5
-.sp
-.EX
-rm \-rf ~/.config/sesscred && cp \-a ~/.config/sesscred.bak\-0.10 ~/.config/sesscred
-.EE
-.UNINDENT
-.UNINDENT
 .SH Dialogs: [prompt]
 .INDENT 0.0
 .TP
@@ -610,7 +532,7 @@ rm \-rf ~/.config/sesscred && cp \-a ~/.config/sesscred.bak\-0.10 ~/.config/sess
 Dialog programs to use, in order of preference.
 .TP
 .B \fBtimeout\fP (default: 120)
-Seconds before an unanswered dialog counts as cancelled.
+Seconds (5 to 3600) before an unanswered dialog counts as cancelled.
 .TP
 .B \fBdetails\fP (default: false)
 Show everything about a request at once: without \(dqMore…\(dq, or with sesscred\(aqs own dialog\(aqs Details open.
@@ -651,25 +573,32 @@ Group offered for saved entries, as a path below the root (\(dqParent/Child\(dq;
 .sp
 The default \fBtimeout\fP is \fB[prompt]\fP\(aqs.
 .sp
-When KeePassXC is closed, or its database stays locked for
-\fBunlock_wait\fP seconds, and no other store gives the password,
-sesscred asks before showing a typing dialog: \fBTry again\fP (the
-default: open or unlock it first), \fBCancel\fP or \fBType it\fP\&. If
-nobody answers before the dialog\(aqs timeout, the request is cancelled.
-Any store may have a \fBstart\fP command, for example
-\fBstart = [\(dqkeepassxc\(dq]\fP, or the script you start it with (a list of
-words); when KeePassXC is closed, sesscred first asks \fBOpen
-KeePassXC\fP or \fBNot now\fP (the default). Only a click on \fBOpen
-KeePassXC\fP runs the command, never Enter or the timeout; sesscred
-then waits for KeePassXC. If the command cannot run, or fails and
-KeePassXC does not come, the next question says so. A typing dialog never opens unless you
-choose it: KeePassXC\(aqs unlock dialog may still be open, and what you
-type there could land in it. After three tries, the request fails.
-\fBstart\fP runs a program, so the editor counts it as a dangerous
-change. With \fBunlock = false\fP, a locked database is not waited for
-nor asked about: the typing dialog opens at once (unless KeePassXC
-was just started from that question), and KeePassXC is not offered
-to save what you type.
+\fBWhen KeePassXC is closed or locked\fP, and no other store gives the
+password:
+.INDENT 0.0
+.IP \(bu 2
+\fILocked:\fP sesscred waits \fBunlock_wait\fP seconds for you to unlock it.
+.IP \(bu 2
+\fIThen, or when it is closed,\fP it asks: \fBTry again\fP (the default: open or
+unlock it first), \fBCancel\fP or \fBType it\fP\&. Without an answer the request
+is cancelled, and after three tries it fails. The dialog to type the
+password opens only if you choose it, because what you type could land in
+KeePassXC\(aqs own unlock dialog.
+.IP \(bu 2
+\fIClosed, with a\fP \fBstart\fP \fIcommand:\fP it first asks \fBOpen KeePassXC\fP or
+\fBNot now\fP (the default). Only a click on \fBOpen KeePassXC\fP runs the
+command, never Enter or the timeout; sesscred then waits for KeePassXC. If
+the command fails, the next question says so.
+.IP \(bu 2
+\fIWith\fP \fBunlock = false\fP\fI:\fP a locked database is neither waited for nor
+asked about. The dialog to type the password opens at once (unless
+KeePassXC was just started from that question), and saving to KeePassXC is
+not offered.
+.UNINDENT
+.sp
+\fBstart\fP is a list of words, such as \fBstart = [\(dqkeepassxc\(dq]\fP or a script
+of yours. Any store may have one. It runs a program, so the editor counts it
+as a dangerous change.
 .sp
 A \fB[[credential]]\fP block
 selects KeePassXC entries with \fBkeepassxc = \(dqURL\(dq\fP or
@@ -899,8 +828,8 @@ or its \fBcache\fP time). \(dqThe same program\(dq is judged from what sesscred 
 arguments, and the origin. A program started from a terminal and the
 same one started from a launcher are asked separately.
 .sp
-The dialog where you type a password offers the same choice, except with
-kdialog. A deny always wins, and saving always asks. \fBallow_session =
+The dialog where you type a password offers the same choice. kdialog has no
+room for it in either dialog. A deny always wins, and saving always asks. \fBallow_session =
 false\fP in a block removes the choice for that credential;
 \fBsesscred list\fP shows how many programs an entry is allowed for.
 .SH ALWAYS…
@@ -957,6 +886,31 @@ first.
 When a password is asked again because the last one was wrong, the
 dialog where you type it says so: \fIThe last password was refused.\fP For
 an ssh key it asks for \fIthe passphrase of the ssh key PATH\fP\&.
+.sp
+Who is the \fBlabel\fP of the program the deciding rule names; without
+one, words such as \fIthe script ~/bin/mount\-nas.sh, through sudo (run
+from a terminal)\fP\&. What for is what the tool does: the command of
+\fBsudo\fP, \fBsu\fP, \fBdoas\fP or \fBpkexec\fP, or where \fBssh\fP connects;
+without a tool, the program\(aqs arguments. A program\(aqs \fBtext\fP replaces
+it; \fB{command}\fP in it becomes what the tool, or the program, does:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+[program.admin]
+label = \(dqAdministration\(dq
+path = \(dq/usr/local/bin/admin\(dq
+text = \(dqIt will run: {command}\(dq
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+If an option of \fBsudo\fP or the like is not known to sesscred, all its
+arguments are shown. So are those of \fBsudo \-\-preserve\-env=LIST\fP, even of
+one variable, unless the next argument contains \fB=\fP, as sudo rewrites the
+list in a way that cannot be told from a command: keep variables as said in
+Always using it, and keeping variables through sudo \%<#\:sudo-variables> instead. The line
+\fIstarted by\fP and the mark \fI(name not verified)\fP are always shown.
 .SH USING A PASSWORD ALREADY IN A STORE
 .sp
 When no store has the password, sesscred\(aqs own dialog (\fBgtk\fP) offers
@@ -1010,34 +964,10 @@ and \fIAllow it for this session\fP applies as when typing. sesscred never
 changes the store. Remembering needs \fBtomlkit\fP (\fBsesscred[edit]\fP)
 and a configuration file; without them the entry is used once. Other
 dialogs and the terminal type the password as before.
-.sp
-Who is the \fBlabel\fP of the program the deciding rule names; without
-one, words such as \fIthe script ~/bin/mount\-nas.sh, through sudo (run
-from a terminal)\fP\&. What for is what the tool does: the command of
-\fBsudo\fP, \fBsu\fP, \fBdoas\fP or \fBpkexec\fP, or where \fBssh\fP connects;
-without a tool, the program\(aqs arguments. A program\(aqs \fBtext\fP replaces
-it; \fB{command}\fP in it becomes what the tool, or the program, does:
-.INDENT 0.0
-.INDENT 3.5
-.sp
-.EX
-[program.admin]
-label = \(dqAdministration\(dq
-path = \(dq/usr/local/bin/admin\(dq
-text = \(dqIt will run: {command}\(dq
-.EE
-.UNINDENT
-.UNINDENT
-.sp
-If an option of \fBsudo\fP or the like is not known to sesscred, all its
-arguments are shown. So are those of \fBsudo \-\-preserve\-env=LIST\fP, even of
-one variable, unless the next argument contains \fB=\fP, as sudo rewrites the
-list in a way that cannot be told from a command: keep variables as said in
-Always using it, and keeping variables through sudo \%<#\:sudo-variables> instead. The line
-\fIstarted by\fP and the mark \fI(name not verified)\fP are always shown.
 .SH RECORDED REQUESTS
 .sp
-In a confirmation, press \fIMore…\fP and then \fBSave request\fP: sesscred
+In a confirmation, press \fBSave request\fP (in zenity, yad and the terminal,
+\fIMore…\fP first): sesscred
 records the request and asks again, so that you can still allow or deny
 it. In a script of yours, \fBsesscred requester mark [DOMAIN [USER]]\fP
 saves the script itself, without a dialog. Use it with kdialog, which
@@ -1089,111 +1019,59 @@ erases them all, in memory and on disk; so does \fBremember_requests =
 .SH THE EDITOR
 .sp
 \fBsesscred edit\fP opens the editor, a GTK3 window (it needs PyGObject:
-\fBpython3\-gi\fP and \fBgir1.2\-gtk\-3.0\fP in Debian). Its pages are on the
-left: three for \fBrules.toml\fP, five for \fBconfig.toml\fP\&.
-.sp
-The rules pages keep their changes until \fBSave…\fP at the bottom,
-which lists what they do in words: the rules added, removed,
-moved and changed, and which recent requests would now be decided
-otherwise. A warning in red says when a password may now be given
-without asking: a recent request would get one, or an allow rule was
-added or changed, or, while something allows (an allow rule, \fIanything
-else\fP, or an approved package\(aqs rule), a rule that asks or denies was
-removed, changed or moved below an allow rule, or a program a rule
-names was changed. \fBShow the file change\fP there shows exactly what will be
-written. Comments are kept (Rules: rules.toml), and a change that would
-make the rules invalid is refused, saying why, in the line at the
-bottom. If \fBrules.toml\fP changed on disk meanwhile, nothing is saved:
-\fBRevert\fP reads it again, and you make your change anew. In a rule,
-\fB[]\fP for the arguments means none at all; an empty field means any.
-.sp
-A form you changed is also applied by itself, without \fBApply\fP, when you
-choose another row, change something else, press \fBSave…\fP or close the
-window. If it is not valid, the editor stays on that row and says why;
-\fBRevert\fP forgets it, with every other change not saved.
+\fBpython3\-gi\fP and \fBgir1.2\-gtk\-3.0\fP in Debian). Rest the pointer on a field
+or button to see what it is for, and the key it sets in the file. Its pages:
 .INDENT 0.0
-.IP \(bu 2
-\fBRules\fP lists the rules in order, as sentences: who (the program,
-what runs it, where it started), how (the tool and its command), which
-password, and the action. Rules from packages in \fBrules.d\fP are
-shown in a read\-only group, and the last row, \fIanything else\fP, is
-\fBotherwise\fP\&. A ⚠ marks a rule that earlier ones hide. Select a rule
-to change it in the form below the list and \fBApply\fP; the buttons
-move, duplicate and delete it. \fBTest a request…\fP walks the rules,
-with the changes not saved, for a recorded request (optionally with
-another password or user), as \fBsesscred rule explain\fP\&.
-.IP \(bu 2
-\fBRequests\fP lists the recent requests (as \fBsesscred requester
-recent\fP) and what the rules decide for each now. \fBRead again\fP reads
-them again, and \fBconfig.toml\fP with them. \fBShow its rule\fP
-selects the rule that decides it; \fBMake a rule…\fP proposes the
-narrowest rule for it, as \fIAlways…\fP does, placed above the rule that
-decides it now, and adds it with the action you choose. Below the
-list are the processes of the selected request, nearest first, up to
-where the system begins: each with its arguments, whether it runs as
-you or as another user, what it is taken for (the tool, a program of
-the request, looked through, where it started, outside the request:
-grey), and the entry that says so. \fBRecognize…\fP opens the Recognize
-page on the entry for the selected process: the one that decides it
-now, or a new one to start from. Requests recorded by sesscred 0.11
-or earlier show only their programs.
-.IP \(bu 2
-\fBPrograms\fP lists the \fB[program.NAME]\fP tables: name, label, path,
-arguments and what dialogs say it does, and how many rules name each.
-A program that rules name cannot be deleted, and \fBNew\fP does not take
-a name already used: select that program to change it.
+.TP
+\fBRules\fP
+The rules in order, as sentences; the last one, \fIanything else\fP, is
+\fBotherwise\fP\&. Those of \fBrules.d\fP can only be read, and a ⚠ marks a rule
+that earlier ones hide. \fBTest a request…\fP shows which rule decides,
+counting your changes not saved yet.
+.TP
+\fBRequests\fP
+The recent requests, and what the rules decide for each now. \fBMake a
+rule…\fP proposes the narrowest rule for one, and \fBRecognize…\fP says what
+one of its processes is.
+.TP
+\fBPrograms\fP
+The \fB[program.NAME]\fP tables. One that a rule names cannot be deleted.
+.TP
+\fBRecognize\fP
+Your \fB[recognize.NAME]\fP tables, then sesscred\(aqs own in grey. Saving one
+of those writes your copy, which replaces it; \fBTurn off…\fP disables it.
+.TP
+\fBPasswords\fP
+\fB[defaults]\fP and the \fB[[credential]]\fP tables, in the order they are
+tried; in grey, those that can never match. An empty field is not set, and
+says what applies then. \fBTry a domain\fP shows what a request would get.
+.TP
+\fBStores\fP
+The \fB[store.NAME]\fP tables.
+.TP
+\fBDialogs\fP
+\fB[prompt]\fP and \fB[look]\fP\&.
+.TP
+\fBCached\fP
+\fB[session]\fP, and what is cached now, without the passwords, to forget
+it. \fBsesscred edit \-n NAME\fP shows another cache.
 .UNINDENT
 .sp
-The \fBconfig.toml\fP pages make one change at a time: change a form, read
-below it what the change means, and \fBSave…\fP writes it at once, after
-showing it again and asking. \fBDiscard\fP forgets it; leaving the page
-with a change asks first. As you type, the page says why the change
-cannot be saved, if it cannot, and what it would give that is not given
-now (in red: caching for longer, saving what you type, dialogs offering
-\fIAllow for this session\fP\&...). The file\(aqs comments are kept.
-.INDENT 0.0
-.IP \(bu 2
-\fBPasswords\fP lists \fBDefaults for every password\fP (\fB[defaults]\fP)
-and your \fB[[credential]]\fP blocks, in the order they are tried (those
-that can never match in grey). Select one to change it; \fBAdd\fP,
-\fBRemove…\fP, \fBUp\fP and \fBDown\fP change the blocks. An empty field is
-not set: beside it is what applies then, and whether it comes from
-\fB[defaults]\fP\&. Store names are checklists (ordered ones have Up and
-Down); in a block that does not set them, the default\(aqs names are
-shown ticked and greyed: \fBChange…\fP sets them in the block, to edit,
-and \fBUse the default\fP unsets them again. A user is Any / This / No
-user. A known lookup, such as KeePassXC\(aqs, has separate URL, title and
-login fields; those of unknown plug\-ins are typed as TOML. The uncommon \fBinput\fP and
-\fBallow_session\fP settings are under \fBAdvanced\fP, open by itself when
-the file sets one. \fBTry a domain\fP shows which block, and what
-policy, a request would get, as \fBsesscred config explain\fP\&.
-.IP \(bu 2
-\fBStores\fP has each store\(aqs \fB[store.NAME]\fP: add one with a name and a
-type, or remove it.
-.IP \(bu 2
-\fBDialogs\fP has \fB[prompt]\fP, and \fB[look] font\fP, the editor\(aqs font
-(\fB\(dqFamily 12\(dq\fP; empty: the desktop\(aqs).
-.IP \(bu 2
-\fBCached\fP has \fB[session]\fP, and lists what is cached in the session,
-by domain and user (no password is read), to forget the selected
-entries, or all. \fBsesscred edit \-n NAME\fP shows another cache.
-.IP \(bu 2
-\fBRecognize\fP lists your \fB[recognize.NAME]\fP entries, then the
-shipped ones in grey, in the order they are tried. Select one to see
-or change it; saving a shipped one writes your copy, which replaces
-it. \fBNew\fP starts an entry, with a name not in the list, \fBTurn off…\fP writes \fBoff = true\fP for
-a shipped one, and \fBRemove…\fP takes yours out (a shipped entry of
-that name is used again). Below the form, the recorded requests the
-change would treat differently: their programs, and their decision
-(in red if it gives more). Changing or turning off a shipped entry,
-and making something looked through or a tool, are dangerous changes.
-.UNINDENT
+\fBSaving.\fP The first three pages change \fBrules.toml\fP and keep your changes
+until \fBSave…\fP, which lists them in words, and the recent requests that would
+now be decided otherwise. The other pages change \fBconfig.toml\fP, one change at
+a time: \fBSave…\fP writes it after showing it again, and \fBDiscard\fP forgets it.
+Both warn in red when a password may be given, kept or saved more freely than
+now, and both keep the comments (Rules: rules.toml).
 .sp
-Settings marked (!) can run programs or decide who gets or keeps
-secrets: tick \fBAllow dangerous changes\fP at the bottom to change them.
-It is off each time the window opens. Rest the pointer on a field or
-button to see what it is for, and the key it sets in the file. The mouse
-wheel never changes a choice it passes over.
+A change that would make a file invalid is refused, saying why. If
+\fBrules.toml\fP changed on disk meanwhile, nothing is saved: \fBRevert\fP reads it
+again, and you make your change anew. In a rule, \fB[]\fP for the arguments means
+none at all; an empty field means any.
+.sp
+Settings marked (!) can run programs or decide who gets or keeps secrets: tick
+\fBAllow dangerous changes\fP at the bottom to change them. It is off each time
+the window opens.
 .SH Saving what you type: save
 .sp
 With \fBsave\fP in \fB[defaults]\fP or a block, sesscred offers to keep a
@@ -1288,7 +1166,7 @@ it can read or write.
 .INDENT 0.0
 .TP
 .B \fBfont\fP (default: (none))
-Font family and point size, such as \(dqUbuntu 12\(dq.
+Font family and point size (8 to 24), such as \(dqUbuntu 12\(dq.
 .UNINDENT
 .SH TOP LEVEL
 .INDENT 0.0

@@ -24,4 +24,5 @@ contacts KeePassXC.
    cli
    sesscred-askpass
    git-credential-sesscred
+   upgrading
    contributing

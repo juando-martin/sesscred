@@ -72,11 +72,8 @@ Other everyday commands::
    sesscred forget example.com       # forget it
    sesscred get example.com --retry  # it was wrong: ask again
 
-For ``sesscred get`` and the library, sesscred also notices when the
-same process asks again for the same domain and user within 60 seconds.
-It asks whether the last password was wrong, defaulting to **It was
-right**. Askpass, git and python-keyring use their own failure signals
-instead.
+When a script asks again within a minute, sesscred asks you whether the
+password was wrong (see :doc:`integration`).
 
 sudo and ssh
 ------------
@@ -90,9 +87,11 @@ Use ``sesscred-askpass`` as the askpass helper, for example in
 
 Then ``sudo -A`` and ``ssh`` ask sesscred. With ``prefer``, ssh uses the
 helper only when ``DISPLAY`` or ``WAYLAND_DISPLAY`` is set; on a console
-or an ssh login, use ``force`` (sesscred then asks on the terminal). sudo passwords use the domain
-``HOST[sudo]``, ssh passwords ``host[ssh]`` and key passphrases
-``/path/to/key[ssh]``. When sudo or ssh asks again because the password
+or an ssh login, use ``force`` (sesscred then asks on the terminal).
+
+A sudo password has the domain ``HOST[sudo]``, where ``HOST`` is the name
+of your computer up to the first dot (``myhost[sudo]``); an ssh password
+``host[ssh]``, and the passphrase of a key ``/path/to/key[ssh]``. When sudo or ssh asks again because the password
 was wrong, the helper forgets it and asks you to type it.
 
 .. _sudo-variables:
@@ -105,50 +104,45 @@ For ``sudo`` to use the helper without typing ``-A``, add to
 
    alias sudo='sudo -A'
 
-sudo removes most environment variables. Do not put
-``--preserve-env=LIST`` in the alias to keep some: sudo rewrites the list
-in its own arguments, sesscred can then not tell where the command starts,
-and dialogs show all the arguments instead of the command. Tell sudo once
-in its own configuration instead:
+sudo removes most environment variables. To keep some, don't put
+``--preserve-env=LIST`` in the alias: sesscred could then not tell which
+command sudo runs. Tell sudo instead:
 
-1. Open a new file there, with ``visudo``, which checks it before it is
+1. Open a file of its own with ``visudo``, which checks it before it is
    used (the name must not contain a dot)::
 
       sudo visudo -f /etc/sudoers.d/keep-env
 
-2. Write this line, with your login in place of ``alice`` and the
-   variables you want, separated by spaces, and save::
+2. Write this line, with your login in place of ``alice`` and the variables
+   you want. These are for graphical programs and the ssh agent::
 
       Defaults:alice env_keep += "DISPLAY XAUTHORITY SSH_AUTH_SOCK"
 
-   These are for graphical programs and the ssh agent. Without ``:alice``
-   the line is for all users. Do not keep variables that name programs to
-   run, such as ``SSH_ASKPASS``, for users who may only run some commands
-   with sudo: ssh run by root would run their program as root. For
-   yourself, if you may run anything, it only means that ssh run by root
-   asks with your helper.
+   Don't keep variables that name a program to run, such as
+   ``SSH_ASKPASS``, for a user who may only run some commands with sudo:
+   root would run their program.
 
-3. Check that they are kept (``\sudo`` is sudo without the alias)::
+3. Check it (``\sudo`` is sudo without the alias)::
 
       \sudo -A env | grep -E '^(DISPLAY|XAUTHORITY|SSH_)'
-
-4. Only then take ``--preserve-env`` out of your alias, if it was there.
-   Without the line in step 2, the variables would be lost.
 
 Configuration
 -------------
 
-Write a commented example and adapt it::
+Write a commented example and adapt it. ``set -C`` makes the shell refuse
+to overwrite a file that is already there::
 
    mkdir -p ~/.config/sesscred
-   sesscred config example > ~/.config/sesscred/config.toml
+   (set -C; sesscred config example > ~/.config/sesscred/config.toml)
    chmod 600 ~/.config/sesscred/config.toml
    sesscred config check
    sesscred config explain 'myhost[sudo]'
 
-Who gets which credential is in ``rules.toml``, beside it::
+Who gets which credential is in ``rules.toml``, beside it. Without that
+file, sesscred asks you each time, and dialogs write it for you when you
+choose *always…*. To write it yourself, start from the example::
 
-   sesscred rule example > ~/.config/sesscred/rules.toml
+   (set -C; sesscred rule example > ~/.config/sesscred/rules.toml)
    chmod 600 ~/.config/sesscred/rules.toml
 
 See :doc:`configuration` for every setting. ``sesscred requester``, run
@@ -197,6 +191,4 @@ whether the cache had it, which stores were tried and why they were
 skipped, and every policy decision. Secrets are never shown. For the
 askpass helper, set ``SESSCRED_VERBOSE=1``.
 
-Exit status: 0 success, 1 no credential (not found, cancelled or
-refused) or nothing to forget, 2 usage or configuration error, 3 other
-errors.
+:doc:`cli` lists the exit statuses.

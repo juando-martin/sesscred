@@ -35,16 +35,28 @@ Exit status
 -----------
 
 0
-   Success.
+   Success. ``config question``: the password can be told.
 1
-   No credential (not found, cancelled, refused), or nothing to forget.
+   No credential: not found, cancelled or refused. Also:
+
+   * ``forget``: there was nothing to forget;
+   * ``save``: nothing is cached, or you did not save it;
+   * ``rule approve``, ``config approve``: you did not approve;
+   * ``config question``: it does not tell which password is meant;
+   * ``askpass``: any error, also in the configuration;
+   * interrupted with Ctrl-C.
 2
-   A mistake in the command line or in the configuration.
+   A mistake in the command line or in the configuration. The message says
+   which.
 3
-   Other errors, such as no session keyring of its own.
+   Other errors: the login has no session keyring of its own, a store could
+   not save, or the credential has a line break and needs ``--format json``.
 127
-   ``sesscred run`` cannot start its command. Otherwise its exit status is
-   that of the command.
+   ``run`` cannot start its command. When it can, the exit status is the
+   command's.
+
+``sesscred-askpass`` and ``git-credential-sesscred`` have fewer: see their
+pages.
 
 Environment
 -----------

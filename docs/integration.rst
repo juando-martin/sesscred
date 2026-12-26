@@ -40,11 +40,8 @@ Read it with ``$(...)`` or ``read``, and pass it to the next program on
 its standard input or a private file descriptor: command lines and
 environment variables of a process can be read by other processes.
 
-Exit statuses: 0 success; 1 no credential (not found, cancelled,
-refused) or nothing to forget; 2 usage or configuration error (the
-message names the problem); 3 other errors (no session keyring of its
-own, kernel key quota exceeded); 127 when ``sesscred run`` cannot start
-its command.
+Exit status 0 means that you have the credential, and 1 that there is none.
+:doc:`cli` lists them all.
 
 Wrong passwords and retries
 ---------------------------
@@ -52,15 +49,30 @@ Wrong passwords and retries
 A cached or stored password can be wrong. When the service rejects it,
 ask again with ``--retry`` (``retry=True`` in the library): the cached
 entry is forgotten, the stores are skipped (they would give the same
-answer) and the user is asked to type it::
+answer) and the user is asked to type it.
 
-   # user = "USER:PASSWORD" for curl -K -, through a pipe only
-   curl_user() { paste -sd: | sed 's/[\\"]/\\&/g; s/.*/user = "&"/'; }
+Do this only when the service says that the password is wrong. Any other
+failure, such as a missing network, says nothing about it, and ``--retry``
+would put a good stored password out of use until you log out. For curl,
+the sign is the HTTP status 401::
+
+   url=https://example.com/api
+
+   # Prints the HTTP status; the answer goes to answer.json.
+   # curl reads user = "USER:PASSWORD" from a pipe.
+   request() {
+       printf '%s\n' "$creds" | paste -sd: - |
+           sed 's/[\\"]/\\&/g; s/.*/user = "&"/' |
+           curl -sS -K - -o answer.json -w '%{http_code}' "$url"
+   }
 
    creds=$(sesscred get example.com) || exit 1
-   until printf '%s\n' "$creds" | curl_user | curl -fsK - https://example.com/api
-   do  creds=$(sesscred get --retry example.com) || exit 1
+   status=$(request) || exit 3          # no answer: not the password's fault
+   while [ "$status" = 401 ]; do        # wrong password
+       creds=$(sesscred get --retry example.com) || exit 1
+       status=$(request) || exit 3
    done
+   [ "$status" = 200 ] || exit 3        # another error of the server
 
 ``printf`` is a shell builtin, so the password never appears on a
 command line.
